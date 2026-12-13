@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust 1.92.0 + wasm32 target
+        uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy (host)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy (wasm32-unknown-unknown)
+        run: node scripts/lint-rust-wasm.mjs
+
+      - name: Rust unit & render parity tests
+        run: cargo test --workspace --locked
+
+  wasm-ts-and-tarball:
+    name: WASM, TypeScript, Parity & External Tarball Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust 1.92.0 + wasm32 target
+        uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: npm
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Build & verify WASM binaries (ABI, import contracts, size budget)
+        run: npm run build:wasm
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Lint TypeScript & scripts
+        run: npm run lint
+
+      - name: Build JS bundles & declarations
+        run: npm run build:js
+
+      - name: Run Vitest unit & pdfjs-dist parity suite
+        run: npm run test:ts
+
+      - name: External packed tarball smoke test (Node + esbuild + Vite)
+        run: npm run test:smoke

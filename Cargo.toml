@@ -1,0 +1,49 @@
+[workspace]
+members = [
+    "crates/pdf-wasm-support",
+    "crates/pdf-reader",
+    "crates/pdf-tile",
+]
+exclude = ["crates/jpeg-decoder-compat"]
+resolver = "2"
+
+# zune-jpeg 0.5.15 loses chroma on valid sequential multi-scan JPEGs in Hayro.
+# Patch to 0.5.16-rc4 until a stable 0.5.16+ release ships on crates.io.
+[patch.crates-io]
+zune-jpeg = { path = "crates/jpeg-decoder-compat" }
+
+[workspace.lints.rust]
+warnings = "deny"
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/evb0110/evb-pdf-rs"
+rust-version = "1.92"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["unbounded_depth"] }
+thiserror = "2.0"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+overflow-checks = true
+panic = "unwind"
+strip = "symbols"
+
+# Workspace crates keep overflow checks in release. Third-party raster, codec,
+# and font crates are built without them, as upstream ships them, so their
+# pixel loops vectorize and do not carry a panic branch per add.
+[profile.release.package."*"]
+overflow-checks = false
+
+[profile.test]
+opt-level = 0
+debug = false
+overflow-checks = true
+
+[profile.test.package."*"]
+opt-level = 2
+debug = false

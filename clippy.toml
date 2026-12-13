@@ -1,0 +1,6 @@
+too-many-arguments-threshold = 9
+allow-unwrap-in-tests = true
+
+disallowed-methods = [
+    { path = "lopdf::content::Content::decode", reason = "Use content_parse::parse_content / parse_content_with_completeness / parse_content_with_inline_images so inline-image bounds are preflighted before decoding." },
+]

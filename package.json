@@ -1,0 +1,84 @@
+{
+  "name": "evb-pdf-rs",
+  "version": "0.1.0",
+  "description": "Headless Rust/WASM PDF reading, text extraction, metadata, outline, and tiled RGBA rendering engine with a pdf.js-shaped TypeScript API",
+  "license": "MIT",
+  "author": "Eugene Barsky <34789976+evb0110@users.noreply.github.com>",
+  "homepage": "https://github.com/evb0110/evb-pdf-rs",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/evb0110/evb-pdf-rs.git"
+  },
+  "bugs": {
+    "url": "https://github.com/evb0110/evb-pdf-rs/issues"
+  },
+  "keywords": [
+    "pdf",
+    "rust",
+    "wasm",
+    "webassembly",
+    "pdf-reader",
+    "pdf-renderer",
+    "hayro",
+    "jspi",
+    "text-extraction",
+    "typescript"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js"
+    },
+    "./worker": {
+      "types": "./dist/rangeWorker.d.ts",
+      "import": "./dist/rangeWorker.js"
+    },
+    "./wasm/evb-pdf-reader.wasm": "./wasm/evb-pdf-reader.wasm",
+    "./wasm/evb-pdf-tile.wasm": "./wasm/evb-pdf-tile.wasm"
+  },
+  "files": [
+    "dist",
+    "wasm",
+    "licenses",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "verify:wasm": "node scripts/build-wasm.mjs --verify-only",
+    "build:js": "node scripts/build-js.mjs",
+    "build": "npm run build:wasm && npm run build:js",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint src tests scripts --deny-warnings --report-unused-disable-directives",
+    "lint:rust": "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && node scripts/lint-rust-wasm.mjs",
+    "test:rust": "cargo test --workspace --locked",
+    "test:ts": "vitest run",
+    "test:smoke": "node scripts/smoke-tarball.mjs",
+    "test": "npm run test:rust && npm run test:ts",
+    "prepack": "npm run build:js"
+  },
+  "dependencies": {
+    "valibot": "1.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "esbuild": "^0.28.2",
+    "oxlint": "1.97.0",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "6.5.438",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
+  }
+}
