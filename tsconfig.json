@@ -27,7 +27,7 @@
     "paths": {
       "evb-pdf-rs": ["./src/index.ts"],
       "evb-pdf-rs/node": ["./src/node.ts"],
-      "evb-pdf-rs/worker": ["./src/rangeWorker.ts"]
+      "evb-pdf-rs/worker": ["./src/workerEntry.ts"]
     }
   },
   "include": ["src/**/*.ts", "tests/**/*.ts", "vitest.config.ts"]

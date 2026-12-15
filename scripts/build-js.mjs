@@ -29,7 +29,7 @@ await Promise.all([
     }),
     // Self-contained dedicated Web Worker module (bundles valibot so plain browser ESM works without import maps).
     build({
-        entryPoints: [resolve(REPO_ROOT, 'src/rangeWorker.ts')],
+        entryPoints: [resolve(REPO_ROOT, 'src/workerEntry.ts')],
         outfile: resolve(DIST_DIR, 'rangeWorker.js'),
         bundle: true,
         format: 'esm',

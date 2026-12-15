@@ -7,7 +7,7 @@ export default defineConfig({
     resolve: {
         alias: {
             'evb-pdf-rs/node': resolve(rootDir, 'src/node.ts'),
-            'evb-pdf-rs/worker': resolve(rootDir, 'src/rangeWorker.ts'),
+            'evb-pdf-rs/worker': resolve(rootDir, 'src/workerEntry.ts'),
             'evb-pdf-rs': resolve(rootDir, 'src/index.ts'),
         },
     },

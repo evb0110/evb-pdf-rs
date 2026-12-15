@@ -1,6 +1,6 @@
 {
   "name": "evb-pdf-rs",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Headless Rust/WASM PDF reading, text extraction, metadata, outline, and tiled RGBA rendering engine with a pdf.js-shaped TypeScript API",
   "license": "MIT",
   "author": "Eugene Barsky <34789976+evb0110@users.noreply.github.com>",
@@ -25,7 +25,9 @@
     "typescript"
   ],
   "type": "module",
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/rangeWorker.js"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -36,7 +38,7 @@
       "import": "./dist/node.js"
     },
     "./worker": {
-      "types": "./dist/rangeWorker.d.ts",
+      "types": "./dist/workerEntry.d.ts",
       "import": "./dist/rangeWorker.js"
     },
     "./wasm/evb-pdf-reader.wasm": "./wasm/evb-pdf-reader.wasm",

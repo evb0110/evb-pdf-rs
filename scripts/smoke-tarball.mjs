@@ -125,6 +125,30 @@ console.log('[smoke] Node ESM default WASM + RGBA + text + outline + metadata + 
     writeFileSync(join(consumerDir, 'smoke-node.mjs'), nodeSmokeScript);
     console.log(run('node', ['smoke-node.mjs'], consumerDir).trim());
 
+    // A consumer may import the library inside its own Worker. Only the
+    // dedicated entry point may listen and reply on that worker's channel.
+    const workerSmokeScript = `
+import assert from 'node:assert/strict';
+const replies = [];
+globalThis.WorkerGlobalScope = class extends EventTarget {
+  postMessage(reply) { replies.push(reply); }
+};
+globalThis.self = new WorkerGlobalScope();
+const send = async (id) => {
+  self.dispatchEvent(new MessageEvent('message', { data: { type: 'cleanup', id } }));
+  await new Promise(setImmediate);
+};
+await import('evb-pdf-rs');
+await send(1);
+assert.deepEqual(replies, [], 'A library import must leave the host worker in control');
+await import('evb-pdf-rs/worker');
+await send(2);
+assert.deepEqual(replies, [{ type: 'cleanup-result', id: 2, ok: true }]);
+console.log('[smoke] Worker entry point owns exactly one message handler PASSED');
+`;
+    writeFileSync(join(consumerDir, 'smoke-worker.mjs'), workerSmokeScript);
+    console.log(run('node', ['smoke-worker.mjs'], consumerDir).trim());
+
     // 4. Verify esbuild browser bundle of evb-pdf-rs (zero node:* leakage).
     const browserEntry = join(consumerDir, 'browser-entry.js');
     writeFileSync(
