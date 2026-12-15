@@ -468,3 +468,53 @@ fn tile_region_path_differs_from_stock_only_by_sample_rounding() {
         }
     }
 }
+
+#[test]
+fn stencil_mask_tiles_reuse_cached_pixmap_and_match_stock_with_invisible_ocr() {
+    let (width, height) = (320, 400);
+    let bitmap = bilevel_text_bitmap(width, height);
+    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&bitmap, 6);
+    let media = (160.0, 200.0);
+    let pdf = page_pdf(
+        vec![
+            stream(
+                &format!(
+                    "/Type /XObject /Subtype /Image /Width {width} /Height {height} /ImageMask true /BitsPerComponent 1 /Filter /FlateDecode"
+                ),
+                &compressed,
+            ),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ],
+        media,
+        "/XObject << /Im0 1 0 R >> /Font << /F0 2 0 R >>",
+        "0 0 0 rg 0 0 160 200 re f \
+         1 1 1 rg q 160 0 0 200 0 0 cm /Im0 Do Q \
+         BT /F0 12 Tf 3 Tr 10 100 Td (Hidden OCR text layer) Tj ET",
+    );
+    let mut slice = SinglePageSlice::open(pdf.clone()).unwrap();
+
+    // Downscaled multi-tile grid caches the drawn stencil pixmap across tiles.
+    assert_tiles_match_stock(
+        &mut slice,
+        &pdf,
+        media,
+        0.75,
+        (2, 2),
+        TileBackground::OpaqueWhite,
+    );
+    let (bytes, decoded, drawn) = slice.image_cache_stats();
+    assert_eq!((decoded, drawn), (0, 1));
+    assert!(bytes > 0);
+
+    // Upscaled multi-tile grid caches a second drawn pixmap and still matches stock.
+    assert_tiles_match_stock(
+        &mut slice,
+        &pdf,
+        media,
+        2.5,
+        (2, 2),
+        TileBackground::Transparent,
+    );
+    let (_, decoded2, drawn2) = slice.image_cache_stats();
+    assert_eq!((decoded2, drawn2), (0, 2));
+}

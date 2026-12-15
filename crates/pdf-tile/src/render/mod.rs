@@ -35,6 +35,7 @@ mod image_cache;
 mod mask;
 mod paint;
 mod path;
+mod resample;
 mod tiling;
 
 type OutlineCache = FxHashMap<(u128, u32), Option<Rc<BezPath>>>;
@@ -163,6 +164,10 @@ impl<'a, 'r> Device<'a> for Renderer<'r> {
         draw_mode: &DrawMode,
     ) {
         Self::draw_glyph_run(self, glyph_run, props, draw_mode);
+    }
+
+    fn needs_invisible_text(&self) -> bool {
+        false
     }
 }
 

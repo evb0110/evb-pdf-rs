@@ -1,4 +1,8 @@
-use super::image_cache::{DecodedRaster, DrawnImage, DrawnKey};
+use super::image_cache::{DecodedRaster, DecodedStencil, DrawnImage, DrawnKey};
+use super::resample::{
+    resample_packed_bilevel_hermite_region, try_decode_ccitt_raster_packed,
+    try_decode_ccitt_stencil_packed, PackedBilevel,
+};
 use super::Renderer;
 use fearless_simd::{mask8x32, u16x16, u8x32, Level, Select, Simd, SimdBase, SimdInto};
 use hayro_interpret::util::x_y_advances;
@@ -85,6 +89,10 @@ enum ImagePlanes<'p> {
     /// One color under straight alpha, premultiplied on expansion.
     SolidAlpha([u8; 3], &'p [u8]),
     PremultipliedRgba(&'p [u8]),
+    /// Compact 1-bit packed opaque grayscale (expanded directly on crop).
+    PackedGray(&'p PackedBilevel),
+    /// Compact 1-bit packed stencil under a solid fill color.
+    PackedSolidAlpha([u8; 3], &'p PackedBilevel),
 }
 
 /// EVB: upstream's size and quality decisions for one image draw.
@@ -123,9 +131,19 @@ impl ImagePlanes<'_> {
     /// Premultiplied RGBA8 for the pixel columns `x0..x1` of rows `y0..y1`.
     /// Each pixel gets exactly the value upstream computes for the whole image.
     fn expand(&self, level: Level, width: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> Vec<u8> {
+        match self {
+            Self::PackedGray(packed) => return packed.expand_rgba_region(x0, y0, x1, y1, None),
+            Self::PackedSolidAlpha(color, packed) => {
+                return packed.expand_rgba_region(x0, y0, x1, y1, Some(*color));
+            }
+            _ => {}
+        }
+
         let width = width as usize;
         let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
-        let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+        let region_w = x1 - x0;
+        let region_h = y1 - y0;
+        let mut out = vec![0u8; region_w * region_h * 4];
         fn row(
             data: &[u8],
             width: usize,
@@ -136,58 +154,99 @@ impl ImagePlanes<'_> {
         ) -> &[u8] {
             &data[(y * width + x0) * channels..(y * width + x1) * channels]
         }
-        let mut premultiply = false;
-        for y in y0..y1 {
-            match self {
-                Self::Luma(luma) => {
-                    out.extend(
+
+        match self {
+            Self::Luma(luma) => {
+                let out_px = out.as_chunks_mut::<4>().0;
+                if x0 == 0 && x1 == width {
+                    for (dst, &g) in out_px.iter_mut().zip(&luma[y0 * width..y1 * width]) {
+                        *dst = [g, g, g, 255];
+                    }
+                } else {
+                    for (dy, y) in (y0..y1).enumerate() {
+                        let dst_row = &mut out_px[dy * region_w..(dy + 1) * region_w];
+                        for (dst, &g) in dst_row.iter_mut().zip(row(luma, width, x0, x1, y, 1)) {
+                            *dst = [g, g, g, 255];
+                        }
+                    }
+                }
+            }
+            Self::Rgb(rgb) => {
+                let out_px = out.as_chunks_mut::<4>().0;
+                for (dy, y) in (y0..y1).enumerate() {
+                    let dst_row = &mut out_px[dy * region_w..(dy + 1) * region_w];
+                    for (dst, px) in dst_row
+                        .iter_mut()
+                        .zip(row(rgb, width, x0, x1, y, 3).as_chunks::<3>().0)
+                    {
+                        *dst = [px[0], px[1], px[2], 255];
+                    }
+                }
+            }
+            Self::LumaAlpha(luma, alpha) => {
+                let out_px = out.as_chunks_mut::<4>().0;
+                for (dy, y) in (y0..y1).enumerate() {
+                    let dst_row = &mut out_px[dy * region_w..(dy + 1) * region_w];
+                    for (dst, (&g, &a)) in dst_row.iter_mut().zip(
                         row(luma, width, x0, x1, y, 1)
                             .iter()
-                            .flat_map(|g| [*g, *g, *g, 255]),
-                    );
+                            .zip(row(alpha, width, x0, x1, y, 1)),
+                    ) {
+                        *dst = [g, g, g, a];
+                    }
                 }
-                Self::Rgb(rgb) => out.extend(
-                    row(rgb, width, x0, x1, y, 3)
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255]),
-                ),
-                Self::LumaAlpha(luma, alpha) => {
-                    premultiply = true;
-                    out.extend(
-                        row(luma, width, x0, x1, y, 1)
-                            .iter()
-                            .zip(row(alpha, width, x0, x1, y, 1))
-                            .flat_map(|(g, a)| [*g, *g, *g, *a]),
-                    );
-                }
-                Self::RgbAlpha(rgb, alpha) => {
-                    premultiply = true;
-                    out.extend(
+                premultiply_rgba(level, &mut out);
+            }
+            Self::RgbAlpha(rgb, alpha) => {
+                let out_px = out.as_chunks_mut::<4>().0;
+                for (dy, y) in (y0..y1).enumerate() {
+                    let dst_row = &mut out_px[dy * region_w..(dy + 1) * region_w];
+                    for (dst, (px, &a)) in dst_row.iter_mut().zip(
                         row(rgb, width, x0, x1, y, 3)
                             .as_chunks::<3>()
                             .0
                             .iter()
-                            .zip(row(alpha, width, x0, x1, y, 1))
-                            .flat_map(|(rgb, a)| [rgb[0], rgb[1], rgb[2], *a]),
-                    );
+                            .zip(row(alpha, width, x0, x1, y, 1)),
+                    ) {
+                        *dst = [px[0], px[1], px[2], a];
+                    }
                 }
-                Self::SolidAlpha([r, g, b], alpha) => {
-                    premultiply = true;
-                    out.extend(
-                        row(alpha, width, x0, x1, y, 1)
-                            .iter()
-                            .flat_map(|a| [*r, *g, *b, *a]),
-                    );
-                }
-                Self::PremultipliedRgba(rgba) => {
-                    out.extend_from_slice(row(rgba, width, x0, x1, y, 4))
+                premultiply_rgba(level, &mut out);
+            }
+            Self::SolidAlpha([r, g, b], alpha) => {
+                // Single-pass premultiplied [u8; 4] LUT matches `premultiply_rgba` (`div_255`)
+                // bit-for-bit without a second pass over the RGBA buffer.
+                let lut: [[u8; 4]; 256] = std::array::from_fn(|a| {
+                    let au = a as u16;
+                    [
+                        div_255(u16::from(*r) * au) as u8,
+                        div_255(u16::from(*g) * au) as u8,
+                        div_255(u16::from(*b) * au) as u8,
+                        a as u8,
+                    ]
+                });
+                let out_px = out.as_chunks_mut::<4>().0;
+                if x0 == 0 && x1 == width {
+                    let src = &alpha[y0 * width..y1 * width];
+                    for (dst, &a) in out_px.iter_mut().zip(src) {
+                        *dst = lut[usize::from(a)];
+                    }
+                } else {
+                    for (dy, y) in (y0..y1).enumerate() {
+                        let dst_row = &mut out_px[dy * region_w..(dy + 1) * region_w];
+                        for (dst, &a) in dst_row.iter_mut().zip(row(alpha, width, x0, x1, y, 1)) {
+                            *dst = lut[usize::from(a)];
+                        }
+                    }
                 }
             }
-        }
-        if premultiply {
-            premultiply_rgba(level, &mut out);
+            Self::PremultipliedRgba(rgba) => {
+                for (dy, y) in (y0..y1).enumerate() {
+                    let dst_row = &mut out[dy * region_w * 4..(dy + 1) * region_w * 4];
+                    dst_row.copy_from_slice(row(rgba, width, x0, x1, y, 4));
+                }
+            }
+            Self::PackedGray(_) | Self::PackedSolidAlpha(_, _) => unreachable!(),
         }
         out
     }
@@ -265,23 +324,257 @@ impl Renderer<'_> {
     /// resampled, the decoded pixels are released before expansion, as upstream
     /// releases them.
     fn draw_decoded(&mut self, decoded: Rc<DecodedRaster>, drawn_key: Option<(DrawnKey, Affine)>) {
-        let image_data = RenderImageData::from(&decoded.image);
-        let alpha_data = decoded.alpha.as_ref();
-        let plan = match self.plan_image(&image_data, alpha_data) {
-            Some(plan) if plan.whole => plan,
-            _ => return self.draw_image(image_data, alpha_data),
+        match &*decoded {
+            DecodedRaster::PackedGray(packed) => {
+                let plan = self.plan_packed(packed, false);
+                if !plan.needs_resize {
+                    let key = plan.whole.then_some(drawn_key).flatten();
+                    self.draw_planes(&plan, ImagePlanes::PackedGray(packed), key);
+                    return;
+                }
+                if plan.whole {
+                    let resized = resample_packed_bilevel_hermite_region(
+                        packed,
+                        plan.size.0,
+                        plan.size.1,
+                        None,
+                    )
+                    .unwrap_or_else(|| {
+                        let full = expand_packed_to_luma(packed);
+                        resize_image_data(
+                            &self.global.scaler,
+                            &full,
+                            packed.width,
+                            packed.height,
+                            plan.size.0,
+                            plan.size.1,
+                            ImagePixelFormat::Luma,
+                        )
+                    });
+                    if let Some((key, _)) = drawn_key {
+                        self.global.image_cache.borrow_mut().release_decoded(key);
+                    }
+                    drop(decoded);
+                    self.draw_planes(&plan, ImagePlanes::Luma(&resized), drawn_key);
+                } else {
+                    let image_transform = plan.cur_transform * plan.additional_transform;
+                    let Some((x0, y0, x1, y1)) =
+                        self.visible_image_region(image_transform, plan.size.0, plan.size.1)
+                    else {
+                        return;
+                    };
+                    if let Some(cropped) = resample_packed_bilevel_hermite_region(
+                        packed,
+                        plan.size.0,
+                        plan.size.1,
+                        Some((x0, y0, x1, y1)),
+                    ) {
+                        self.draw_cropped_planes(
+                            &plan,
+                            ImagePlanes::Luma(&cropped),
+                            x0,
+                            y0,
+                            x1 - x0,
+                            y1 - y0,
+                        );
+                    } else {
+                        let full = expand_packed_to_luma(packed);
+                        let resized = resize_image_data(
+                            &self.global.scaler,
+                            &full,
+                            packed.width,
+                            packed.height,
+                            plan.size.0,
+                            plan.size.1,
+                            ImagePixelFormat::Luma,
+                        );
+                        self.draw_planes(&plan, ImagePlanes::Luma(&resized), None);
+                    }
+                }
+            }
+            DecodedRaster::Standard { image, alpha } => {
+                let image_data = RenderImageData::from(image);
+                let alpha_data = alpha.as_ref();
+                let plan = match self.plan_image(&image_data, alpha_data) {
+                    Some(plan) if plan.whole => plan,
+                    _ => return self.draw_image(image_data, alpha_data),
+                };
+                if !plan.needs_resize {
+                    let planes = unscaled_planes(&image_data, alpha_data)
+                        .expect("a decoded image has its own planes");
+                    return self.draw_planes(&plan, planes, drawn_key);
+                }
+                let planes = self.resize_planes(&image_data, alpha_data, &plan);
+                if let Some((key, _)) = drawn_key {
+                    self.global.image_cache.borrow_mut().release_decoded(key);
+                }
+                drop(decoded);
+                self.draw_planes(&plan, ImagePlanes::from(&planes), drawn_key);
+            }
+        }
+    }
+
+    /// EVB: draw a cached or packed stencil mask under solid fill `color`.
+    fn draw_decoded_stencil(
+        &mut self,
+        decoded: Rc<DecodedStencil>,
+        color: [u8; 3],
+        drawn_key: Option<(DrawnKey, Affine)>,
+    ) {
+        match &*decoded {
+            DecodedStencil::Packed(packed) => {
+                let plan = self.plan_packed(packed, true);
+                if !plan.needs_resize {
+                    let key = plan.whole.then_some(drawn_key).flatten();
+                    self.draw_planes(&plan, ImagePlanes::PackedSolidAlpha(color, packed), key);
+                    return;
+                }
+                if plan.whole {
+                    let resized = resample_packed_bilevel_hermite_region(
+                        packed,
+                        plan.size.0,
+                        plan.size.1,
+                        None,
+                    )
+                    .unwrap_or_else(|| {
+                        let full = expand_packed_to_luma(packed);
+                        resize_image_data(
+                            &self.global.scaler,
+                            &full,
+                            packed.width,
+                            packed.height,
+                            plan.size.0,
+                            plan.size.1,
+                            ImagePixelFormat::Luma,
+                        )
+                    });
+                    if let Some((key, _)) = drawn_key {
+                        self.global.image_cache.borrow_mut().release_decoded(key);
+                    }
+                    drop(decoded);
+                    self.draw_planes(&plan, ImagePlanes::SolidAlpha(color, &resized), drawn_key);
+                } else {
+                    let image_transform = plan.cur_transform * plan.additional_transform;
+                    let Some((x0, y0, x1, y1)) =
+                        self.visible_image_region(image_transform, plan.size.0, plan.size.1)
+                    else {
+                        return;
+                    };
+                    if let Some(cropped) = resample_packed_bilevel_hermite_region(
+                        packed,
+                        plan.size.0,
+                        plan.size.1,
+                        Some((x0, y0, x1, y1)),
+                    ) {
+                        self.draw_cropped_planes(
+                            &plan,
+                            ImagePlanes::SolidAlpha(color, &cropped),
+                            x0,
+                            y0,
+                            x1 - x0,
+                            y1 - y0,
+                        );
+                    } else {
+                        let full = expand_packed_to_luma(packed);
+                        let resized = resize_image_data(
+                            &self.global.scaler,
+                            &full,
+                            packed.width,
+                            packed.height,
+                            plan.size.0,
+                            plan.size.1,
+                            ImagePixelFormat::Luma,
+                        );
+                        self.draw_planes(&plan, ImagePlanes::SolidAlpha(color, &resized), None);
+                    }
+                }
+            }
+            DecodedStencil::Luma(stencil) => {
+                let image_data = RenderImageData::Solid(SolidColorImage {
+                    color,
+                    width: stencil.width,
+                    height: stencil.height,
+                    interpolate: stencil.interpolate,
+                });
+                let plan = match self.plan_image(&image_data, Some(stencil)) {
+                    Some(plan) if plan.whole => plan,
+                    _ => return self.draw_image(image_data, Some(stencil)),
+                };
+                if !plan.needs_resize {
+                    let planes = ImagePlanes::SolidAlpha(color, &stencil.data);
+                    return self.draw_planes(&plan, planes, drawn_key);
+                }
+                let planes = self.resize_planes(&image_data, Some(stencil), &plan);
+                if let Some((key, _)) = drawn_key {
+                    self.global.image_cache.borrow_mut().release_decoded(key);
+                }
+                drop(decoded);
+                self.draw_planes(&plan, ImagePlanes::from(&planes), drawn_key);
+            }
+        }
+    }
+
+    /// EVB: `plan_image` equivalent for a 1-bit `PackedBilevel` raster or stencil.
+    fn plan_packed(&self, packed: &PackedBilevel, may_have_transparency: bool) -> ImagePlan {
+        let cur_transform = *self.ctx.transform();
+        let mut additional_transform = Affine::IDENTITY;
+        let (x_scale, y_scale) = {
+            let (x, y) = x_y_advances(&cur_transform);
+            (x.length() as f32, y.length() as f32)
         };
-        if !plan.needs_resize {
-            let planes = unscaled_planes(&image_data, alpha_data)
-                .expect("a decoded image has its own planes");
-            return self.draw_planes(&plan, planes, drawn_key);
+        let img_width = packed.width;
+        let img_height = packed.height;
+        let interpolate = packed.interpolate || self.global.force_image_interpolation;
+
+        let mut quality = if interpolate {
+            ImageQuality::Medium
+        } else {
+            ImageQuality::Low
+        };
+        let mut has_alpha = may_have_transparency;
+        let needs_resize = x_scale < 1.0 || y_scale < 1.0;
+        let (new_width, new_height) = if needs_resize {
+            let w = (img_width as f32 * x_scale)
+                .ceil()
+                .max(1.0)
+                .min((u16::MAX / 2) as f32) as u32;
+            let h = (img_height as f32 * y_scale)
+                .ceil()
+                .max(1.0)
+                .min((u16::MAX / 2) as f32) as u32;
+            if self.in_type3_glyph {
+                quality = ImageQuality::High;
+            }
+            (w, h)
+        } else {
+            (img_width, img_height)
+        };
+
+        if needs_resize {
+            additional_transform = Affine::scale_non_uniform(
+                img_width as f64 / new_width as f64,
+                img_height as f64 / new_height as f64,
+            );
         }
-        let planes = self.resize_planes(&image_data, alpha_data, &plan);
-        if let Some((key, _)) = drawn_key {
-            self.global.image_cache.borrow_mut().release_decoded(key);
+        let padded = self.in_type3_glyph;
+        if padded {
+            additional_transform *= Affine::translate((-2.0, -2.0));
+            has_alpha = true;
         }
-        drop(decoded);
-        self.draw_planes(&plan, ImagePlanes::from(&planes), drawn_key);
+        let pixmap_bytes = (new_width as usize + 4) * (new_height as usize + 4) * 4;
+        let whole = padded || self.global.image_cache.borrow().fits(pixmap_bytes);
+
+        ImagePlan {
+            cur_transform,
+            additional_transform,
+            quality,
+            may_have_transparency: has_alpha,
+            needs_resize,
+            source_size: (img_width, img_height),
+            size: (new_width, new_height),
+            padded,
+            whole,
+        }
     }
 
     /// EVB: upstream's size and quality decisions for one image draw, or `None`
@@ -438,6 +731,31 @@ impl Renderer<'_> {
         );
     }
 
+    /// EVB: draw a pre-cropped plane buffer positioned at `(x0, y0)` with dimensions `crop_w x crop_h`.
+    fn draw_cropped_planes(
+        &mut self,
+        plan: &ImagePlan,
+        planes: ImagePlanes<'_>,
+        x0: u32,
+        y0: u32,
+        crop_w: u32,
+        crop_h: u32,
+    ) {
+        let rgba_data = planes.expand(self.global.level, crop_w, 0, 0, crop_w, crop_h);
+        let pixmap = Arc::new(Pixmap::from_parts(
+            rgba_data,
+            crop_w as u16,
+            crop_h as u16,
+            PixelMetadata {
+                may_have_transparency: plan.may_have_transparency,
+                ..Default::default()
+            },
+        ));
+        let image_transform = plan.cur_transform * plan.additional_transform;
+        let crop = Affine::translate((f64::from(x0), f64::from(y0)));
+        self.draw_pixmap(pixmap, plan.quality, image_transform * crop);
+    }
+
     /// EVB: upstream's resampling branches, kept apart so the decoded source
     /// can be released before expansion.
     fn resize_planes(
@@ -571,109 +889,182 @@ impl Renderer<'_> {
 
         match image {
             hayro_interpret::Image::Stencil(s) => {
-                s.with_stencil(
-                    |stencil, paint| {
-                        transform *= Affine::scale_non_uniform(
-                            stencil.scale_factors.0 as f64,
-                            stencil.scale_factors.1 as f64,
-                        );
+                // EVB: reuse cached drawn pixmaps or packed 1-bit CCITT stencils
+                // across tiles instead of re-decoding the full mask per tile.
+                let target = (target_width, target_height);
+                let key = self.global.image_cache.borrow().stencil_key(&s, target);
+                let paint = s.paint();
+                match paint {
+                    Paint::Color(c) => {
+                        let color = c.to_rgba().to_rgba8();
+                        let rgb = [color[0], color[1], color[2]];
+                        let alpha = color[3];
+                        let drawn_key = key
+                            .map(|k| DrawnKey::new_stencil(k, transform, rgb, self.in_type3_glyph));
+                        let drawn =
+                            drawn_key.and_then(|k| self.global.image_cache.borrow_mut().drawn(k));
 
-                        match paint {
-                            Paint::Color(c) => {
-                                let color = c.to_rgba().to_rgba8();
-                                let alpha = color[3];
+                        let blend_mode = self.ctx.blend_mode();
+                        let push_layer = alpha != 255 || blend_mode != peniko::BlendMode::default();
 
-                                let blend_mode = self.ctx.blend_mode();
-                                let push_layer =
-                                    alpha != 255 || blend_mode != peniko::BlendMode::default();
-                                self.ctx.set_transform(transform);
-                                if push_layer {
-                                    self.ctx.push_layer(
-                                        None,
-                                        Some(blend_mode),
-                                        Some(alpha as f32 / 255.0),
-                                        None,
-                                        None,
-                                    );
-                                }
-                                let old_rule = *self.ctx.fill_rule();
-                                self.ctx.set_fill_rule(Fill::NonZero);
-
-                                self.draw_image(
-                                    RenderImageData::Solid(SolidColorImage {
-                                        color: [color[0], color[1], color[2]],
-                                        width: stencil.width,
-                                        height: stencil.height,
-                                        interpolate: stencil.interpolate,
-                                    }),
-                                    Some(&stencil),
-                                );
-
-                                if push_layer {
-                                    self.ctx.pop_layer();
-                                }
-
-                                self.ctx.set_fill_rule(old_rule);
-                            }
-                            Paint::Pattern(_) => {
-                                let (width, height) = (self.ctx.width(), self.ctx.height());
-                                let stencil_rect = Rect::new(
-                                    0.0,
-                                    0.0,
-                                    stencil.width as f64,
-                                    stencil.height as f64,
-                                );
-                                let mask_pix = {
-                                    let rgb_bytes = ImageData::Rgb(RgbData {
-                                        data: vec![
-                                            255;
-                                            stencil.width as usize
-                                                * stencil.height as usize
-                                                * 3
-                                        ],
-                                        width: stencil.width,
-                                        height: stencil.height,
-                                        interpolate: stencil.interpolate,
-                                        scale_factors: stencil.scale_factors,
-                                    });
-                                    let mut ctx = self.child_context(width, height);
-                                    let mut sub_renderer = Renderer::new(&mut ctx, self.global);
-                                    let mut sub_pix = Pixmap::new(width, height);
-                                    sub_renderer.ctx.set_transform(transform);
-                                    sub_renderer.draw_image(
-                                        RenderImageData::from(&rgb_bytes),
-                                        Some(&stencil),
-                                    );
-                                    sub_renderer.ctx.flush();
-                                    let mut resources = vello_cpu::Resources::default();
-                                    sub_renderer.ctx.render(&mut sub_pix, &mut resources);
-                                    sub_pix
-                                };
-
+                        if let Some(drawn) = drawn {
+                            let image_transform = transform * drawn.scale;
+                            self.ctx.set_transform(image_transform);
+                            if push_layer {
                                 self.ctx.push_layer(
                                     None,
-                                    Some(self.ctx.blend_mode()),
+                                    Some(blend_mode),
+                                    Some(alpha as f32 / 255.0),
                                     None,
-                                    Some(Mask::new_luminance(&mask_pix)),
                                     None,
                                 );
-                                self.ctx.set_transform(transform);
-
-                                let clip_path = self.set_paint(paint, || stencil_rect, false);
-                                if let Some(clip_path) = clip_path.as_ref() {
-                                    self.push_clip_path_inner(clip_path, FillRule::NonZero);
-                                }
-                                self.ctx.fill_rect(&stencil_rect);
-                                if clip_path.is_some() {
-                                    self.ctx.pop_clip();
-                                }
-
+                            }
+                            let old_rule = *self.ctx.fill_rule();
+                            self.ctx.set_fill_rule(Fill::NonZero);
+                            self.draw_pixmap(
+                                drawn.pixmap.clone(),
+                                drawn.quality,
+                                image_transform * drawn.additional,
+                            );
+                            if push_layer {
                                 self.ctx.pop_layer();
                             }
+                            self.ctx.set_fill_rule(old_rule);
+                            self.ctx
+                                .set_aliasing_threshold(self.global.aliasing_threshold);
+                            return;
+                        }
+
+                        let cached = key
+                            .and_then(|k| self.global.image_cache.borrow_mut().decoded_stencil(k));
+                        let decoded = match cached {
+                            Some(decoded) => decoded,
+                            None => {
+                                let mut decoded = try_decode_ccitt_stencil_packed(
+                                    s.stream(),
+                                    s.width(),
+                                    s.height(),
+                                    s.interpolate(),
+                                )
+                                .map(DecodedStencil::Packed);
+                                if decoded.is_none() {
+                                    s.with_stencil(
+                                        |luma, _| decoded = Some(DecodedStencil::Luma(luma)),
+                                        Some(target),
+                                    );
+                                }
+                                let Some(decoded) = decoded else {
+                                    self.ctx
+                                        .set_aliasing_threshold(self.global.aliasing_threshold);
+                                    return;
+                                };
+                                match key {
+                                    Some(k) => self
+                                        .global
+                                        .image_cache
+                                        .borrow_mut()
+                                        .insert_decoded_stencil(k, decoded),
+                                    None => Rc::new(decoded),
+                                }
+                            }
                         };
-                    },
-                    Some((target_width, target_height)),
-                );
+
+                        let (sx, sy) = decoded.scale_factors();
+                        let scale = Affine::scale_non_uniform(sx as f64, sy as f64);
+                        transform *= scale;
+                        self.ctx.set_transform(transform);
+                        if push_layer {
+                            self.ctx.push_layer(
+                                None,
+                                Some(blend_mode),
+                                Some(alpha as f32 / 255.0),
+                                None,
+                                None,
+                            );
+                        }
+                        let old_rule = *self.ctx.fill_rule();
+                        self.ctx.set_fill_rule(Fill::NonZero);
+
+                        self.draw_decoded_stencil(decoded, rgb, drawn_key.map(|k| (k, scale)));
+
+                        if push_layer {
+                            self.ctx.pop_layer();
+                        }
+                        self.ctx.set_fill_rule(old_rule);
+                    }
+                    Paint::Pattern(_) => {
+                        let cached = key
+                            .and_then(|k| self.global.image_cache.borrow_mut().decoded_stencil(k));
+                        let decoded = match cached {
+                            Some(decoded) => decoded,
+                            None => {
+                                let mut decoded = try_decode_ccitt_stencil_packed(
+                                    s.stream(),
+                                    s.width(),
+                                    s.height(),
+                                    s.interpolate(),
+                                )
+                                .map(DecodedStencil::Packed);
+                                if decoded.is_none() {
+                                    s.with_stencil(
+                                        |luma, _| decoded = Some(DecodedStencil::Luma(luma)),
+                                        Some(target),
+                                    );
+                                }
+                                let Some(decoded) = decoded else {
+                                    self.ctx
+                                        .set_aliasing_threshold(self.global.aliasing_threshold);
+                                    return;
+                                };
+                                match key {
+                                    Some(k) => self
+                                        .global
+                                        .image_cache
+                                        .borrow_mut()
+                                        .insert_decoded_stencil(k, decoded),
+                                    None => Rc::new(decoded),
+                                }
+                            }
+                        };
+
+                        let (sx, sy) = decoded.scale_factors();
+                        transform *= Affine::scale_non_uniform(sx as f64, sy as f64);
+                        let (width, height) = (self.ctx.width(), self.ctx.height());
+                        let stencil_rect =
+                            Rect::new(0.0, 0.0, decoded.width() as f64, decoded.height() as f64);
+                        let mask_pix = {
+                            let mut ctx = self.child_context(width, height);
+                            let mut sub_renderer = Renderer::new(&mut ctx, self.global);
+                            let mut sub_pix = Pixmap::new(width, height);
+                            sub_renderer.ctx.set_transform(transform);
+                            sub_renderer.draw_decoded_stencil(decoded, [255, 255, 255], None);
+                            sub_renderer.ctx.flush();
+                            let mut resources = vello_cpu::Resources::default();
+                            sub_renderer.ctx.render(&mut sub_pix, &mut resources);
+                            sub_pix
+                        };
+
+                        self.ctx.push_layer(
+                            None,
+                            Some(self.ctx.blend_mode()),
+                            None,
+                            Some(Mask::new_luminance(&mask_pix)),
+                            None,
+                        );
+                        self.ctx.set_transform(transform);
+
+                        let clip_path = self.set_paint(paint, || stencil_rect, false);
+                        if let Some(clip_path) = clip_path.as_ref() {
+                            self.push_clip_path_inner(clip_path, FillRule::NonZero);
+                        }
+                        self.ctx.fill_rect(&stencil_rect);
+                        if clip_path.is_some() {
+                            self.ctx.pop_clip();
+                        }
+
+                        self.ctx.pop_layer();
+                    }
+                }
             }
             hayro_interpret::Image::Raster(r) => {
                 // EVB: when the image's pixels cannot depend on the draw site,
@@ -699,11 +1090,25 @@ impl Renderer<'_> {
                 let decoded = match cached {
                     Some(decoded) => decoded,
                     None => {
-                        let mut decoded = None;
-                        r.with_rgba(
-                            |image, alpha| decoded = Some(DecodedRaster { image, alpha }),
-                            Some(target),
-                        );
+                        let mut decoded = if self.global.image_cache.borrow().is_enabled() {
+                            try_decode_ccitt_raster_packed(
+                                r.stream(),
+                                r.width(),
+                                r.height(),
+                                r.interpolate(),
+                            )
+                            .map(DecodedRaster::PackedGray)
+                        } else {
+                            None
+                        };
+                        if decoded.is_none() {
+                            r.with_rgba(
+                                |image, alpha| {
+                                    decoded = Some(DecodedRaster::Standard { image, alpha })
+                                },
+                                Some(target),
+                            );
+                        }
                         let Some(decoded) = decoded else {
                             self.ctx
                                 .set_aliasing_threshold(self.global.aliasing_threshold);
@@ -719,7 +1124,7 @@ impl Renderer<'_> {
                         }
                     }
                 };
-                let (sx, sy) = decoded.image.scale_factors();
+                let (sx, sy) = decoded.scale_factors();
                 let scale = Affine::scale_non_uniform(sx as f64, sy as f64);
                 transform *= scale;
                 self.ctx.set_transform(transform);
@@ -767,6 +1172,30 @@ impl<S: Simd> Splat4thExt for u8x32<S> {
         ]
         .simd_into(self.simd)
     }
+}
+
+/// Expand a whole 1-bit `PackedBilevel` into a dense 8-bit `Luma` slice
+/// (fallback only when `resample_packed_bilevel_hermite` declines).
+fn expand_packed_to_luma(packed: &PackedBilevel) -> Vec<u8> {
+    let w = packed.width as usize;
+    let h = packed.height as usize;
+    let mut out = vec![0u8; w * h];
+    for y in 0..h {
+        let dst = &mut out[y * w..(y + 1) * w];
+        if let Some(solid) = packed.row_uniform(y) {
+            if solid != 0 {
+                dst.fill(solid);
+            }
+            continue;
+        }
+        let row = &packed.data[y * packed.stride..(y + 1) * packed.stride];
+        for (x, slot) in dst.iter_mut().enumerate() {
+            if ((row[x >> 3] >> (7 - (x & 7))) & 1) != 0 {
+                *slot = 255;
+            }
+        }
+    }
+    out
 }
 
 // EVB: the resampling helpers borrow their input.

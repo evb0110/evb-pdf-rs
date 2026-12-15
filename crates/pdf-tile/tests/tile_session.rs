@@ -884,8 +884,8 @@ fn bounds_malformed_abi_and_clear_old_first() {
         );
     }
 
-    // Hard 4,000,000 px ceiling
-    for (w, h) in [(2001, 2000), (2048, 2048)] {
+    // Hard 8,500,000 px ceiling
+    for (w, h) in [(4000, 2126), (3000, 3000)] {
         assert_eq!(
             session
                 .handle_request(&encode_render(w, h, 0, valid_m))
@@ -895,7 +895,7 @@ fn bounds_malformed_abi_and_clear_old_first() {
         );
     }
 
-    // Exact 4,000,000 px tile succeeds, then shrinking to small tile reuses session cleanly
+    // 4,000,000 px tile succeeds, then shrinking to small tile reuses session cleanly
     let exact_4mp = session
         .handle_request(&encode_render(
             2000,

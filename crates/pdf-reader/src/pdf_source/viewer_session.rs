@@ -18,8 +18,71 @@ use crate::pdf_source::{
 };
 use crate::types::{domain_error, Result};
 use evb_pdf_wasm_support::NativeErrorCode;
-use lopdf::Object;
+use lopdf::{Object, ObjectId};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{self, Write};
+use std::rc::Rc;
+
+const MAX_CACHED_PAGE_TREE_OBJECTS: usize = 256;
+const MAX_CACHED_PAGE_BRANCHES: usize = 4_096;
+
+/// Bounded session-scoped cache of parsed `/Catalog`, `/Pages` tree nodes, and
+/// verified `page_number -> (page_id, raw_ancestors)` branches so large
+/// documents do not re-parse the root `/Pages` `/Kids` array on every page.
+#[derive(Default)]
+pub struct PageTreeCache {
+    /// Cached `/Catalog` and `/Pages` dictionaries (never page content or images).
+    pub(super) tree_objects: HashMap<ObjectId, Object>,
+    /// Verified `(verified_page_id, raw_ancestors)` per 1-based page number.
+    pub(super) branches: HashMap<u32, (ObjectId, Vec<ObjectId>)>,
+}
+
+impl PageTreeCache {
+    pub(super) fn get_branch(&self, page_number: u32) -> Option<(ObjectId, Vec<ObjectId>)> {
+        self.branches.get(&page_number).cloned()
+    }
+
+    pub(super) fn seed_tree_objects(&self, target: &mut lopdf::Document) {
+        for (&id, obj) in &self.tree_objects {
+            target.objects.entry(id).or_insert_with(|| obj.clone());
+        }
+    }
+
+    pub(super) fn record_branch(
+        &mut self,
+        page_number: u32,
+        page_id: ObjectId,
+        ancestors: &[ObjectId],
+        doc: &lopdf::Document,
+    ) {
+        if self.branches.len() < MAX_CACHED_PAGE_BRANCHES {
+            self.branches
+                .insert(page_number, (page_id, ancestors.to_vec()));
+        }
+        if let Ok(root_id) = doc.trailer.get(b"Root").and_then(Object::as_reference) {
+            self.record_tree_object(root_id, doc);
+        }
+        for &ancestor_id in ancestors {
+            self.record_tree_object(ancestor_id, doc);
+        }
+    }
+
+    fn record_tree_object(&mut self, id: ObjectId, doc: &lopdf::Document) {
+        if self.tree_objects.len() >= MAX_CACHED_PAGE_TREE_OBJECTS
+            || self.tree_objects.contains_key(&id)
+        {
+            return;
+        }
+        if let Some(obj) = doc.objects.get(&id) {
+            if !matches!(obj, Object::Stream(_)) {
+                self.tree_objects.insert(id, obj.clone());
+            }
+        }
+    }
+}
+
+pub type SharedPageTreeCache = Rc<RefCell<PageTreeCache>>;
 
 /// The decoded object streams a session keeps, against one request's 32 MiB.
 const SESSION_OBJECT_STREAM_CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -273,6 +336,7 @@ pub struct ViewerIndexes {
     viewer: Option<XrefIndex>,
     standard: Option<XrefIndex>,
     object_streams: SharedObjectStreams,
+    page_tree: SharedPageTreeCache,
 }
 
 impl ViewerIndexes {
@@ -285,7 +349,13 @@ impl ViewerIndexes {
             viewer: None,
             standard: None,
             object_streams: SharedObjectStreams::default(),
+            page_tree: SharedPageTreeCache::default(),
         })
+    }
+
+    /// Returns the session's shared page-tree branch cache.
+    pub(super) fn page_tree_cache(&self) -> SharedPageTreeCache {
+        self.page_tree.clone()
     }
 
     /// Builds `headers`' index from `bytes` unless it is built.

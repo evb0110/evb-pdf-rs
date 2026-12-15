@@ -135,8 +135,10 @@ export {
 
 export {
     chooseSubtileGrid,
+    createPdfPageTileRunner,
     openPdfPageTileSession,
     renderPdfPageTile,
+    type IPdfPageTileRunner,
     type IPdfPageTileSession,
     type ISubtileGrid,
     type TPdfPageTileRenderRequest,

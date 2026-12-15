@@ -29,7 +29,7 @@ import {
     type TPdfViewerData,
     type TPdfViewerQuery,
 } from './schemas';
-import { openPdfPageTileSession, type IPdfPageTileSession } from './tileSession';
+import { createPdfPageTileRunner, type IPdfPageTileSession } from './tileSession';
 import type { IPdfDocument, IPdfRangeSource, IPdfWorkerLike, TOpenPdfDocumentOptions, TWasmBinarySource } from './types';
 import {
     DEFAULT_WASM_MEMORY_HIGH_WATER_BYTES,
@@ -68,7 +68,7 @@ const READER_TOOL_ABI: IWasmToolAbi = {
     runExport: 'run',
 };
 const VIEWER_SLICE_MAX_RESPONSE_BYTES = PDF_VIEWER_SLICE_MAX_BYTES + PDF_READER_WIRE.bytesHeader.bytes;
-const SLICE_RETAIN_BYTES = 16 * 1024 * 1024;
+const SLICE_RETAIN_BYTES = 48 * 1024 * 1024;
 const DEFAULT_MAX_RANGE_BYTES = 1024 * 1024;
 const DEFAULT_MAX_MATERIALIZE_BYTES = 64 * 1024 * 1024;
 
@@ -264,7 +264,6 @@ export function createSyncPdfReaderRunner(
                     exceedsWasmMemoryHighWater(activeTool.memory, highWaterBytes) ||
                     (operation === PDF_READER_WIRE.operationReadViewerSlice && activeTool.memory.buffer.byteLength > SLICE_RETAIN_BYTES)
                 ) {
-                    closeSessionOnTool(activeTool, sessionId);
                     if (tool === activeTool) {
                         tool = null;
                     }
@@ -324,6 +323,7 @@ export async function openSyncPdfDocument(source: ISyncByteSource, options: ISyn
             wasmHighWaterBytes: options.wasmHighWaterBytes,
         });
     const sessionId = allocateViewerSourceId();
+    const tileRunner = createPdfPageTileRunner(options.tileModule, { highWaterBytes: options.wasmHighWaterBytes });
     let tileSession: ICachedTileSession | null = null;
     let closed = false;
 
@@ -342,6 +342,7 @@ export async function openSyncPdfDocument(source: ISyncByteSource, options: ISyn
             options.signal.removeEventListener('abort', onParentAbort);
         }
         closeTileSession();
+        tileRunner.dispose();
         runner.closeSession(sessionId);
         if (ownsRunner) {
             runner.discard();
@@ -426,7 +427,7 @@ export async function openSyncPdfDocument(source: ISyncByteSource, options: ISyn
                     throw new PdfEngineError('too-large', 'Viewer slice response exceeded size limit');
                 }
                 const slice = decodePdfViewerSliceResponse(output);
-                const opened = openPdfPageTileSession(options.tileModule, slice);
+                const opened = tileRunner.openSlice(slice);
                 sessionEntry = {
                     pageNumber: validated.pageNumber,
                     optionsTail: cacheTail,
@@ -436,7 +437,7 @@ export async function openSyncPdfDocument(source: ISyncByteSource, options: ISyn
             }
             let pixels: Uint8Array<ArrayBuffer>;
             try {
-                pixels = sessionEntry.session.render(validated);
+                pixels = sessionEntry.session.render(validated, tileSignal);
             } catch (error) {
                 closeTileSession();
                 throw error;
@@ -464,6 +465,7 @@ export async function openSyncPdfDocument(source: ISyncByteSource, options: ISyn
             },
             onCleanup() {
                 closeTileSession();
+                tileRunner.dispose();
                 source.clearCache?.();
                 runner.closeSession(sessionId);
             },
@@ -512,6 +514,7 @@ export async function openJspiRangePdfDocument(range: IPdfRangeSource, options: 
     }
 
     const sessionId = allocateViewerSourceId();
+    const tileRunner = createPdfPageTileRunner(options.tileModule, { highWaterBytes });
     let activeCallSignal: AbortSignal = controller.signal;
     let activeHostError: unknown = undefined;
     let tool: IWasmToolExports | null = null;
@@ -670,7 +673,6 @@ export async function openJspiRangePdfDocument(range: IPdfRangeSource, options: 
                 exceedsWasmMemoryHighWater(activeTool.memory, highWaterBytes) ||
                 (operation === PDF_READER_WIRE.operationReadViewerSlice && activeTool.memory.buffer.byteLength > SLICE_RETAIN_BYTES)
             ) {
-                await closeRustSession();
                 if (tool === activeTool) {
                     tool = null;
                 }
@@ -705,6 +707,7 @@ export async function openJspiRangePdfDocument(range: IPdfRangeSource, options: 
             options.signal.removeEventListener('abort', onParentAbort);
         }
         closeTileSession();
+        tileRunner.dispose();
         blockReader.clear();
         await serialize(async () => {
             await closeRustSession();
@@ -784,7 +787,7 @@ export async function openJspiRangePdfDocument(range: IPdfRangeSource, options: 
                     throw new PdfEngineError('too-large', 'Viewer slice response exceeded size limit');
                 }
                 const slice = decodePdfViewerSliceResponse(output);
-                const opened = openPdfPageTileSession(options.tileModule, slice);
+                const opened = tileRunner.openSlice(slice);
                 sessionEntry = {
                     pageNumber: validated.pageNumber,
                     optionsTail: cacheTail,
@@ -794,7 +797,7 @@ export async function openJspiRangePdfDocument(range: IPdfRangeSource, options: 
             }
             let pixels: Uint8Array<ArrayBuffer>;
             try {
-                pixels = sessionEntry.session.render(validated);
+                pixels = sessionEntry.session.render(validated, mergedSignal);
             } catch (error) {
                 closeTileSession();
                 throw error;
@@ -821,6 +824,7 @@ export async function openJspiRangePdfDocument(range: IPdfRangeSource, options: 
             async onCleanup() {
                 await serialize(async () => {
                     closeTileSession();
+                    tileRunner.dispose();
                     blockReader.clear();
                     await closeRustSession();
                 });

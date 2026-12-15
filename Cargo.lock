@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "evb-pdf-reader"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "evb-pdf-wasm-support",
  "hayro-ccitt",
@@ -277,13 +277,14 @@ dependencies = [
 
 [[package]]
 name = "evb-pdf-tile"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ab_glyph_rasterizer",
  "bytemuck",
  "evb-pdf-wasm-support",
  "fearless_simd",
  "hayro",
+ "hayro-ccitt",
  "hayro-interpret",
  "hayro-jbig2",
  "kurbo",
@@ -296,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "evb-pdf-wasm-support"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -460,8 +461,6 @@ dependencies = [
 [[package]]
 name = "hayro-interpret"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfbe7770c59913e595be4ac3b3b05b1330d3dd9a36506f79aa38f6d42bf87d5b"
 dependencies = [
  "bitflags",
  "hayro-cmap",
