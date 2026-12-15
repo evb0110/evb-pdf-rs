@@ -233,7 +233,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
                 let rect = resolve_page_view(&pdf, id)?;
                 let doc = &pdf.document;
                 let page = doc.get_dictionary(id)?;
-                json!({
+                let mut result = json!({
                     "kind":"page", "pageNumber":page_number,
                     "ref":{"num":id.0,"gen":id.1},
                     "view":[rect.x1,rect.y1,rect.x2,rect.y2],
@@ -241,7 +241,19 @@ impl<S: ByteSource> ViewerSourceSession<S> {
                     "userUnit":resolve_page_user_unit(&pdf,id)?,
                     "hasAnnotations":has_annotations(doc,page),
                     "hasStructure":doc.catalog()?.has(b"StructTreeRoot")
-                })
+                });
+                // Geometry stays sparse. A very large direct Contents object
+                // can guide the first paint even at a restored high zoom.
+                if let Ok(contents) = page.get(b"Contents").and_then(Object::as_reference) {
+                    let (_, _, indexes) = self.active_backing();
+                    if indexes
+                        .viewer_object_span(contents)
+                        .is_some_and(|span| span > 16 * 1024 * 1024)
+                    {
+                        result["largeContentSpan"] = true.into();
+                    }
+                }
+                result
             }
             operation => {
                 self.prepare_backing(ObjectHeaders::Viewer, password)?;

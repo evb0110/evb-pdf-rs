@@ -14,7 +14,8 @@ use crate::decrypt::decrypt_source_to_vec;
 #[cfg(not(target_family = "wasm"))]
 use crate::pdf_source::SOURCE_PDF_OPEN_COUNT;
 use crate::pdf_source::{
-    ByteSource, ObjectHeaders, RangeCacheSource, Reader, SharedObjectStreams, XrefIndex,
+    ByteSource, ObjectHeaders, RangeCacheSource, Reader, SharedObjectStreams, XrefEntry, XrefIndex,
+    XrefView,
 };
 use crate::types::{domain_error, Result};
 use evb_pdf_wasm_support::NativeErrorCode;
@@ -356,6 +357,19 @@ impl ViewerIndexes {
     /// Returns the session's shared page-tree branch cache.
     pub(super) fn page_tree_cache(&self) -> SharedPageTreeCache {
         self.page_tree.clone()
+    }
+
+    /// The distance to the next indexed object is a cost hint only. It can
+    /// include padding, and cannot replace reading a stream's actual Length.
+    pub(super) fn viewer_object_span(&self, id: ObjectId) -> Option<u64> {
+        let index = self.viewer.as_ref()?;
+        let XrefEntry::Offset { offset, generation } = index.entry(id.0)? else {
+            return None;
+        };
+        if generation != id.1 {
+            return None;
+        }
+        index.next_offset(offset)?.checked_sub(offset)
     }
 
     /// Builds `headers`' index from `bytes` unless it is built.

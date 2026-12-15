@@ -13,6 +13,8 @@ resolver = "2"
 # materializes invisible (`3 Tr`) glyphs before the device discards them;
 # expose `paint()`/`interpolate()` and a `Device::needs_invisible_text` opt-out
 # so `evb-pdf-tile` can cache stencils and skip invisible OCR glyph lookup.
+# A page-local continuation also lets bounded drawing runs share clip state
+# with ordinary PDF instructions without inventing PDF markers.
 [patch.crates-io]
 zune-jpeg = { path = "crates/jpeg-decoder-compat" }
 hayro-interpret = { path = "crates/hayro-interpret-compat" }

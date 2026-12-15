@@ -236,7 +236,9 @@ pub(crate) fn render_into<'a>(
     render_settings: &RenderSettings,
     ctx: &mut RenderContext,
     transform: Affine,
-) {
+    // EVB: compact content and retained line runs for large drawings.
+    drawing: Option<&crate::drawing::Drawing>,
+) -> bool {
     let target = Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64);
     let mut state = Context::new(
         transform,
@@ -265,11 +267,44 @@ pub(crate) fn render_into<'a>(
         device.ctx.push_clip_rect(&crop_box);
     }
 
-    interpret_page(page, &mut state, &mut device);
+    // EVB: page.typed_operations() would inflate the original drawing in full.
+    let complete = if let Some(drawing) = drawing {
+        let mut replay = crate::drawing::Replay::new(
+            drawing,
+            transform,
+            device.ctx.width(),
+            device.ctx.height(),
+        );
+        hayro_interpret::interpret_with_continuation(
+            hayro_interpret::hayro_syntax::content::TypedIter::new(&[]),
+            page.resources(),
+            &mut state,
+            &mut device,
+            &mut |device| {
+                replay.next_program(|pixmap, transform| {
+                    device.ctx.reset_mask();
+                    device
+                        .ctx
+                        .set_blend_mode(convert_blend_mode(BlendMode::Normal));
+                    device.ctx.set_paint_transform(Affine::IDENTITY);
+                    device.draw_pixmap(
+                        std::sync::Arc::new(pixmap),
+                        peniko::ImageQuality::Low,
+                        transform,
+                    );
+                })
+            },
+        );
+        replay.complete()
+    } else {
+        interpret_page(page, &mut state, &mut device);
+        true
+    };
 
     if clip_crop_box {
         device.pop_clip();
     }
+    complete
 }
 
 pub(crate) fn derive_settings(settings: &vello_cpu::RenderSettings) -> vello_cpu::RenderSettings {

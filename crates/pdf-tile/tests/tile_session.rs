@@ -1501,3 +1501,216 @@ fn large_flate_scans_preserve_icc_color_and_charge_overlays_per_draw() {
         resources,
     );
 }
+
+fn drawing_page(streams: &[&[u8]]) -> Vec<u8> {
+    let mut b = MiniPdfBuilder::new();
+    let mut ids = Vec::new();
+    for content in streams {
+        let data = miniz_oxide::deflate::compress_to_vec_zlib(content, 1);
+        let id = b.add_obj(stream_obj("/Filter /FlateDecode", &data));
+        ids.push(format!("{id} 0 R"));
+    }
+    if ids.len() == 1 {
+        finish_drawing(b, &ids[0], "")
+    } else {
+        finish_drawing(b, &format!("[{}]", ids.join(" ")), "")
+    }
+}
+
+fn finish_drawing(mut b: MiniPdfBuilder, contents: &str, resources: &str) -> Vec<u8> {
+    let parent = b.objects.len() + 2;
+    let page = b.add_obj(format!(
+        "<< /Type /Page /Parent {parent} 0 R /MediaBox [0 0 100 100] /Resources << {resources} >> /Contents {contents} >>"
+    ));
+    let pages = b.add_obj(format!("<< /Type /Pages /Count 1 /Kids [{page} 0 R] >>"));
+    let root = b.add_obj(format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    b.finish(root)
+}
+
+#[test]
+fn oversized_line_drawing_preserves_paint_order_clip_dashes_and_zoom() {
+    let mut program = b"q 5 5 90 90 re W n 1 0 0 RG 2 w 1 J\r".to_vec();
+    for _ in 0..385_000 {
+        program.extend_from_slice(b"[10 10] 0 d\r0.000 220.000 m\r1.000 220.000 l\rS\r");
+    }
+    program.extend_from_slice(b"0 20 m 100 20 l S\r");
+    program.extend_from_slice(b"[] 0 d\n0 0 1 RG 0 50 m 100 50 l S Q\n0 1 0 rg 45 45 10 10 re f\n");
+    assert!(program.len() > evb_pdf_tile::MAX_CONTENT_STREAM_BYTES);
+    let split = program.len() / 2
+        + program[program.len() / 2..]
+            .iter()
+            .position(|&b| b == b' ')
+            .unwrap();
+    for pdf in [
+        drawing_page(&[&program]),
+        drawing_page(&[&program[..split], &program[split..]]),
+    ] {
+        let mut page = SinglePageSlice::open(pdf).expect("valid large vector drawing");
+        let pixels = page
+            .render_tile(
+                100,
+                100,
+                TileBackground::OpaqueWhite,
+                [1., 0., 0., -1., 0., 100.],
+            )
+            .unwrap();
+        assert_eq!(pixel_at(&pixels, 100, 1, 80), [255, 255, 255, 255]);
+        assert_eq!(pixel_at(&pixels, 100, 7, 80), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&pixels, 100, 15, 80), [255, 255, 255, 255]);
+        assert_eq!(pixel_at(&pixels, 100, 35, 50), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(&pixels, 100, 50, 50), [0, 255, 0, 255]);
+        let detail = page
+            .render_tile(
+                50,
+                50,
+                TileBackground::Transparent,
+                [3., 0., 0., -3., -60., 80.],
+            )
+            .unwrap();
+        assert_eq!(pixel_at(&detail, 50, 10, 20), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&detail, 50, 45, 20), [0, 0, 0, 0]);
+    }
+}
+
+#[test]
+fn repeated_content_references_are_charged_for_each_occurrence() {
+    let mut b = MiniPdfBuilder::new();
+    let data = miniz_oxide::deflate::compress_to_vec_zlib(&vec![b' '; 8 * 1024 * 1024 + 1], 1);
+    b.add_obj(stream_obj("/Filter /FlateDecode", &data));
+    let pdf = finish_drawing(b, "[1 0 R 1 0 R]", "");
+    assert_eq!(
+        SinglePageSlice::open(pdf).unwrap_err().code,
+        NativeErrorCode::TooLarge
+    );
+}
+
+// Assemble an oversized page without putting a large fixture in the repository.
+fn drawing_prefix() -> (MiniPdfBuilder, String) {
+    let mut b = MiniPdfBuilder::new();
+    let data = b"0.0000 200.0000 m 10.0000 210.0000 l S\n".repeat(3500);
+    let bytes = miniz_oxide::deflate::compress_to_vec_zlib(&data, 1);
+    b.add_obj(stream_obj("/Filter /FlateDecode", &bytes));
+    let count = evb_pdf_tile::MAX_CONTENT_STREAM_BYTES / data.len() + 1;
+    (b, "1 0 R ".repeat(count))
+}
+
+#[test]
+fn oversized_drawing_replays_flattened_appearances_and_restores_graphics_state() {
+    let (mut b, mut ids) = drawing_prefix();
+    // This is how the reader appends a printable annotation to a page, using
+    // a clipped Form of its own. Its marked content must stay local to it.
+    let appearance = b.add_obj(stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >>",
+        b"/EVBRun BMC 1 0 1 rg 0 0 10 10 re f EMC",
+    ));
+    let resources = format!("/XObject << /Note {appearance} 0 R >> /ExtGState << /Half << /Type /ExtGState /ca 0.5 /CA 0.5 >> >>");
+    let content = b.add_obj(stream_obj("", b"1 0 0 RG 4 w 1 J 0 50 m 100 50 l S q /Half gs 0 0 1 RG 0 20 m 100 20 l S Q q 40 40 20 20 re W n 2 0 0 2 40 40 cm /Note Do Q 0 80 m 100 80 l S"));
+    ids.push_str(&format!("{content} 0 R"));
+    let mut page =
+        SinglePageSlice::open(finish_drawing(b, &format!("[{ids}]"), &resources)).unwrap();
+    let px = page
+        .render_tile(
+            100,
+            100,
+            TileBackground::OpaqueWhite,
+            [1., 0., 0., -1., 0., 100.],
+        )
+        .unwrap();
+    assert_eq!(pixel_at(&px, 100, 50, 50), [255, 0, 255, 255]);
+    assert_eq!(pixel_at(&px, 100, 30, 50), [255, 0, 0, 255]);
+    assert_eq!(pixel_at(&px, 100, 30, 20), [255, 0, 0, 255]);
+    let [r, g, blue, alpha] = pixel_at(&px, 100, 30, 80);
+    assert!((126..=129).contains(&r) && g == r && blue == 255 && alpha == 255);
+}
+
+#[test]
+fn oversized_drawing_rejects_invalid_tails_and_excessive_dash_work() {
+    for tail in [
+        stream_obj("", b"0 0 m 10 10 l"),
+        stream_obj("", b"BI /W 1 /H 1 ID x EI"),
+        stream_obj("", b"Q"),
+        stream_obj("", b"BT (unclosed Tj ET"),
+        stream_obj("", b"[1 1] 0 d 0 0 m 9000000 10 l S"),
+        stream_obj("", b"1.0.0 0 m 10 10 l S"),
+        stream_obj("", b"-1 w 0 0 m 10 10 l S"),
+        stream_obj("/Filter /FlateDecode", &[0x78, 0x9c, 0x03]),
+    ] {
+        let (mut b, mut ids) = drawing_prefix();
+        let id = b.add_obj(tail);
+        ids.push_str(&format!("{id} 0 R"));
+        let pdf = finish_drawing(b, &format!("[{ids}]"), "");
+        assert_eq!(
+            SinglePageSlice::open(pdf).unwrap_err().code,
+            NativeErrorCode::TooLarge
+        );
+    }
+}
+
+#[test]
+fn oversized_drawing_preserves_dash_dots_rotation_stretch_and_tile_seams() {
+    let (mut b, mut ids) = drawing_prefix();
+    let id = b.add_obj(stream_obj("", b"1 0 0 RG 4 w 1 J [6 4 0 4] 0 d 0 20 m 100 20 l S [0 10] 2 d 0 30 m 100 30 l S [] 0 d 0 0 1 RG 10 50 m 90 50 l S 0 1 0 RG 20 65 m 80 95 l S"));
+    ids.push_str(&format!("{id} 0 R"));
+    let mut page = SinglePageSlice::open(finish_drawing(b, &format!("[{ids}]"), "")).unwrap();
+    let mut render = |w, h, transform| {
+        page.render_tile(w, h, TileBackground::Transparent, transform)
+            .unwrap()
+    };
+    let normal = render(100, 100, [1., 0., 0., -1., 0., 100.]);
+    let rotated = render(100, 100, [0., 1., 1., 0., 0., 0.]);
+    for (x, y, expected) in [
+        (2, 20, [255, 0, 0, 255]),
+        (10, 20, [255, 0, 0, 255]),
+        (8, 30, [255, 0, 0, 255]),
+        (13, 30, [0, 0, 0, 0]),
+        (18, 30, [255, 0, 0, 255]),
+        (30, 50, [0, 0, 255, 255]),
+    ] {
+        assert_eq!(pixel_at(&normal, 100, x, 99 - y), expected);
+        assert_eq!(pixel_at(&rotated, 100, y, x), expected);
+    }
+    let crop = render(50, 100, [1., 0., 0., -1., -50., 100.]);
+    for row in 0..100 {
+        assert_eq!(
+            &normal[(row * 100 + 50) * 4..(row + 1) * 100 * 4],
+            &crop[row * 50 * 4..(row + 1) * 50 * 4]
+        );
+    }
+    let stretched = render(300, 100, [3., 0., 0., -1., 0., 100.]);
+    // X is magnified threefold. The horizontal stroke keeps its vertical
+    // width and its round cap becomes an ellipse.
+    assert_eq!(pixel_at(&stretched, 300, 26, 50), [0, 0, 255, 255]);
+    assert_eq!(pixel_at(&stretched, 300, 90, 54), [0, 0, 0, 0]);
+    let sheared = render(200, 100, [1., 0., 1., -1., 0., 100.]);
+    assert_eq!(pixel_at(&sheared, 200, 80, 50), [0, 0, 255, 255]);
+    assert_eq!(pixel_at(&sheared, 200, 80, 53), [0, 0, 0, 0]);
+}
+
+#[test]
+fn oversized_drawings_count_streams_after_the_size_limit() {
+    let (mut b, mut ids) = drawing_prefix();
+    let empty = b.add_obj(stream_obj("", b""));
+    ids.push_str(&format!("{empty} 0 R ").repeat(200));
+    // The first streams already require the drawing compiler. The trailing
+    // references still share the ordinary page resource budget.
+    let mut states = String::from("/ExtGState <<");
+    for n in 0..(evb_pdf_tile::MAX_RESOURCE_OBJECTS - 250) {
+        states.push_str(&format!(" /GS{n} << /ca 1 >>"));
+    }
+    states.push_str(" >>");
+    let err = SinglePageSlice::open(finish_drawing(b, &format!("[{ids}]"), &states)).unwrap_err();
+    assert_eq!(err.code, NativeErrorCode::TooLarge);
+    assert!(err.message.contains("resource graph"));
+}
+
+#[test]
+fn direct_font_descriptors_have_their_own_resource_identity() {
+    let mut b = MiniPdfBuilder::new();
+    let content = b.add_obj(stream_obj("", b"BT /F1 12 Tf (X) Tj ET"));
+    let data = build_deflate_zero_bomb(evb_pdf_tile::MAX_CONTENT_STREAM_BYTES + 1);
+    let font = b.add_obj(stream_obj("/Filter /FlateDecode", &data));
+    let res = format!("/Font << /F1 << /Type /Font /Subtype /TrueType /FontDescriptor << /FontFile2 {font} 0 R >> >> >>");
+    let err =
+        SinglePageSlice::open(finish_drawing(b, &format!("{content} 0 R"), &res)).unwrap_err();
+    assert_eq!(err.code, NativeErrorCode::TooLarge);
+}

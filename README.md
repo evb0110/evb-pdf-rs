@@ -9,15 +9,23 @@ Headless Rust/WASM PDF reading, text extraction, metadata, outline, and tiled RG
 Install from a GitHub Release tarball (npm registry publication is planned after `0.1.x` stabilization):
 
 ```bash
-npm install https://github.com/evb0110/evb-pdf-rs/releases/download/v0.1.0/evb-pdf-rs-0.1.0.tgz
+npm install https://github.com/evb0110/evb-pdf-rs/releases/download/v0.1.2/evb-pdf-rs-0.1.2.tgz
 ```
 
 Or consume the Rust crates directly via Cargo git dependency:
 
 ```toml
-evb-pdf-wasm-support = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.0" }
-evb-pdf-reader = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.0" }
-evb-pdf-tile = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.0" }
+[dependencies]
+evb-pdf-wasm-support = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.2" }
+evb-pdf-reader = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.2" }
+evb-pdf-tile = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.2" }
+```
+
+Cargo only applies dependency patches from the workspace root. Rust consumers of the tile crate should add this patch there for the sequential multi-scan JPEG decoder used by the packaged WASM.
+
+```toml
+[patch.crates-io]
+zune-jpeg = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.2" }
 ```
 
 ## Quick Start
@@ -116,9 +124,9 @@ try {
 
 | Artifact | Crate | Raw | Gzip-9 | Brotli-11 | Host Imports | Purpose |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| `evb-pdf-reader.wasm` | `crates/pdf-reader` | 4.26 MB (4.06 MiB) | 1.67 MB (1.59 MiB) | 1.25 MB (1.20 MiB) | 2 (`evb_host_source_len`, `evb_host_source_read`) | Sparse xref/page parsing, bounded decryption, text extraction, annotations, structure tree, outline, metadata, labels, page slicing |
-| `evb-pdf-tile.wasm` | `crates/pdf-tile` | 4.92 MB (4.69 MiB) | 1.99 MB (1.90 MiB) | 1.57 MB (1.49 MiB) | 0 | Pure-compute Hayro 0.10.0 + Vello CPU tiled RGBA rasterization with embedded Foxit Type 1 fallback fonts and Adobe CMaps |
-| **Combined** | | **9.18 MB (8.76 MiB)** | **3.66 MB (3.49 MiB)** | **2.82 MB (2.69 MiB)** | **2** | Complete headless PDF read + text + render stack (CI budget <= 3.0 MB brotli-11) |
+| `evb-pdf-reader.wasm` | `crates/pdf-reader` | 4.28 MB (4.08 MiB) | 1.69 MB (1.61 MiB) | 1.26 MB (1.20 MiB) | 2 (`evb_host_source_len`, `evb_host_source_read`) | Sparse xref/page parsing, bounded decryption, text extraction, annotations, structure tree, outline, metadata, labels, page slicing |
+| `evb-pdf-tile.wasm` | `crates/pdf-tile` | 5.03 MB (4.80 MiB) | 2.05 MB (1.95 MiB) | 1.60 MB (1.53 MiB) | 0 | Pure-compute Hayro 0.10.0 + Vello CPU tiled RGBA rasterization with embedded Foxit Type 1 fallback fonts and Adobe CMaps |
+| **Combined** | | **9.31 MB (8.88 MiB)** | **3.73 MB (3.56 MiB)** | **2.86 MB (2.73 MiB)** | **2** | Complete headless PDF read + text + render stack (CI budget <= 3.0 MB brotli-11) |
 
 ## Feature, Admission Limit, and Browser Compatibility Matrix
 
@@ -141,9 +149,16 @@ try {
 | Outline (`getOutline`) | Supported | Bounded up to **5,000** items and **64** nesting levels |
 | Metadata (`getMetadata`) | Supported | `/Info` fields (`title`, `author`, `subject`, `keywords`, `creator`, `producer`, `creationDate`, `modDate`), `pdfVersion`, `isEncrypted` |
 | Page labels, named destinations, annotations, struct tree | Supported | Bounded Valibot validation at every WASM/Worker trust boundary |
-| Tiled RGBA & Canvas 2D rendering | Supported | Single tile cap **16,777,216** pixels (4096x4096 max per call), automatic subtile partitioning for `render()` |
+| Tiled RGBA & Canvas 2D rendering | Supported | A tile request allows **16,777,216** pixels and up to 32,768 per side. The host partitions it into overlapping WASM tiles of up to **8,500,000** pixels each. |
+| Large line drawings | Supported for a subset of PDF graphics | Up to **512 MiB** of streamed page instructions and **8 million** retained line segments. Other page instructions must fit the **16 MiB** ordinary limit. |
 | Interactive AcroForm editing, XFA forms, PDF JavaScript actions | Not supported | Read-only engine; annotations are inspected as data and rendered statically |
 | `crates.io` publication | Deferred | `evb-pdf-tile` currently tracks `zune-jpeg` `0.5.16-rc4` via git revision (`crates/jpeg-decoder-compat`) for sequential multi-scan JPEG chroma correctness; `crates.io` publishing waits on `zune-jpeg` `0.5.16+` stable |
+
+### Large drawings and repeated views
+
+For a dense page of straight strokes, the tile session can stream unfiltered or Flate-compressed page content into spatially indexed runs. Clips, fills, text, images and supported compound paths remain in paint order. Each subsequent view reuses the prepared page and skips offscreen blocks. Reuse the session for pans and zooms, then close it to release the page. A runner can retain a small idle WASM instance across pages, up to 64 MiB by default.
+
+This path has independent limits for inflation, dash expansion, graphics-state nesting, remaining instructions and raster work. Unsupported large programs return a typed error. Forms and patterns keep their original limits. A page that renders successfully can still exceed the separate text-extraction limits.
 
 ## Repository Layout
 
@@ -151,7 +166,8 @@ try {
 2. `crates/pdf-reader` (`evb-pdf-reader`): Read-only sparse PDF reader, bounded decryptor, text/outline/metadata/annotation/structure extractor, and page slicer (`evb-pdf-reader.wasm`).
 3. `crates/pdf-tile` (`evb-pdf-tile`): Zero-import Hayro 0.10.0 + Vello CPU tiled RGBA renderer (`evb-pdf-tile.wasm`).
 4. `crates/jpeg-decoder-compat`: Workspace `[patch.crates-io]` shim pinning `zune-jpeg` `0.5.16-rc4` until `0.5.16+` stable ships.
-5. `src/`: TypeScript API, Valibot wire schemas, viewport geometry, sync/Worker/JSPI/Node hosts (compiled into `dist/`).
+5. `crates/hayro-interpret-compat`: Local Hayro interpreter with stencil access, invisible-text skipping and page-local continuation for large drawings.
+6. `src/`: TypeScript API, Valibot wire schemas, viewport geometry, sync/Worker/JSPI/Node hosts (compiled into `dist/`).
 
 ## Building from Source
 

@@ -5,6 +5,7 @@
 
 #![deny(unsafe_code)]
 
+mod drawing;
 mod render;
 mod validate;
 #[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
@@ -13,11 +14,11 @@ mod wasm;
 use std::fmt;
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
-use hayro::hayro_interpret::{InterpreterSettings, RenderContent};
-use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
-use hayro::vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
-use hayro::vello_cpu::peniko::ImageAlphaType;
-use hayro::vello_cpu::{
+use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
+use hayro_interpret::{InterpreterSettings, RenderContent};
+use vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
+use vello_cpu::peniko::ImageAlphaType;
+use vello_cpu::{
     Pixmap, RasterizerSettings, RenderContext, RenderSettings as VelloRenderSettings, Resources,
     TargetInit,
 };
@@ -62,7 +63,9 @@ const MAX_FAX_PIXELS: u64 = 80_000_000;
 const MAX_FLATE_SCAN_SAMPLES: u64 = 96_000_000;
 /// Up to 16 MB of additional RGBA pixmaps, including mask and repeat draws.
 const MAX_LARGE_SCAN_SIBLING_PIXELS: u64 = 4_000_000;
-/// Maximum decoded byte length for a page content stream, Form XObject, or Pattern (16 MiB).
+/// Maximum decoded bytes for ordinary page content, a Form or a Pattern (16 MiB).
+/// Large line drawings must fit their remaining PDF instructions within this
+/// same limit after bounded streaming compilation of the page's strokes.
 pub const MAX_CONTENT_STREAM_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum cumulative decoded non-image stream bytes scanned for one page (64 MiB).
 pub const MAX_TOTAL_DECODED_BYTES: usize = 64 * 1024 * 1024;
@@ -135,6 +138,7 @@ struct RenderScratch {
 /// page content before calling this crate) with zero external resource access.
 pub struct SinglePageSlice {
     pdf: CachedPdf,
+    drawing: Option<drawing::Drawing>,
     cached_linear_transforms: Vec<[f64; 4]>,
     scratch: RenderScratch,
     reuse_context: bool,
@@ -195,6 +199,7 @@ impl SinglePageSlice {
         let resources = validate::validate_page_resources(&pdf.pages()[0])?;
 
         Ok(Self {
+            drawing: resources.drawing,
             pdf: CachedPdf::new(pdf, |_| RenderCache::new(resources.sets_transfer_functions)),
             // Avoid pinning source pixmaps larger than four output tiles.
             reuse_context: resources.max_image_pixels <= 4 * u64::from(MAX_TILE_PIXELS),
@@ -256,7 +261,7 @@ impl SinglePageSlice {
         };
 
         let ctx = acquire_context(&mut scratch.ctx, w, h);
-        self.pdf.with_dependent(|pdf, cache| {
+        let complete = self.pdf.with_dependent(|pdf, cache| {
             render_into(
                 &pdf.pages()[0],
                 cache,
@@ -264,8 +269,13 @@ impl SinglePageSlice {
                 &render_settings,
                 ctx,
                 transform,
-            );
+                self.drawing.as_ref(),
+            )
         });
+        if !complete {
+            scratch.ctx = None;
+            return Err(too_large("Drawing exceeds the tile replay budget"));
+        }
         ctx.flush();
 
         let mut pixmap = Pixmap::new(w, h);

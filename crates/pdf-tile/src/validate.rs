@@ -2,9 +2,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
-use hayro::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
-use hayro::hayro_syntax::page::{Page, Resources};
-use hayro::kurbo::Affine;
+use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
+use hayro_interpret::hayro_syntax::page::{Page, Resources};
+use kurbo::Affine;
 use miniz_oxide::inflate::core::{decompress, DecompressorOxide};
 use miniz_oxide::inflate::TINFLStatus;
 
@@ -65,7 +65,7 @@ pub(crate) fn validate_matrix(matrix: [f64; 6]) -> Result<Affine, NativeError> {
 
 struct ResourceBudget {
     visited_streams: HashSet<ObjectIdentifier>,
-    visited_dicts: HashSet<ObjectIdentifier>,
+    visited_dicts: HashSet<usize>,
     visited_nodes: usize,
     total_decoded_bytes: usize,
     total_image_decoded_bytes: usize,
@@ -108,10 +108,11 @@ impl ResourceBudget {
     }
 
     fn enter_dict(&mut self, dict: &Dict<'_>) -> Result<bool, NativeError> {
-        if let Some(id) = dict.obj_id() {
-            if !self.visited_dicts.insert(id) {
-                return Ok(false);
-            }
+        // Direct dictionaries inherit their enclosing object's ID. Their
+        // distinct source slices live for the whole PDF and also identify
+        // a repeated indirect dictionary when walking a cycle.
+        if !self.visited_dicts.insert(dict.data().as_ptr().addr()) {
+            return Ok(false);
         }
         self.visit_node()?;
         Ok(true)
@@ -158,6 +159,7 @@ impl ResourceBudget {
 
 /// What the renderer needs to know about a validated page.
 pub(crate) struct PageResources {
+    pub(crate) drawing: Option<crate::drawing::Drawing>,
     /// The largest image area, to guide rasterizer scratch reuse.
     pub(crate) max_image_pixels: u64,
     /// Whether any graphics state names a transfer function. Transfer
@@ -167,16 +169,35 @@ pub(crate) struct PageResources {
 
 pub(crate) fn validate_page_resources(page: &Page<'_>) -> Result<PageResources, NativeError> {
     let mut budget = ResourceBudget::new();
-    validate_page_contents(page.raw(), &mut budget)?;
+    let streams = page_content_streams(page.raw())?;
+    // Page::page_stream concatenates every occurrence, including repeated
+    // references. Count them all, even when an early one needs streaming.
+    for _ in &streams {
+        budget.visit_node()?;
+    }
     validate_resources(page.resources(), 0, &mut budget)?;
+    let drawing = match measure_page_contents(&streams) {
+        Ok(len) => {
+            budget.charge_decoded(len)?;
+            None
+        }
+        Err(error) if error.code == NativeErrorCode::TooLarge => {
+            let drawing =
+                crate::drawing::Drawing::compile(page.resources(), &streams).ok_or(error)?;
+            budget.charge_decoded(drawing.program.len())?;
+            Some(drawing)
+        }
+        Err(error) => return Err(error),
+    };
     if (budget.max_image_pixels > MAX_IMAGE_PIXELS || budget.large_flate_scan.is_some())
-        && !bounded_scan_draws(page, budget.large_flate_scan)
+        && (drawing.is_some() || !bounded_scan_draws(page, budget.large_flate_scan))
     {
         return Err(too_large(
             "High-resolution scan requires one direct image draw on a bounded page",
         ));
     }
     Ok(PageResources {
+        drawing,
         max_image_pixels: budget.max_image_pixels,
         sets_transfer_functions: budget.sets_transfer_functions,
     })
@@ -311,48 +332,31 @@ fn bounded_scan_draws(page: &Page<'_>, flate: Option<ObjectIdentifier>) -> bool 
     painted
 }
 
-fn validate_page_contents(
-    page_dict: &Dict<'_>,
-    budget: &mut ResourceBudget,
-) -> Result<(), NativeError> {
-    let Some(contents) = page_dict.get::<Object<'_>>(b"Contents") else {
-        return Ok(());
-    };
-    let mut total_content_bytes = 0usize;
-    match contents {
-        Object::Stream(stream) => {
-            if budget.enter_stream(&stream)? {
-                let len = validate_stream_decompression(&stream, MAX_CONTENT_STREAM_BYTES, None)?;
-                total_content_bytes = total_content_bytes.saturating_add(len);
-                budget.charge_decoded(len)?;
+fn page_content_streams<'a>(page: &Dict<'a>) -> Result<Vec<Stream<'a>>, NativeError> {
+    match page.get::<Object<'_>>(b"Contents") {
+        Some(Object::Stream(stream)) => Ok(vec![stream]),
+        Some(Object::Array(array)) => {
+            let streams: Vec<_> = array
+                .filter_iter::<Stream<'_>>()
+                .take(MAX_CONTENT_STREAMS + 1)
+                .collect();
+            if streams.len() > MAX_CONTENT_STREAMS {
+                return Err(too_large(format!(
+                    "PDF page content stream array exceeds the {MAX_CONTENT_STREAMS}-stream ceiling"
+                )));
             }
+            Ok(streams)
         }
-        Object::Array(array) => {
-            let mut stream_count = 0usize;
-            for stream in array.filter_iter::<Stream<'_>>() {
-                stream_count += 1;
-                if stream_count > MAX_CONTENT_STREAMS {
-                    return Err(too_large(format!(
-                        "PDF page content stream array exceeds the {MAX_CONTENT_STREAMS}-stream ceiling"
-                    )));
-                }
-                if budget.enter_stream(&stream)? {
-                    let remaining = MAX_CONTENT_STREAM_BYTES.saturating_sub(total_content_bytes);
-                    let len = validate_stream_decompression(&stream, remaining, None)?;
-                    total_content_bytes = total_content_bytes.saturating_add(len);
-                    budget.charge_decoded(len)?;
-                }
-            }
-        }
-        _ => {}
+        _ => Ok(Vec::new()),
     }
+}
 
-    if total_content_bytes > MAX_CONTENT_STREAM_BYTES {
-        return Err(too_large(format!(
-            "Decoded page content stream ({total_content_bytes} bytes) exceeds the {MAX_CONTENT_STREAM_BYTES}-byte ceiling"
-        )));
+fn measure_page_contents(streams: &[Stream<'_>]) -> Result<usize, NativeError> {
+    let mut bytes = 0;
+    for stream in streams {
+        bytes += validate_stream_decompression(stream, MAX_CONTENT_STREAM_BYTES - bytes, None)?;
     }
-    Ok(())
+    Ok(bytes)
 }
 
 fn validate_resources(
@@ -1335,8 +1339,8 @@ fn decode_ascii85(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, NativeError>
 
 #[cfg(test)]
 mod tests {
-    use hayro::hayro_syntax::object::{ObjectIdentifier, Stream};
-    use hayro::hayro_syntax::Pdf;
+    use hayro_interpret::hayro_syntax::object::{ObjectIdentifier, Stream};
+    use hayro_interpret::hayro_syntax::Pdf;
 
     use super::measure_lzw_bounded;
 

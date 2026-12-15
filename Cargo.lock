@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "evb-pdf-reader"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "evb-pdf-wasm-support",
  "hayro-ccitt",
@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "evb-pdf-tile"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ab_glyph_rasterizer",
  "bytemuck",
@@ -293,11 +293,12 @@ dependencies = [
  "rustc-hash",
  "self_cell",
  "vello_cpu",
+ "zlib-rs",
 ]
 
 [[package]]
 name = "evb-pdf-wasm-support"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",

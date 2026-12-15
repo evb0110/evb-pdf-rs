@@ -850,7 +850,13 @@ impl Renderer<'_> {
         (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
     }
 
-    fn draw_pixmap(&mut self, pixmap: Arc<Pixmap>, quality: ImageQuality, transform: Affine) {
+    // EVB: also used for sparse drawing runs.
+    pub(super) fn draw_pixmap(
+        &mut self,
+        pixmap: Arc<Pixmap>,
+        quality: ImageQuality,
+        transform: Affine,
+    ) {
         let (width, height) = (pixmap.width(), pixmap.height());
         let image = Image {
             image: ImageSource::Pixmap(pixmap),

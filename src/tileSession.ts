@@ -1,4 +1,4 @@
-import { PdfEngineError, createPdfEngineErrorFromEnvelope } from './errors';
+import { PdfEngineError, createAbortError, createPdfEngineErrorFromEnvelope } from './errors';
 import { PDF_PAGE_IMAGE_MAX_PIXELS, PDF_VIEWER_SLICE_MAX_BYTES, type TPdfPageTileRequest } from './schemas';
 import {
     DEFAULT_WASM_MEMORY_HIGH_WATER_BYTES,
@@ -52,6 +52,8 @@ export interface IPdfPageTileSession {
 }
 
 export interface IPdfPageTileRunner {
+    /** The active or idle instance, for host memory accounting. */
+    readonly memory: WebAssembly.Memory | null;
     openSlice(slice: Uint8Array): IPdfPageTileSession;
     dispose(): void;
 }
@@ -162,186 +164,102 @@ function renderFromTool(
 }
 
 /**
- * Reusable single-instance `evb-pdf-tile` WASM pool. Reuses one linear-memory
- * WASM instance across page slice changes via `OP_CLOSE` + `OP_OPEN` so fast
- * scrolling never leaks or churns `WebAssembly.Instance` allocations, while
- * recycling the instance whenever linear memory exceeds `highWaterBytes` or
- * after any trap/error.
+ * One instance can serve successive pages. OPEN replaces the previous page
+ * in Rust. CLOSE releases the page and keeps only a bounded idle instance.
+ * Session handles never hold a retired instance alive.
  */
 export function createPdfPageTileRunner(
     module: WebAssembly.Module,
     options?: { readonly highWaterBytes?: number | undefined },
 ): IPdfPageTileRunner {
     const highWaterBytes = options?.highWaterBytes ?? DEFAULT_TILE_RUNNER_HIGH_WATER_BYTES;
-    let pooledTool: IWasmToolExports | null = null;
-    let activeEpoch = 0;
+    let tool: IWasmToolExports | null = null;
+    let active: IPdfPageTileSession | null = null;
 
-    function dropPooledTool(): void {
-        const current = pooledTool;
-        pooledTool = null;
-        current?.dispose?.();
+    function discard() {
+        const previous = tool;
+        active = null;
+        tool = null;
+        previous?.dispose?.();
     }
 
-    function ensureTool(): IWasmToolExports {
-        if (pooledTool !== null) {
-            if (exceedsWasmMemoryHighWater(pooledTool.memory, highWaterBytes)) {
-                dropPooledTool();
-            } else {
-                return pooledTool;
-            }
-        }
-        const instance = instantiateWasmTool(module, { prefix: 'evb_pdf_tile', runExport: 'run' });
-        if (!instance) {
-            throw new PdfEngineError('native-failure', 'Incompatible PDF tile renderer');
-        }
-        pooledTool = instance;
-        return instance;
-    }
-
-    function closeSliceOnTool(current: IWasmToolExports): void {
-        try {
-            invokeTileTool(current, PDF_TILE_WIRE.opClose, PDF_TILE_WIRE.headerBytes, 0);
-        } catch {
-            if (pooledTool === current) {
-                dropPooledTool();
-            }
-            return;
-        }
-        if (pooledTool === current && exceedsWasmMemoryHighWater(current.memory, highWaterBytes)) {
-            dropPooledTool();
+    function releaseLargeInstance() {
+        if (tool && exceedsWasmMemoryHighWater(tool.memory, highWaterBytes)) {
+            discard();
         }
     }
 
-    return {
-        openSlice(slice: Uint8Array): IPdfPageTileSession {
-            activeEpoch += 1;
-            const myEpoch = activeEpoch;
-            const tool = ensureTool();
-            try {
-                invokeTileTool(tool, PDF_TILE_WIRE.opOpen, PDF_TILE_WIRE.headerBytes + slice.byteLength, 0, (bytes) => {
-                    bytes.set(slice, PDF_TILE_WIRE.headerBytes);
-                });
-            } catch (error) {
-                if (pooledTool === tool) {
-                    dropPooledTool();
-                }
-                throw error;
-            }
-            let sessionClosed = false;
-
-            function close(): void {
-                if (sessionClosed) {
-                    return;
-                }
-                sessionClosed = true;
-                if (activeEpoch === myEpoch && pooledTool === tool) {
-                    closeSliceOnTool(tool);
-                }
-            }
-
-            function render(request: TPdfPageTileRenderRequest, signal?: AbortSignal): Uint8Array<ArrayBuffer> {
-                if (sessionClosed || activeEpoch !== myEpoch || pooledTool !== tool) {
+    function createSession(): IPdfPageTileSession {
+        const session: IPdfPageTileSession = {
+            render(request, signal) {
+                if (active !== session || !tool) {
                     throw new PdfEngineError('invalid-request', 'PDF tile session is closed');
                 }
                 try {
                     return renderFromTool(tool, request, signal);
                 } catch (error) {
-                    sessionClosed = true;
-                    if (pooledTool === tool) {
-                        dropPooledTool();
+                    // The cancellation checkpoints are outside WASM. No call
+                    // was interrupted and the next tile can reuse the page.
+                    if (signal?.aborted && error === signal.reason) {
+                        throw createAbortError(error);
                     }
+                    discard();
                     throw error;
                 }
-            }
-
-            return {
-                render,
-                close,
-                get memory() {
-                    return !sessionClosed && activeEpoch === myEpoch && pooledTool === tool ? tool.memory : null;
-                },
-                get closed() {
-                    return sessionClosed || activeEpoch !== myEpoch || pooledTool !== tool;
-                },
-            };
-        },
-        dispose(): void {
-            activeEpoch += 1;
-            const current = pooledTool;
-            pooledTool = null;
-            if (current !== null) {
-                try {
-                    invokeTileTool(current, PDF_TILE_WIRE.opClose, PDF_TILE_WIRE.headerBytes, 0);
-                } catch {
-                    // Dropping the instance releases linear memory even if CLOSE fails.
-                } finally {
-                    current.dispose?.();
+            },
+            close() {
+                if (active !== session || !tool) {
+                    return;
                 }
+                active = null;
+                try {
+                    invokeTileTool(tool, PDF_TILE_WIRE.opClose, PDF_TILE_WIRE.headerBytes, 0);
+                    releaseLargeInstance();
+                } catch {
+                    discard();
+                }
+            },
+            get memory() {
+                return active === session && tool ? tool.memory : null;
+            },
+            get closed() {
+                return active !== session;
+            },
+        };
+        return session;
+    }
+
+    return {
+        get memory() {
+            return tool?.memory ?? null;
+        },
+        openSlice(slice) {
+            releaseLargeInstance();
+            tool ??= instantiateWasmTool(module, { prefix: 'evb_pdf_tile', runExport: 'run' });
+            if (!tool) {
+                throw new PdfEngineError('native-failure', 'Incompatible PDF tile renderer');
             }
+            try {
+                invokeTileTool(tool, PDF_TILE_WIRE.opOpen, PDF_TILE_WIRE.headerBytes + slice.byteLength, 0, (bytes) => {
+                    bytes.set(slice, PDF_TILE_WIRE.headerBytes);
+                });
+            } catch (error) {
+                discard();
+                throw error;
+            }
+            active = createSession();
+            return active;
+        },
+        dispose() {
+            active?.close();
+            discard();
         },
     };
 }
 
-/**
- * Opens a reusable `evb-pdf-tile` WASM instance for one prepared page slice.
- * Repeated `render()` calls reuse the parsed page until `close()` or any error.
- */
+/** A standalone session releases its entire instance when closed. */
 export function openPdfPageTileSession(module: WebAssembly.Module, slice: Uint8Array): IPdfPageTileSession {
-    const instance = instantiateWasmTool(module, { prefix: 'evb_pdf_tile', runExport: 'run' });
-    if (!instance) {
-        throw new PdfEngineError('native-failure', 'Incompatible PDF tile renderer');
-    }
-    invokeTileTool(instance, PDF_TILE_WIRE.opOpen, PDF_TILE_WIRE.headerBytes + slice.byteLength, 0, (bytes) => {
-        bytes.set(slice, PDF_TILE_WIRE.headerBytes);
-    });
-
-    let tool: IWasmToolExports | null = instance;
-
-    function dropTool() {
-        const current = tool;
-        tool = null;
-        current?.dispose?.();
-    }
-
-    function close() {
-        const current = tool;
-        if (current === null) {
-            return;
-        }
-        tool = null;
-        try {
-            invokeTileTool(current, PDF_TILE_WIRE.opClose, PDF_TILE_WIRE.headerBytes, 0);
-        } catch {
-            // Dropping the instance releases linear memory even if CLOSE fails.
-        } finally {
-            current.dispose?.();
-        }
-    }
-
-    function render(request: TPdfPageTileRenderRequest, signal?: AbortSignal): Uint8Array<ArrayBuffer> {
-        const current = tool;
-        if (current === null) {
-            throw new PdfEngineError('invalid-request', 'PDF tile session is closed');
-        }
-        try {
-            return renderFromTool(current, request, signal);
-        } catch (error) {
-            // Discard the instance on any error or trap so poisoned state is never reused.
-            dropTool();
-            throw error;
-        }
-    }
-
-    return {
-        render,
-        close,
-        get memory() {
-            return tool?.memory ?? null;
-        },
-        get closed() {
-            return tool === null;
-        },
-    };
+    return createPdfPageTileRunner(module, { highWaterBytes: 0 }).openSlice(slice);
 }
 
 /** Opens a single-use tile session, renders one tile, and closes the session. */
@@ -349,10 +267,11 @@ export function renderPdfPageTile(
     module: WebAssembly.Module,
     slice: Uint8Array,
     request: TPdfPageTileRenderRequest,
+    signal?: AbortSignal,
 ): Uint8Array<ArrayBuffer> {
     const session = openPdfPageTileSession(module, slice);
     try {
-        return session.render(request);
+        return session.render(request, signal);
     } finally {
         session.close();
     }

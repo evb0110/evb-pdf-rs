@@ -34,8 +34,8 @@ pub(crate) fn append_text_string<'a>(
     };
 
     let bytes = text.as_bytes();
-    let skip_invisible =
-        !needs_invisible_text && matches!(ctx.text_state().render_mode, TextRenderingMode::Invisible);
+    let skip_invisible = !needs_invisible_text
+        && matches!(ctx.text_state().render_mode, TextRenderingMode::Invisible);
 
     let show_glyphs = !skip_invisible
         && (matches!(font, TextStateFont::Font(_))

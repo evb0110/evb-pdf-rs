@@ -104,6 +104,7 @@ and [Unicode-3.0.txt](./licenses/Unicode-3.0.txt).
 - **`moxcms` 0.8.2, `pic-scale` 0.7.16, `pxfm` 0.2.1** (Copyright (c) Radzivon Bartoshyk): BSD-3-Clause OR Apache-2.0
 - **`ab_glyph_rasterizer` 0.1.10** (https://github.com/alexheretic/ab-glyph): Apache-2.0
 - **`self_cell` 1.3.0** (https://github.com/Voultapher/self_cell, Author: Lukas Bergdoll): Apache-2.0 OR GPL-2.0-only (distributed under Apache-2.0)
+- **`zlib-rs` 0.6.9** (https://github.com/trifectatechfoundation/zlib-rs): Zlib
 - **`foldhash` 0.2.0** (https://github.com/orlp/foldhash, Copyright (c) 2024 Orson Peters): Zlib
 - **`phf` 0.13.1, `phf_generator` 0.13.1, `phf_macros` 0.13.1, `phf_shared` 0.13.1** (Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi): MIT
 - **`serde` 1.0.230, `serde_json` 1.0.157, `thiserror` 2.0.21, `sha2` 0.11.3, `miniz_oxide` 0.8.9 & 0.9.1, `bytemuck` 1.25.2, `rustc-hash` 2.1.4, `unicode-bidi` 0.3.18, `unicode-normalization` 0.1.26, `unicode-segmentation` 1.14.0, `euclid` 0.22.14, `guillotiere` 0.7.0, `siphasher` 1.0.5, `arrayvec` 0.7.9, `num-traits` 0.2.19, `fastrand` 2.5.0, `stable_deref_trait` 1.2.1**: MIT OR Apache-2.0 (or Zlib/MIT/Apache-2.0 for `miniz_oxide`, Zlib/Apache-2.0/MIT for `bytemuck`)

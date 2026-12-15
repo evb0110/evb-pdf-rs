@@ -287,6 +287,25 @@ fn encrypt_v4_aes128(mut doc: Document, owner_password: &str, user_password: &st
 }
 
 #[test]
+fn page_geometry_hints_at_oversized_contents_without_reading_the_stream() {
+    let mut doc = build_rich_test_document(0);
+    let page = doc.get_pages()[&2];
+    let large = doc.add_object(Stream::new(dictionary! {}, vec![b' '; 17 * 1024 * 1024]));
+    doc.get_dictionary_mut(page).unwrap().set("Contents", large);
+    let bytes = save_doc(&mut doc);
+    let len = bytes.len() as u64;
+    let host = RecordingHost::new(bytes);
+    let mut session = ViewerSourceSession::request(host.clone(), len).unwrap();
+    let mut geometry = |page_number| -> Value {
+        let query = json!({"kind": "page", "pageNumber": page_number}).to_string();
+        serde_json::from_slice(&session.read_viewer_data(query.as_bytes()).unwrap()).unwrap()
+    };
+    assert!(geometry(1).get("largeContentSpan").is_none());
+    assert_eq!(geometry(2)["largeContentSpan"], true);
+    assert!(host.total_bytes_read() < 512 * 1024);
+}
+
+#[test]
 fn plaintext_range_reading_is_sparse_and_avoids_reading_unrelated_streams() {
     let mut doc = build_rich_test_document(512 * 1024);
     let pdf_bytes = save_doc(&mut doc);

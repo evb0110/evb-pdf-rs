@@ -1,6 +1,6 @@
 [package]
 name = "evb-pdf-tile"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -15,19 +15,24 @@ workspace = true
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-evb-pdf-wasm-support = { version = "0.1.1", path = "../pdf-wasm-support" }
-hayro = { version = "0.10.0", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
+evb-pdf-wasm-support = { version = "0.1.2", path = "../pdf-wasm-support" }
 hayro-ccitt = { version = "0.6.0", default-features = false }
 hayro-jbig2 = { version = "0.5.0", default-features = false }
 miniz_oxide = { version = "0.9", default-features = false }
+zlib-rs = { version = "0.6.8", default-features = false, features = ["rust-allocator"] }
 self_cell = "1.3.0"
 # `src/render` is hayro 0.10.0's renderer; these are its dependencies at the
 # versions and features hayro itself requires.
 ab_glyph_rasterizer = { version = "0.1.10", default-features = false, features = ["std"] }
 bytemuck = { version = "1", features = ["bytemuck_derive"] }
 fearless_simd = "1.0.0"
-hayro-interpret = { version = "0.10.0", default-features = false }
+# A workspace [patch] is ignored when another project depends on this crate.
+hayro-interpret = { path = "../hayro-interpret-compat", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
 kurbo = "0.13.0"
 pic-scale = { version = "0.7.12", default-features = false, features = ["neon", "sse", "avx"] }
 rustc-hash = "2"
 vello_cpu = { version = "0.4", default-features = false, features = ["std", "png", "u8_pipeline"] }
+
+[dev-dependencies]
+# Reference renderer for the pixel parity tests.
+hayro = { version = "0.10.0", default-features = false, features = ["embed-fonts", "embed-cmaps"] }

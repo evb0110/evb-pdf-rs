@@ -83,6 +83,10 @@ impl Renderer<'_> {
     }
 
     pub(super) fn fill_path(&mut self, path: &BezPath, props: DrawProps<'_>, fill_rule: FillRule) {
+        // EVB: skip paint setup and outline generation for off-tile fills.
+        if self.misses_target(props.transform.transform_rect_bbox(path.control_box())) {
+            return;
+        }
         self.ctx.set_fill_rule(convert_fill_rule(fill_rule));
         self.apply_draw_props(&props);
 
@@ -127,6 +131,10 @@ impl Renderer<'_> {
     ) {
         match draw_mode {
             DrawMode::Fill(fill_rule) => {
+                // EVB: like path fills, a rect has no stroke extent to add.
+                if self.misses_target(props.transform.transform_rect_bbox(*rect)) {
+                    return;
+                }
                 self.ctx.set_fill_rule(convert_fill_rule(*fill_rule));
                 self.apply_draw_props(&props);
 

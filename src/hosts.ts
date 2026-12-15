@@ -435,13 +435,7 @@ export async function openSyncPdfDocument(source: ISyncByteSource, options: ISyn
                 };
                 tileSession = sessionEntry;
             }
-            let pixels: Uint8Array<ArrayBuffer>;
-            try {
-                pixels = sessionEntry.session.render(validated, tileSignal);
-            } catch (error) {
-                closeTileSession();
-                throw error;
-            }
+            const pixels = sessionEntry.session.render(validated, tileSignal);
             const parsedResult = v.safeParse(PDF_PAGE_IMAGE_RESULT_SCHEMA, { pixels }, { abortEarly: true });
             if (!parsedResult.success || parsedResult.output.pixels === null) {
                 closeTileSession();
@@ -795,13 +789,7 @@ export async function openJspiRangePdfDocument(range: IPdfRangeSource, options: 
                 };
                 tileSession = sessionEntry;
             }
-            let pixels: Uint8Array<ArrayBuffer>;
-            try {
-                pixels = sessionEntry.session.render(validated, mergedSignal);
-            } catch (error) {
-                closeTileSession();
-                throw error;
-            }
+            const pixels = sessionEntry.session.render(validated, mergedSignal);
             const parsedResult = v.safeParse(PDF_PAGE_IMAGE_RESULT_SCHEMA, { pixels }, { abortEarly: true });
             if (!parsedResult.success || parsedResult.output.pixels === null) {
                 closeTileSession();

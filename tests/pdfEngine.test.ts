@@ -15,14 +15,17 @@ import {
     compileWasmBinary,
     createBytesSyncSource,
     createPdfEngineWorkerController,
+    createPdfPageTileRunner,
     createPdfPageViewport,
     createSyncPdfReaderRunner,
     isAbortError,
     openDocument,
+    openPdfPageTileSession,
     openSyncPdfDocument,
     type IPdfDocument,
     type IPdfTextContent,
     type IPdfWorkerLike,
+    type TPdfPageTileRenderRequest,
 } from 'evb-pdf-rs';
 import { openBytes, openFile, openRange } from 'evb-pdf-rs/node';
 
@@ -855,6 +858,43 @@ describe('evb-pdf-rs standalone package (evb-pdf-reader.wasm + evb-pdf-tile.wasm
                 workerFactory: createInMemoryWorker,
             }),
         ).rejects.toSatisfy((error: unknown) => error instanceof PdfEngineError && error.code === 'needs-password');
+    });
+
+    it('keeps a prepared page after cancellation but discards a failed or superseded session', () => {
+        const runner = createPdfPageTileRunner(tileModule);
+        const request: TPdfPageTileRenderRequest = { width: 300, height: 200, matrix: [1, 0, 0, -1, 0, 200], opaque: true };
+        const cancel = new AbortController();
+        cancel.abort(new DOMException('Zoom changed', 'AbortError'));
+        const first = runner.openSlice(sameLengthPdfA);
+        const memory = first.memory;
+        const expected = sha256Hex(first.render(request));
+        for (const session of [first, openPdfPageTileSession(tileModule, sameLengthPdfA)]) {
+            expect(() => session.render(request, cancel.signal)).toThrow('Zoom changed');
+            expect(session.closed).toBe(false);
+            expect(sha256Hex(session.render(request))).toBe(expected);
+            if (session !== first) {
+                session.close();
+                expect(session.memory).toBeNull();
+            }
+        }
+        const replacement = runner.openSlice(sameLengthPdfB);
+        expect(first.closed).toBe(true);
+        first.close();
+        expect(replacement.memory).toBe(memory);
+        expect(sha256Hex(replacement.render(request))).not.toBe(expected);
+        expect(() => replacement.render({ ...request, width: 0 })).toThrow('Invalid PDF tile dimensions');
+        expect(replacement.closed).toBe(true);
+        expect(runner.memory).toBeNull();
+        const restored = runner.openSlice(sameLengthPdfA);
+        expect(restored.memory).not.toBe(memory);
+        restored.close();
+        expect(runner.memory).not.toBeNull();
+        runner.dispose();
+        expect(runner.memory).toBeNull();
+
+        const bounded = createPdfPageTileRunner(tileModule, { highWaterBytes: 1 });
+        bounded.openSlice(sameLengthPdfA).close();
+        expect(bounded.memory).toBeNull();
     });
 
     it('validates tile requests via Valibot and computes bounded subtile grids', () => {

@@ -179,17 +179,38 @@ fn appearance_stream<'a>(annot: &Dict<'a>) -> Option<Stream<'a>> {
 
 /// Interpret the instructions from `ops` and render them into the device.
 pub fn interpret<'a>(
-    mut ops: TypedIter<'_>,
+    ops: TypedIter<'_>,
     resources: &Resources<'a>,
     context: &mut Context<'a>,
     device: &mut impl Device<'a>,
+) {
+    interpret_with_continuation(ops, resources, context, device, &mut |_| None);
+}
+
+// EVB: the tile renderer compiles large pages into bounded runs of geometry
+// interleaved with regular PDF instructions. Continuations are local to this
+// invocation. Nested forms and patterns cannot trigger top-level geometry.
+/// Interpret successive instruction streams in one graphics state. At each
+/// stream boundary the caller may paint on the device before resuming. Each
+/// stream must end on an operator boundary. Returning None ends the page.
+pub fn interpret_with_continuation<'a, 'b, D: Device<'a>>(
+    mut ops: TypedIter<'b>,
+    resources: &Resources<'a>,
+    context: &mut Context<'a>,
+    device: &mut D,
+    next: &mut dyn FnMut(&mut D) -> Option<TypedIter<'b>>,
 ) {
     let num_states = context.num_states();
     let mut font_dict_cache = FxHashMap::<Name<'a>, Dict<'a>>::default();
 
     context.save_state();
 
-    while let Some(op) = ops.next() {
+    loop {
+        let Some(op) = ops.next() else {
+            let Some(chunk) = next(device) else { break };
+            ops = chunk;
+            continue;
+        };
         match op {
             TypedInstruction::SaveState(_) => context.save_state(),
             TypedInstruction::StrokeColorDeviceRgb(s) => {

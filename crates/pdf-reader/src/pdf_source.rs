@@ -215,6 +215,8 @@ enum OpenMode {
     /// guard so append admission and page-tree repair can inspect damaged trees
     /// (including L-26 sole invalid kids).
     AppendBaseRaw,
+    /// Same validation as AppendBaseRaw, retaining only the page tree.
+    AppendAdmission,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -481,6 +483,13 @@ impl<S: ByteSource> SourcePdf<S> {
         Self::open_indexed(bytes, len, OpenMode::AppendBaseRaw, &[])
     }
 
+    /// Check all trailer-reachable objects as for an append, retaining only
+    /// the catalog and page tree needed to decide whether to repair the file.
+    /// The result is for structural inspection only, never for writing.
+    pub fn inspect_append_page_tree(bytes: S, len: u64) -> Result<Document> {
+        Ok(Self::open_indexed(bytes, len, OpenMode::AppendAdmission, &[])?.document)
+    }
+
     /// An append base that also holds the objects in `named`, with what they
     /// reference, where the index lists them. An append can name an object
     /// the trailer no longer reaches, such as the image of a deleted stamp
@@ -649,9 +658,15 @@ impl<S: ByteSource> SourcePdf<S> {
         let mut reader = Reader::new(&bytes, len)?;
         reader.strict = matches!(mode, OpenMode::StrictVerify);
         reader.conformance = matches!(mode, OpenMode::Conformance);
-        reader.track_reals = !matches!(mode, OpenMode::Conformance | OpenMode::StrictVerify);
+        reader.track_reals = !matches!(
+            mode,
+            OpenMode::Conformance | OpenMode::StrictVerify | OpenMode::AppendAdmission
+        );
         let index = match mode {
-            OpenMode::AppendBase | OpenMode::AppendBaseRaw | OpenMode::StrictVerify => {
+            OpenMode::AppendBase
+            | OpenMode::AppendBaseRaw
+            | OpenMode::AppendAdmission
+            | OpenMode::StrictVerify => {
                 if reader.base != 0 {
                     return Err(corrupt("PDF has bytes before its header"));
                 }
@@ -671,7 +686,7 @@ impl<S: ByteSource> SourcePdf<S> {
                     "Encrypted PDFs are not supported by native page ops",
                 ));
             }
-            (true, OpenMode::AppendBase | OpenMode::AppendBaseRaw) => {
+            (true, OpenMode::AppendBase | OpenMode::AppendBaseRaw | OpenMode::AppendAdmission) => {
                 return Err(unlock_encrypted_error());
             }
             (true, OpenMode::Conformance | OpenMode::StrictVerify)
@@ -690,11 +705,20 @@ impl<S: ByteSource> SourcePdf<S> {
             }
             _ => {}
         }
-        let mut document = Document::with_version(reader.version.clone());
-        document.max_id = index.max_number;
-        document.reference_table = Xref::new(document.max_id.saturating_add(1), index.xref_type);
-        document.trailer = index.trailer.clone();
-        let mut loader = Loader::new(&reader, &index);
+        let mut target = TargetedLoader::new(&reader, &index);
+        if matches!(mode, OpenMode::AppendAdmission) {
+            // Loading the tree first keeps its indirect Kids arrays and even
+            // malformed nodes available to the repair planner. Resources and
+            // other non-tree objects only need to live for one iteration.
+            target.load_page_tree_all(false)?;
+            target.walk_reachable(&[], false)?;
+            return Ok(Self::from_targeted_parts(target.into_parts(), bytes, len));
+        }
+        let TargetedLoader {
+            mut document,
+            mut loader,
+            ..
+        } = target;
         let mut pending = Vec::new();
         collect_references(&document.trailer, &mut pending);
         pending.extend(
@@ -2414,6 +2438,10 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
     /// `named` (used for Tier 3 escalation when an existing placed-image stamp
     /// requires global exclusivity proof).
     pub fn load_remaining_reachable(&mut self, named: &[ObjectId]) -> Result<()> {
+        self.walk_reachable(named, true)
+    }
+
+    fn walk_reachable(&mut self, named: &[ObjectId], retain: bool) -> Result<()> {
         let mut pending = Vec::new();
         collect_references(&self.document.trailer, &mut pending);
         for &id in named {
@@ -2426,9 +2454,20 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
             if !visited.insert(id) {
                 continue;
             }
-            self.ensure_object(id)?;
+            if visited.len() > MAX_PDF_OBJECTS {
+                return Err(object_ceiling_error());
+            }
+            if retain {
+                self.ensure_object(id)?;
+            }
             if let Some(object) = self.document.objects.get(&id) {
                 collect_object_references(object, &mut pending);
+            } else {
+                // Admission must still charge every object and value, check
+                // stream extents, and follow references beyond the page tree.
+                let object = self.loader.load(id)?;
+                self.loader.streams.remove(&id);
+                collect_object_references(&object, &mut pending);
             }
         }
         Ok(())
@@ -4799,6 +4838,58 @@ mod tests {
         pdf.extend_from_slice(data.as_bytes());
         pdf.extend_from_slice(b"\nendstream\nendobj\n");
         finish_with_xref_stream(pdf, &offsets, compressed)
+    }
+
+    #[test]
+    fn append_inspection_checks_non_page_references_without_retaining_them() {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = BTreeMap::new();
+        for (number, body) in [
+            (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            (2, "<< /Type /Pages /Kids 4 0 R /Count 1 >>"),
+            (3, "<< /Type /Page /Parent 2 0 R /Resources 5 0 R >>"),
+            (4, "[3 0 R]"),
+            (5, "<< /XObject << /Logo 6 0 R >> >>"),
+            (6, "<< /Length 3 >>\nstream\nxyz\nendstream"),
+        ] {
+            offsets.insert(number, pdf.len());
+            pdf.extend_from_slice(format!("{number} 0 obj\n{body}\nendobj\n").as_bytes());
+        }
+        // An unreferenced bad offset stays irrelevant.
+        offsets.insert(7, offsets[&5]);
+        let mut pdf = finish_with_xref_stream(pdf, &offsets, &[]);
+        let len = pdf.len() as u64;
+        let full = SourcePdf::open_append_base_for_repair(&pdf[..], len).unwrap();
+        let tree = SourcePdf::inspect_append_page_tree(&pdf[..], len).unwrap();
+        assert_eq!(tree.get_pages(), full.document.get_pages());
+        assert_eq!(
+            tree.get_object((4, 0)).unwrap().as_array().unwrap().len(),
+            1
+        );
+        assert!(full.document.objects.contains_key(&(6, 0)));
+        assert!(!tree.objects.contains_key(&(5, 0)));
+        assert!(!tree.objects.contains_key(&(6, 0)));
+
+        // The stream two hops away must still be checked.
+        pdf[offsets[&6]] = b'9';
+        let error = SourcePdf::inspect_append_page_tree(&pdf[..], len).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<NativeError>().unwrap().code,
+            NativeErrorCode::CorruptXref
+        );
+    }
+
+    #[test]
+    fn append_inspection_keeps_compressed_pages_and_visits_their_siblings() {
+        let page = "<< /Type /Page /Parent 2 0 R /Resources 20 0 R >> ";
+        let pdf = page_with_object_stream(
+            &format!("3 0 20 {} ", page.len()),
+            &format!("{page}<< /ProcSet [/PDF] >>"),
+            &[(3, 10, 0), (20, 10, 1)],
+        );
+        let tree = SourcePdf::inspect_append_page_tree(&pdf[..], pdf.len() as u64).unwrap();
+        assert_eq!(tree.get_pages().get(&1), Some(&(3, 0)));
+        assert!(!tree.objects.contains_key(&(20, 0)));
     }
 
     #[test]
