@@ -24,7 +24,7 @@ import {
     type TPdfPageTileRequest,
     type TPdfViewerQuery,
 } from './schemas';
-import { openPdfPageTileSession, type IPdfPageTileSession } from './tileSession';
+import { createPdfPageTileRunner, type IPdfPageTileRunner, type IPdfPageTileSession } from './tileSession';
 import type { TWasmBinarySource } from './types';
 import {
     DEFAULT_WASM_MEMORY_HIGH_WATER_BYTES,
@@ -64,7 +64,7 @@ const READER_TOOL_ABI: IWasmToolAbi = {
     runExport: 'run',
 };
 const VIEWER_SLICE_MAX_RESPONSE_BYTES = PDF_VIEWER_SLICE_MAX_BYTES + PDF_READER_WIRE.bytesHeader.bytes;
-const SLICE_RETAIN_BYTES = 16 * 1024 * 1024;
+const SLICE_RETAIN_BYTES = 48 * 1024 * 1024;
 const INLINE_SLICE_OPTIONS_KEY_MAX_BYTES = 64 * 1024;
 const DEFAULT_PAGE_SESSION_IDLE_MS = 30_000;
 const DEFAULT_HIGH_WATER_PAGE_SESSION_IDLE_MS = 5_000;
@@ -182,6 +182,7 @@ export function createPdfEngineWorkerController(postReply: TPdfEngineWorkerPostR
     let highWaterBytes = DEFAULT_WASM_MEMORY_HIGH_WATER_BYTES;
     let readerModule: WebAssembly.Module | null = null;
     let tileModule: WebAssembly.Module | null = null;
+    let tileRunner: IPdfPageTileRunner | null = null;
     let syncTool: IWasmToolExports | null = null;
     let jspiTool: IWasmToolExports | null = null;
     let jspiApi: IWasmJspiApi | null = null;
@@ -662,9 +663,10 @@ export function createPdfEngineWorkerController(postReply: TPdfEngineWorkerPostR
                 code: 'invalid-request',
             };
         }
+        tileRunner ??= createPdfPageTileRunner(tileModule, { highWaterBytes });
         let session: IPdfPageTileSession;
         try {
-            session = openPdfPageTileSession(tileModule, slice);
+            session = tileRunner.openSlice(slice);
         } catch (error) {
             const code: TPdfEngineErrorCode =
                 error instanceof PdfEngineError ? error.code : isWasmRuntimeError(error) ? 'too-large' : 'native-failure';
@@ -801,12 +803,19 @@ export function createPdfEngineWorkerController(postReply: TPdfEngineWorkerPostR
             syncTool = null;
             jspiTool = null;
         }
+        if (tileModule !== compiledTile) {
+            disposePreparedPageSession();
+            tileRunner?.dispose();
+            tileRunner = null;
+        }
         readerModule = compiledReader;
         tileModule = compiledTile;
     }
 
     async function resetActiveSource(): Promise<void> {
         disposePreparedPageSession();
+        tileRunner?.dispose();
+        tileRunner = null;
         await closeCurrentRustSession();
         if (activeSource?.kind === 'sync') {
             activeSource.source.close?.();

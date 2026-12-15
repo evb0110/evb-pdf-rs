@@ -74,10 +74,13 @@ impl RangeCache {
         let mut cursor = offset;
         let mut out: Option<Vec<u8>> = None;
         let tick = self.next_tick();
+        let max_span = self.limits.max_single_span_bytes as u64;
 
         while out.as_ref().map_or(0, Vec::len) < max_len {
-            let Some(span) = self
-                .spans
+            let min_start = cursor.saturating_sub(max_span);
+            let lo = self.spans.partition_point(|s| s.start < min_start);
+            let hi = self.spans.partition_point(|s| s.start <= cursor);
+            let Some(span) = self.spans[lo..hi]
                 .iter_mut()
                 .filter(|span| span.start <= cursor && cursor < span.end())
                 .max_by_key(|span| span.end())
@@ -111,8 +114,11 @@ impl RangeCache {
         }
 
         let tick = self.next_tick();
+        let min_start = offset.saturating_sub(self.limits.max_single_span_bytes as u64);
+        let lo = self.spans.partition_point(|s| s.start < min_start);
+        let hi = self.spans.partition_point(|s| s.start < req_end);
         let mut covered: Vec<(usize, usize)> = Vec::new();
-        for span in &mut self.spans {
+        for span in &mut self.spans[lo..hi] {
             let s_end = span.end();
             if span.start >= req_end || s_end <= offset {
                 continue;
@@ -160,9 +166,12 @@ impl RangeCache {
             return;
         };
         let tick = self.next_tick();
+        let min_start = start.saturating_sub(self.limits.max_single_span_bytes as u64);
+        let lo = self.spans.partition_point(|s| s.start < min_start);
+        let hi = self.spans.partition_point(|s| s.start <= end);
 
         // Check whether an existing span already covers `[start, end)`.
-        for span in &mut self.spans {
+        for span in &mut self.spans[lo..hi] {
             if span.start <= start && span.end() >= end {
                 span.tick = tick;
                 return;
@@ -173,7 +182,8 @@ impl RangeCache {
         let mut merged_start = start;
         let mut merged_end = end;
         let mut overlapping_indices = Vec::new();
-        for (idx, span) in self.spans.iter().enumerate() {
+        for idx in lo..hi {
+            let span = &self.spans[idx];
             let s_end = span.end();
             if span.start <= end && s_end >= start {
                 overlapping_indices.push(idx);
@@ -195,35 +205,40 @@ impl RangeCache {
             combined[new_dst..new_dst + bytes.len()].copy_from_slice(bytes);
 
             for &idx in overlapping_indices.iter().rev() {
-                let removed = self.spans.swap_remove(idx);
+                let removed = self.spans.remove(idx);
                 self.total_bytes -= removed.data.len();
             }
             self.total_bytes += combined.len();
-            self.spans.push(CachedSpan {
-                start: merged_start,
-                data: combined,
-                tick,
-            });
+            let pos = self.spans.partition_point(|s| s.start < merged_start);
+            self.spans.insert(
+                pos,
+                CachedSpan {
+                    start: merged_start,
+                    data: combined,
+                    tick,
+                },
+            );
         } else {
             if !overlapping_indices.is_empty() {
                 // Remove spans strictly covered by the new span so we don't
                 // retain redundant duplicates when a merge exceeds the 64 KiB cap.
-                let mut idx = 0;
-                while idx < self.spans.len() {
+                for &idx in overlapping_indices.iter().rev() {
                     if self.spans[idx].start >= start && self.spans[idx].end() <= end {
-                        let removed = self.spans.swap_remove(idx);
+                        let removed = self.spans.remove(idx);
                         self.total_bytes -= removed.data.len();
-                    } else {
-                        idx += 1;
                     }
                 }
             }
             self.total_bytes += bytes.len();
-            self.spans.push(CachedSpan {
-                start,
-                data: bytes.to_vec(),
-                tick,
-            });
+            let pos = self.spans.partition_point(|s| s.start < start);
+            self.spans.insert(
+                pos,
+                CachedSpan {
+                    start,
+                    data: bytes.to_vec(),
+                    tick,
+                },
+            );
         }
 
         while (self.total_bytes > self.limits.max_bytes || self.spans.len() > self.limits.max_spans)
@@ -235,7 +250,7 @@ impl RangeCache {
                 .enumerate()
                 .min_by_key(|(_, span)| span.tick)
             {
-                let removed = self.spans.swap_remove(evict_idx);
+                let removed = self.spans.remove(evict_idx);
                 self.total_bytes -= removed.data.len();
             } else {
                 break;

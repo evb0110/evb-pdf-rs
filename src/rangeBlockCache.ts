@@ -1,5 +1,5 @@
 const DEFAULT_BLOCK_BYTES = 64 * 1024;
-const DEFAULT_MAX_CACHE_BYTES = 1024 * 1024;
+const DEFAULT_MAX_CACHE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_CACHED_BLOCKS = 64;
 const DEFAULT_UNCACHED_READ_BYTES = 256 * 1024;
 const DEFAULT_DIRECT_CHUNK_BYTES = 1024 * 1024;
@@ -252,6 +252,49 @@ export function createAsyncRangeBlockReader(options: IAsyncRangeBlockReaderOptio
         return bytes;
     }
 
+    function cacheBlock(blockIndex: number, bytes: Uint8Array): void {
+        if (blocks.has(blockIndex)) {
+            blocks.delete(blockIndex);
+        } else if (blocks.size >= maxCachedBlocks) {
+            const oldestKey = blocks.keys().next().value;
+            if (oldestKey !== undefined) {
+                blocks.delete(oldestKey);
+            }
+        }
+        blocks.set(blockIndex, bytes);
+    }
+
+    async function readBlockRun(firstBlock: number, lastBlock: number): Promise<void> {
+        // Coalesce contiguous missing blocks into a single bounded range fetch
+        // instead of issuing N serial 64 KiB roundtrips across IPC/HTTP.
+        let cursor = firstBlock;
+        while (cursor <= lastBlock) {
+            if (blocks.has(cursor)) {
+                cursor += 1;
+                continue;
+            }
+            const runStart = cursor;
+            const runStartOffset = runStart * blockBytes;
+            let runEnd = runStart;
+            while (runEnd + 1 <= lastBlock && !blocks.has(runEnd + 1)) {
+                const nextEndOffset = Math.min(totalLength, (runEnd + 2) * blockBytes);
+                if (nextEndOffset - runStartOffset > maxRangeBytes) {
+                    break;
+                }
+                runEnd += 1;
+            }
+            const runEndOffset = Math.min(totalLength, (runEnd + 1) * blockBytes);
+            const runBytes = await fetchCheckedRange(runStartOffset, runEndOffset - runStartOffset);
+            for (let idx = runStart; idx <= runEnd; idx += 1) {
+                const sliceStart = (idx - runStart) * blockBytes;
+                const sliceEnd = Math.min(runBytes.byteLength, sliceStart + blockBytes);
+                cacheMisses += 1;
+                cacheBlock(idx, runBytes.slice(sliceStart, sliceEnd));
+            }
+            cursor = runEnd + 1;
+        }
+    }
+
     async function read(offset: number, length: number, writeSlice: (chunk: Uint8Array, destOffset: number) => void): Promise<void> {
         if (length === 0) {
             return;
@@ -267,6 +310,11 @@ export function createAsyncRangeBlockReader(options: IAsyncRangeBlockReaderOptio
                 writeSlice(chunk, done);
             }
             return;
+        }
+        const firstBlock = Math.floor(offset / blockBytes);
+        const lastBlock = Math.floor((offset + length - 1) / blockBytes);
+        if (lastBlock > firstBlock) {
+            await readBlockRun(firstBlock, lastBlock);
         }
         let done = 0;
         while (done < length) {

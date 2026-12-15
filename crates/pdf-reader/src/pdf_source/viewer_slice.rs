@@ -11,14 +11,10 @@ use super::ViewerSourceSession;
 use super::{appearances, layers, ViewerIndexes};
 use crate::load_policy::{MAX_PDF_OBJECTS, MAX_PDF_STRUCTURAL_NESTING};
 use crate::page_geometry::materialize_inherited_page_properties;
-use crate::pdf_source::{
-    check_page_count_ceiling, corrupt, ByteSource, ObjectHeaders, TargetedLoader,
-};
+use crate::pdf_source::{corrupt, ByteSource, ObjectHeaders, TargetedLoader};
 use crate::pdf_writer::write_document;
 use crate::pdf_writer::BoundedPdfWriter;
-use crate::types::{
-    domain_error, page_tree_damaged, PageTreeResolver, PdfObjectSource, Result, PDF_REFERENCE_LIMIT,
-};
+use crate::types::{domain_error, PdfObjectSource, Result, PDF_REFERENCE_LIMIT};
 use evb_pdf_wasm_support::NativeErrorCode;
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use std::collections::{HashMap, HashSet};
@@ -180,22 +176,11 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
     }
 
     let (catalog_dict, page_dict, admitted, alias_map, forbidden_ids, parts) = {
+        let page_tree = indexes.page_tree_cache();
         let (reader, index, object_streams) = indexes.reader(source, len, ObjectHeaders::Viewer)?;
         let mut target = TargetedLoader::sharing_object_streams(&reader, index, object_streams);
-        let (sparse_page_id, raw_ancestors) = target.load_viewer_page_branch(page_number)?;
-
-        let resolver = PageTreeResolver::new(&target.document)?;
-        check_page_count_ceiling(resolver.page_count() as usize)?;
-        let verified_page_id = resolver.page_id(&target.document, page_number)?;
-        if verified_page_id != sparse_page_id {
-            return Err(page_tree_damaged(
-                format!(
-                    "sparse lookup resolved page {page_number} to {}R{}, but PageTreeResolver resolved {}R{}",
-                    sparse_page_id.0, sparse_page_id.1, verified_page_id.0, verified_page_id.1
-                )
-                .into(),
-            ));
-        }
+        let (verified_page_id, raw_ancestors) =
+            target.load_verified_viewer_page_branch(page_number, &page_tree)?;
 
         let mut alias_map: HashMap<ObjectId, Option<ObjectId>> = HashMap::new();
         let mut forbidden_ids: HashSet<ObjectId> = HashSet::new();

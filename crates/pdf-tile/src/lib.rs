@@ -43,8 +43,10 @@ pub const RENDER_REQUEST_BYTES: usize = 72;
 
 /// Maximum accepted raw single-page PDF slice byte length (64 MiB).
 pub const MAX_PDF_BYTES: usize = 64 * 1024 * 1024;
-/// Hard maximum pixels per tile (4,000,000 px = 16,000,000 RGBA8 bytes).
-pub const MAX_TILE_PIXELS: u32 = 4_000_000;
+/// Hard maximum pixels per tile (8,500,000 px = 34,000,000 RGBA8 bytes),
+/// allowing 108% Retina Letter/A4 (~4.1 MP) and 4K (~8.3 MP) pages to render
+/// in a single tile without splitting and re-interpreting the page.
+pub const MAX_TILE_PIXELS: u32 = 8_500_000;
 /// Vello rounds output spans up to 128-pixel depth buckets in a u16.
 pub const MAX_TILE_WIDTH: u32 = 65_408;
 /// The vertical span only needs rounding to a four-pixel tile in a u16.
@@ -119,6 +121,14 @@ self_cell::self_cell! {
     }
 }
 
+/// Reusable `vello_cpu` rasterizer scratch state shared across slices within
+/// a `TileSession` so page transitions do not drop and reallocate tile buffers.
+#[derive(Default)]
+struct RenderScratch {
+    ctx: Option<RenderContext>,
+    resources: Resources,
+}
+
 /// Parsed, validated single-page PDF slice with retained rasterizer scratch state.
 ///
 /// Renders page content only (`RenderContent::PAGE`; EVB flattens visible appearances into
@@ -126,9 +136,8 @@ self_cell::self_cell! {
 pub struct SinglePageSlice {
     pdf: CachedPdf,
     cached_linear_transforms: Vec<[f64; 4]>,
-    ctx: Option<RenderContext>,
+    scratch: RenderScratch,
     reuse_context: bool,
-    resources: Resources,
 }
 
 impl fmt::Debug for SinglePageSlice {
@@ -190,14 +199,32 @@ impl SinglePageSlice {
             // Avoid pinning source pixmaps larger than four output tiles.
             reuse_context: resources.max_image_pixels <= 4 * u64::from(MAX_TILE_PIXELS),
             cached_linear_transforms: Vec::with_capacity(MAX_CACHED_LINEAR_TRANSFORMS),
-            ctx: None,
-            resources: Resources::new(),
+            scratch: RenderScratch::default(),
         })
     }
 
     /// Rasterize one straight RGBA8 tile (`width * height * 4` bytes) from this slice.
     pub fn render_tile(
         &mut self,
+        width: u32,
+        height: u32,
+        background: TileBackground,
+        pdf_to_target: [f64; 6],
+    ) -> Result<Vec<u8>, NativeError> {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let result =
+            self.render_tile_with_scratch(&mut scratch, width, height, background, pdf_to_target);
+        if self.reuse_context {
+            self.scratch = scratch;
+        } else {
+            self.scratch.resources = scratch.resources;
+        }
+        result
+    }
+
+    fn render_tile_with_scratch(
+        &mut self,
+        scratch: &mut RenderScratch,
         width: u32,
         height: u32,
         background: TileBackground,
@@ -228,7 +255,7 @@ impl SinglePageSlice {
             glyph_caching: false,
         };
 
-        let ctx = acquire_context(&mut self.ctx, w, h);
+        let ctx = acquire_context(&mut scratch.ctx, w, h);
         self.pdf.with_dependent(|pdf, cache| {
             render_into(
                 &pdf.pages()[0],
@@ -244,14 +271,14 @@ impl SinglePageSlice {
         let mut pixmap = Pixmap::new(w, h);
         ctx.render_with(
             &mut pixmap,
-            &mut self.resources,
+            &mut scratch.resources,
             rasterizer_settings(background),
         );
 
         // A retained rasterizer can pin a large decoded image across tiles.
         // Keep the parsed page and font caches in either case.
         if !self.reuse_context {
-            self.ctx = None;
+            scratch.ctx = None;
         }
 
         let alpha_type = match background {
@@ -293,17 +320,22 @@ impl SinglePageSlice {
 #[derive(Default)]
 pub struct TileSession {
     slice: Option<SinglePageSlice>,
+    scratch: Option<RenderScratch>,
 }
 
 impl TileSession {
     /// Create an empty session with no open slice.
     pub const fn new() -> Self {
-        Self { slice: None }
+        Self {
+            slice: None,
+            scratch: None,
+        }
     }
 
     /// Drop any open slice and its retained rasterizer buffers.
     pub fn close(&mut self) {
         self.slice = None;
+        self.scratch = None;
     }
 
     /// Whether a single-page slice is currently open.
@@ -374,7 +406,8 @@ impl TileSession {
                     read_f64_le(request, 56),
                     read_f64_le(request, 64),
                 ];
-                slice.render_tile(width, height, background, matrix)
+                let scratch = self.scratch.get_or_insert_with(RenderScratch::default);
+                slice.render_tile_with_scratch(scratch, width, height, background, matrix)
             }
             OP_CLOSE => {
                 if request.len() != REQUEST_HEADER_BYTES {
@@ -383,7 +416,7 @@ impl TileSession {
                         request.len()
                     )));
                 }
-                self.slice = None;
+                self.close();
                 Ok(Vec::new())
             }
             _ => Err(invalid_request(format!(

@@ -287,24 +287,11 @@ fn read_page<B: ByteSource + ?Sized>(
             }
             PageRead::Paint | PageRead::Image(_) => ObjectHeaders::Standard,
         };
+        let page_tree = indexes.page_tree_cache();
         let (reader, index, object_streams) = indexes.reader(bytes, len, headers)?;
         let mut target = TargetedLoader::sharing_object_streams(&reader, index, object_streams);
-        let (sparse_page_id, ancestors) = target.load_viewer_page_branch(page_number)?;
-
-        // Final check: reuse the production `PageTreeResolver` over the sparse
-        // tree to confirm exact routing, bounds, depth, and cycle checks.
-        let resolver = PageTreeResolver::new(&target.document)?;
-        check_page_count_ceiling(resolver.page_count() as usize)?;
-        let verified_page_id = resolver.page_id(&target.document, page_number)?;
-        if verified_page_id != sparse_page_id {
-            return Err(page_tree_damaged(
-                format!(
-                    "sparse lookup resolved page {page_number} to {}R{}, but PageTreeResolver resolved {}R{}",
-                    sparse_page_id.0, sparse_page_id.1, verified_page_id.0, verified_page_id.1
-                )
-                .into(),
-            ));
-        }
+        let (verified_page_id, ancestors) =
+            target.load_verified_viewer_page_branch(page_number, &page_tree)?;
 
         let resolved_page_id = target.resolve_object_id(verified_page_id)?;
         // Read just the array, never the referenced annotation dictionaries.
@@ -486,6 +473,74 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
             .map_err(|_| "PDF page count exceeds the supported integer range")?;
         check_page_count_ceiling(page_count as usize)?;
         Ok((root_pages_id, page_count))
+    }
+
+    pub fn load_verified_viewer_page_branch(
+        &mut self,
+        page_number: u32,
+        cache: &session::SharedPageTreeCache,
+    ) -> Result<(ObjectId, Vec<ObjectId>)> {
+        if let Some((cached_page_id, cached_ancestors)) = cache.borrow().get_branch(page_number) {
+            {
+                let guard = cache.borrow();
+                if let Ok(root_id) = self
+                    .document
+                    .trailer
+                    .get(b"Root")
+                    .and_then(Object::as_reference)
+                {
+                    if let Some(root_obj) = guard.tree_objects.get(&root_id) {
+                        self.document
+                            .objects
+                            .entry(root_id)
+                            .or_insert_with(|| root_obj.clone());
+                    }
+                }
+                for &ancestor_id in &cached_ancestors {
+                    if let Some(obj) = guard.tree_objects.get(&ancestor_id) {
+                        self.document
+                            .objects
+                            .entry(ancestor_id)
+                            .or_insert_with(|| obj.clone());
+                    }
+                }
+            }
+            if let Ok(root_id) = self
+                .document
+                .trailer
+                .get(b"Root")
+                .and_then(Object::as_reference)
+            {
+                self.ensure_object(root_id)?;
+            }
+            for &ancestor_id in &cached_ancestors {
+                self.ensure_object(ancestor_id)?;
+            }
+            self.ensure_object(cached_page_id)?;
+            return Ok((cached_page_id, cached_ancestors));
+        }
+
+        cache.borrow().seed_tree_objects(&mut self.document);
+        let (sparse_page_id, raw_ancestors) = self.load_viewer_page_branch(page_number)?;
+        let resolver = PageTreeResolver::new(&self.document)?;
+        check_page_count_ceiling(resolver.page_count() as usize)?;
+        let verified_page_id = resolver.page_id(&self.document, page_number)?;
+        if verified_page_id != sparse_page_id {
+            return Err(page_tree_damaged(
+                format!(
+                    "sparse lookup resolved page {page_number} to {}R{}, but PageTreeResolver resolved {}R{}",
+                    sparse_page_id.0, sparse_page_id.1, verified_page_id.0, verified_page_id.1
+                )
+                .into(),
+            ));
+        }
+        cache.borrow_mut().record_branch(
+            page_number,
+            verified_page_id,
+            &raw_ancestors,
+            &self.document,
+        );
+        Ok((verified_page_id, raw_ancestors))
     }
 
     pub fn load_viewer_page_branch(

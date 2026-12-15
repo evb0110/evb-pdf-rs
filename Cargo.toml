@@ -4,13 +4,18 @@ members = [
     "crates/pdf-reader",
     "crates/pdf-tile",
 ]
-exclude = ["crates/jpeg-decoder-compat"]
+exclude = ["crates/jpeg-decoder-compat", "crates/hayro-interpret-compat"]
 resolver = "2"
 
 # zune-jpeg 0.5.15 loses chroma on valid sequential multi-scan JPEGs in Hayro.
 # Patch to 0.5.16-rc4 until a stable 0.5.16+ release ships on crates.io.
+# hayro-interpret 0.10.0 keeps `StencilImage::paint` private and always
+# materializes invisible (`3 Tr`) glyphs before the device discards them;
+# expose `paint()`/`interpolate()` and a `Device::needs_invisible_text` opt-out
+# so `evb-pdf-tile` can cache stencils and skip invisible OCR glyph lookup.
 [patch.crates-io]
 zune-jpeg = { path = "crates/jpeg-decoder-compat" }
+hayro-interpret = { path = "crates/hayro-interpret-compat" }
 
 [workspace.lints.rust]
 warnings = "deny"
