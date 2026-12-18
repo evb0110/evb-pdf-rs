@@ -9,6 +9,19 @@ use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+fn read_annotations<S: ByteSource>(source: S, len: u64, page_number: u32) -> Result<Value> {
+    let mut session = ViewerSourceSession::request(source, len)?;
+    crate::pdf_source::viewer::annotations::read_annotations(
+        &session.source,
+        len,
+        &mut session.indexes,
+        page_number,
+        "display",
+        false,
+        None,
+    )
+}
+
 fn read_structure<S: ByteSource>(source: S, len: u64, page_number: u32) -> Result<Value> {
     let mut session = ViewerSourceSession::request(source, len)?;
     super::read_structure(&session.source, len, &mut session.indexes, page_number)
@@ -517,8 +530,8 @@ fn synthetic_roles_lang_table_aria_bbox_and_objr_links() {
     assert_eq!(val["kind"], "structure");
 
     let p_prefix = format!("p{}R", page_id.0);
-    let a_id = format!("pdfjs_internal_id_{}R", link_annot_a.0);
-    let b_id = format!("pdfjs_internal_id_{}R", link_annot_b.0);
+    let a_id = format!("{}R", link_annot_a.0);
+    let b_id = format!("{}R", link_annot_b.0);
     let x_id = format!("{}R", xobj_ref.0);
 
     let doc_node = &val["tree"]["children"][0];
@@ -723,7 +736,7 @@ fn compact_id_prefix_handles_nonzero_generation_for_pages_and_annotations() {
                     "role": "Link",
                     "children": [
                         { "type": "content", "id": "p7R3_mc4" },
-                        { "type": "annotation", "id": "pdfjs_internal_id_19R2" }
+                        { "type": "annotation", "id": "19R2" }
                     ]
                 }]
             }
@@ -1302,4 +1315,376 @@ fn bounds_cycles_deep_nesting_and_1mib_json_cap_return_unsupported() {
             })
         );
     }
+}
+
+#[test]
+fn paired_annotations_and_structure_agree_on_alias_chains_nonzero_generation_and_inline_elems() {
+    let mut doc = Document::with_version("1.7");
+    let catalog_id: ObjectId = (1, 0);
+    let pages_id: ObjectId = (2, 0);
+    let page_id: ObjectId = (7, 3);
+    let root_id: ObjectId = (10, 0);
+    let parent_tree_id: ObjectId = (11, 0);
+    let doc_elem_id: ObjectId = (12, 0);
+    let link_elem_id: ObjectId = (13, 0);
+
+    // Annotation A behind a two-hop alias chain with nonzero generations:
+    // (20, 1) -> (22, 3) -> (25, 2) [terminal annotation dict], plus a separate
+    // indirect alias (30, 5) -> (25, 2) referenced only from an OBJR.
+    let annot_a_raw: ObjectId = (20, 1);
+    let annot_a_mid: ObjectId = (22, 3);
+    let annot_a_terminal: ObjectId = (25, 2);
+    let annot_a_separate_alias: ObjectId = (30, 5);
+
+    // Annotation B behind a one-hop alias chain referenced from an inline
+    // StructElem (exercising `serialize_inline_elem`): (26, 2) -> (28, 4).
+    let annot_b_raw: ObjectId = (26, 2);
+    let annot_b_terminal: ObjectId = (28, 4);
+
+    // Non-annotation Form XObject with a large stream payload sentinel.
+    let xobj_id: ObjectId = (35, 1);
+    let xobj_sentinel = b"XOBJ_STREAM_PAYLOAD_SENTINEL_"
+        .iter()
+        .copied()
+        .cycle()
+        .take(64 * 1024)
+        .collect::<Vec<u8>>();
+
+    doc.max_id = 40;
+
+    // Leading padding stream keeps the XObject stream well outside header windows.
+    let _lead_pad = doc.add_object(Stream::new(dictionary! {}, vec![b' '; 8 * 1024]));
+
+    doc.objects
+        .insert(annot_a_raw, Object::Reference(annot_a_mid));
+    doc.objects
+        .insert(annot_a_mid, Object::Reference(annot_a_terminal));
+    doc.objects
+        .insert(annot_a_separate_alias, Object::Reference(annot_a_terminal));
+    doc.objects.insert(
+        annot_a_terminal,
+        Object::Dictionary(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![10.into(), 20.into(), 110.into(), 40.into()],
+            "StructParent" => 1,
+        }),
+    );
+
+    doc.objects
+        .insert(annot_b_raw, Object::Reference(annot_b_terminal));
+    doc.objects.insert(
+        annot_b_terminal,
+        Object::Dictionary(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![10.into(), 50.into(), 110.into(), 70.into()],
+            "StructParent" => 2,
+        }),
+    );
+
+    doc.objects.insert(
+        xobj_id,
+        Object::Stream(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 20.into(), 20.into()],
+            },
+            xobj_sentinel.clone(),
+        )),
+    );
+
+    let inline_link_elem = Object::Dictionary(dictionary! {
+        "Type" => "StructElem",
+        "S" => "Link",
+        "Pg" => page_id,
+        "K" => vec![
+            Object::Dictionary(dictionary! {
+                "Type" => "OBJR",
+                "Pg" => page_id,
+                "Obj" => annot_b_raw,
+            }),
+            Object::Dictionary(dictionary! {
+                "Type" => "OBJR",
+                "Pg" => page_id,
+                "Obj" => annot_b_terminal,
+            }),
+        ],
+    });
+
+    doc.objects.insert(
+        link_elem_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "StructElem",
+            "S" => "Link",
+            "Pg" => page_id,
+            "P" => doc_elem_id,
+            "K" => vec![
+                Object::Integer(0),
+                Object::Dictionary(dictionary! {
+                    "Type" => "OBJR",
+                    "Pg" => page_id,
+                    "Obj" => annot_a_raw,
+                }),
+                Object::Dictionary(dictionary! {
+                    "Type" => "OBJR",
+                    "Pg" => page_id,
+                    "Obj" => annot_a_mid,
+                }),
+                Object::Dictionary(dictionary! {
+                    "Type" => "OBJR",
+                    "Pg" => page_id,
+                    "Obj" => annot_a_terminal,
+                }),
+                Object::Dictionary(dictionary! {
+                    "Type" => "OBJR",
+                    "Pg" => page_id,
+                    "Obj" => annot_a_separate_alias,
+                }),
+                Object::Dictionary(dictionary! {
+                    "Type" => "OBJR",
+                    "Pg" => page_id,
+                    "Obj" => xobj_id,
+                }),
+                inline_link_elem,
+            ],
+        }),
+    );
+
+    doc.objects.insert(
+        doc_elem_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "StructElem",
+            "S" => "Document",
+            "P" => root_id,
+            "K" => vec![link_elem_id.into()],
+        }),
+    );
+
+    doc.objects.insert(
+        parent_tree_id,
+        Object::Dictionary(dictionary! {
+            "Nums" => vec![
+                0.into(),
+                Object::Array(vec![link_elem_id.into()]),
+                1.into(),
+                link_elem_id.into(),
+                2.into(),
+                link_elem_id.into(),
+            ],
+        }),
+    );
+
+    doc.objects.insert(
+        root_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "StructTreeRoot",
+            "K" => vec![doc_elem_id.into()],
+            "ParentTree" => parent_tree_id,
+        }),
+    );
+
+    doc.objects.insert(
+        page_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            "StructParents" => 0,
+            "Annots" => vec![annot_a_raw.into(), annot_b_raw.into()],
+        }),
+    );
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    doc.objects.insert(
+        catalog_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "StructTreeRoot" => root_id,
+        }),
+    );
+    doc.trailer.set("Root", catalog_id);
+
+    // Trailing padding stream keeps the XObject stream outside the 64 KiB tail window.
+    let _tail_pad = doc.add_object(Stream::new(dictionary! {}, vec![b' '; 96 * 1024]));
+
+    let bytes = save_doc(&mut doc);
+
+    // 1. Paired annotations query returns canonical dereferenced terminal IDs.
+    let annots_val = read_annotations(bytes.as_slice(), bytes.len() as u64, 1).unwrap();
+    assert_eq!(annots_val["kind"], "annotations");
+    let annot_ids: Vec<&str> = annots_val["annotations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(annot_ids, vec!["25R2", "28R4"]);
+
+    // 2. Paired structure query returns the exact same unprefixed canonical IDs
+    // through both `serialize_elem` and `serialize_inline_elem`, while keeping
+    // the non-annotation Form XObject stream payload unread.
+    let source = RecordingSource::new(&bytes);
+    let struct_val = read_structure(&source, bytes.len() as u64, 1).unwrap();
+    assert_eq!(
+        struct_val,
+        json!({
+            "kind": "structure",
+            "tree": {
+                "role": "Root",
+                "children": [{
+                    "role": "Document",
+                    "children": [{
+                        "role": "Link",
+                        "children": [
+                            { "type": "content", "id": "p7R3_mc0" },
+                            { "type": "annotation", "id": "25R2" },
+                            { "type": "annotation", "id": "25R2" },
+                            { "type": "annotation", "id": "25R2" },
+                            { "type": "annotation", "id": "25R2" },
+                            { "type": "object", "id": "35R1" },
+                            {
+                                "role": "Link",
+                                "children": [
+                                    { "type": "annotation", "id": "28R4" },
+                                    { "type": "annotation", "id": "28R4" },
+                                ]
+                            }
+                        ]
+                    }]
+                }]
+            }
+        })
+    );
+
+    let (start, end) = find_bytes(&bytes, &xobj_sentinel);
+    let inner_start = start + 8 * 1024;
+    let inner_end = end - 8 * 1024;
+    assert!(
+        !source.overlaps(inner_start, inner_end),
+        "Form XObject stream payload interior [{inner_start}, {inner_end}) must stay unread"
+    );
+}
+
+#[test]
+fn paired_annotations_and_structure_reject_cyclic_zero_and_non_dict_annotation_aliases() {
+    fn build_page_with_annots(
+        annots: Vec<Object>,
+        extra_objects: Vec<(ObjectId, Object)>,
+    ) -> Vec<u8> {
+        let mut doc = Document::with_version("1.7");
+        let catalog_id: ObjectId = (1, 0);
+        let pages_id: ObjectId = (2, 0);
+        let page_id: ObjectId = (7, 2);
+        let root_id: ObjectId = (10, 0);
+        let parent_tree_id: ObjectId = (11, 0);
+        let elem_id: ObjectId = (12, 0);
+        doc.max_id = 30;
+
+        for (id, obj) in extra_objects {
+            doc.objects.insert(id, obj);
+        }
+        doc.objects.insert(
+            elem_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "StructElem",
+                "S" => "P",
+                "Pg" => page_id,
+                "P" => root_id,
+                "K" => 0,
+            }),
+        );
+        doc.objects.insert(
+            parent_tree_id,
+            Object::Dictionary(dictionary! {
+                "Nums" => vec![0.into(), Object::Array(vec![elem_id.into()])],
+            }),
+        );
+        doc.objects.insert(
+            root_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "StructTreeRoot",
+                "K" => vec![elem_id.into()],
+                "ParentTree" => parent_tree_id,
+            }),
+        );
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "StructParents" => 0,
+                "Annots" => annots,
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        doc.objects.insert(
+            catalog_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+                "StructTreeRoot" => root_id,
+            }),
+        );
+        doc.trailer.set("Root", catalog_id);
+        save_doc(&mut doc)
+    }
+
+    // 1. Cyclic annotation alias chain: (20, 1) -> (21, 0) -> (20, 1)
+    let cyclic_bytes = build_page_with_annots(
+        vec![Object::Reference((20, 1))],
+        vec![
+            ((20, 1), Object::Reference((21, 0))),
+            ((21, 0), Object::Reference((20, 1))),
+        ],
+    );
+    assert_eq!(
+        read_annotations(cyclic_bytes.as_slice(), cyclic_bytes.len() as u64, 1).unwrap(),
+        json!({ "kind": "unsupported" })
+    );
+    assert_eq!(
+        read_structure(cyclic_bytes.as_slice(), cyclic_bytes.len() as u64, 1).unwrap(),
+        json!({ "kind": "unsupported" })
+    );
+
+    // 2. Zero object number in /Annots: (0, 0)
+    let zero_bytes = build_page_with_annots(vec![Object::Reference((0, 0))], vec![]);
+    assert_eq!(
+        read_annotations(zero_bytes.as_slice(), zero_bytes.len() as u64, 1).unwrap(),
+        json!({ "kind": "unsupported" })
+    );
+    assert_eq!(
+        read_structure(zero_bytes.as_slice(), zero_bytes.len() as u64, 1).unwrap(),
+        json!({ "kind": "unsupported" })
+    );
+
+    // 3. Non-dictionary annotation target in /Annots: (20, 1) -> Integer(42)
+    let non_dict_bytes = build_page_with_annots(
+        vec![Object::Reference((20, 1))],
+        vec![((20, 1), Object::Integer(42))],
+    );
+    assert_eq!(
+        read_annotations(non_dict_bytes.as_slice(), non_dict_bytes.len() as u64, 1).unwrap(),
+        json!({ "kind": "unsupported" })
+    );
+    assert_eq!(
+        read_structure(non_dict_bytes.as_slice(), non_dict_bytes.len() as u64, 1).unwrap(),
+        json!({ "kind": "unsupported" })
+    );
 }

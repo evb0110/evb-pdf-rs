@@ -1,6 +1,6 @@
 {
   "name": "evb-pdf-rs",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Headless Rust/WASM PDF reading, text extraction, metadata, outline, and tiled RGBA rendering engine with a pdf.js-shaped TypeScript API",
   "license": "MIT",
   "author": "Eugene Barsky <34789976+evb0110@users.noreply.github.com>",

@@ -389,7 +389,7 @@ fn extract_page_content_inner<S: ByteSource>(
         parse_page_content_parts(&parts)?
     };
     let page_id_prefix = if options.include_marked_content && intersector.is_none() {
-        format!("p{}", crate::types::format_pdfjs_annotation_ref(page_id))
+        format!("p{}", crate::types::format_pdf_object_ref(page_id))
     } else {
         String::new()
     };

@@ -1018,7 +1018,9 @@ pub fn annotation_subtype(dict: &Dictionary) -> String {
         .unwrap_or_default()
 }
 
-pub fn format_pdfjs_annotation_ref(object_id: ObjectId) -> String {
+/// Formats a PDF `ObjectId` in the compact reference form (`"10R"` for
+/// generation 0, `"10R2"` for nonzero generations).
+pub fn format_pdf_object_ref(object_id: ObjectId) -> String {
     if object_id.1 == 0 {
         format!("{}R", object_id.0)
     } else {
@@ -1026,13 +1028,16 @@ pub fn format_pdfjs_annotation_ref(object_id: ObjectId) -> String {
     }
 }
 
-pub fn normalize_pdfjs_annotation_id(value: &str) -> Option<String> {
-    parse_pdfjs_annotation_object_id(value).map(format_pdfjs_annotation_ref)
+/// Parses a compact (`"10R"`, `"10R0"`, `"10R2"`) or canonical PDF (`"10 2 R"`)
+/// object reference and formats it in the compact form.
+pub fn normalize_pdf_object_ref(value: &str) -> Option<String> {
+    parse_pdf_object_ref(value).map(format_pdf_object_ref)
 }
 
-/// Accept PDF.js's compact identity and the canonical reference emitted by
-/// the app and native identity-binding reports through the same parser.
-pub fn parse_pdfjs_annotation_object_id(value: &str) -> Option<ObjectId> {
+/// Parses either the compact object reference (`"10R"`, `"10R0"`, `"10R2"`) or
+/// the canonical PDF object reference (`"10 2 R"`) into a bounded `(u32, u16)`
+/// `ObjectId` with a positive object number.
+pub fn parse_pdf_object_ref(value: &str) -> Option<ObjectId> {
     let mut parts = value.trim().split_ascii_whitespace();
     let first = parts.next()?;
     let (object, generation) = match (parts.next(), parts.next(), parts.next()) {
@@ -1058,6 +1063,24 @@ pub fn parse_pdfjs_annotation_object_id(value: &str) -> Option<ObjectId> {
     let object = object.parse::<u32>().ok()?;
     let generation = generation.parse::<u16>().ok()?;
     (object > 0).then_some((object, generation))
+}
+
+/// Source-compatible alias for [`format_pdf_object_ref`].
+#[inline]
+pub fn format_pdfjs_annotation_ref(object_id: ObjectId) -> String {
+    format_pdf_object_ref(object_id)
+}
+
+/// Source-compatible alias for [`normalize_pdf_object_ref`].
+#[inline]
+pub fn normalize_pdfjs_annotation_id(value: &str) -> Option<String> {
+    normalize_pdf_object_ref(value)
+}
+
+/// Source-compatible alias for [`parse_pdf_object_ref`].
+#[inline]
+pub fn parse_pdfjs_annotation_object_id(value: &str) -> Option<ObjectId> {
+    parse_pdf_object_ref(value)
 }
 
 pub fn normalize_managed_shape_stable_key(value: Option<&str>) -> Option<String> {
