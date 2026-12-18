@@ -7,8 +7,8 @@ use super::{
 use crate::page_geometry::{intersect_rect, read_normalized_rect};
 use crate::pdf_source::{ByteSource, ObjectHeaders, TargetedLoader};
 use crate::types::{
-    annotation_print_flags, domain_error, format_pdfjs_annotation_ref,
-    parse_default_appearance_bytes, parse_json_sidecar_bytes, set_print_flag, Result,
+    annotation_print_flags, domain_error, format_pdf_object_ref, parse_default_appearance_bytes,
+    parse_json_sidecar_bytes, set_print_flag, Result,
 };
 use evb_pdf_wasm_support::NativeErrorCode;
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId};
@@ -267,7 +267,7 @@ impl SliceHooks for ReaderSliceOptions {
                     if !seen.insert(actual) {
                         continue;
                     }
-                    format_pdfjs_annotation_ref(actual)
+                    format_pdf_object_ref(actual)
                 }
                 Object::Dictionary(_) => format!("inline_{page_number}_{index}"),
                 _ => continue,

@@ -6613,11 +6613,19 @@ ET";
     assert_approx(xxx["width"].as_f64().unwrap(), 75.0, "(xxx). w");
 
     let syrische = find_word("Syrische");
-    assert_approx(syrische["transform"][4].as_f64().unwrap(), 208.0, "Syrische x");
+    assert_approx(
+        syrische["transform"][4].as_f64().unwrap(),
+        208.0,
+        "Syrische x",
+    );
     assert_approx(syrische["width"].as_f64().unwrap(), 40.0, "Syrische w");
 
     let kloster = find_word("Kloster");
-    assert_approx(kloster["transform"][4].as_f64().unwrap(), 252.0, "Kloster x");
+    assert_approx(
+        kloster["transform"][4].as_f64().unwrap(),
+        252.0,
+        "Kloster x",
+    );
     assert_approx(kloster["width"].as_f64().unwrap(), 35.0, "Kloster w");
 
     let wide = find_word("Wide");
@@ -6632,7 +6640,11 @@ ET";
         })
         .map(|item| item["width"].as_f64().unwrap())
         .collect();
-    assert_eq!(line1_spaces.len(), 3, "expected 3 inter-word gaps on OCR line");
+    assert_eq!(
+        line1_spaces.len(),
+        3,
+        "expected 3 inter-word gaps on OCR line"
+    );
     for gap in line1_spaces {
         assert_approx(gap, 4.0, "inter-word OCR gap width");
     }

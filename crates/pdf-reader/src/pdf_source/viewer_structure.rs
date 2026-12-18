@@ -9,7 +9,7 @@ use super::ViewerIndexes;
 use crate::pdf_source::{
     check_page_count_ceiling, written_real, ByteSource, ObjectHeaders, TargetedLoader,
 };
-use crate::types::format_pdfjs_annotation_ref;
+use crate::types::format_pdf_object_ref;
 use crate::types::pdf_string_to_text;
 use crate::types::{page_tree_damaged, PageTreeResolver, Result};
 use crate::viewer_text::MAX_OUTPUT_JSON_BYTES;
@@ -19,7 +19,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::io;
 
-const ANNOTATION_ID_PREFIX: &str = "pdfjs_internal_id_";
 const MAX_NUMBER_TREE_DEPTH: usize = 32;
 const MAX_NUMBER_TREE_WORK: usize = 16_384;
 const MAX_PARENT_ARRAY_LEN: usize = 32_768;
@@ -183,9 +182,10 @@ struct StructureExtractor<'t, 'r, 'a, S: ByteSource + ?Sized> {
     class_map: Option<Dictionary>,
     class_map_loaded: bool,
     namespaces: HashMap<ObjectId, NamespaceInfo>,
-    /// Maps raw and resolved annotation `ObjectId`s on this page to their
-    /// canonical PDF.js reference `ObjectId` (the reference stored in `/Annots`).
-    page_annot_canonical: HashMap<ObjectId, ObjectId>,
+    /// Canonical dereferenced terminal `ObjectId`s of indirect annotations in
+    /// this page's `/Annots` array (matching `viewer_annotations` and
+    /// `viewer_appearances`).
+    page_annot_ids: HashSet<ObjectId>,
     /// Maps any visited indirect `ObjectId` alias to its canonical resolved `ObjectId`.
     alias_to_canonical: HashMap<ObjectId, ObjectId>,
     nodes: HashMap<ObjectId, LoadedNode>,
@@ -203,7 +203,7 @@ impl<'t, 'r, 'a, S: ByteSource + ?Sized> StructureExtractor<'t, 'r, 'a, S> {
         verified_page_id: ObjectId,
         resolved_page_id: ObjectId,
     ) -> Self {
-        let page_id_prefix = format!("p{}", format_pdfjs_annotation_ref(verified_page_id));
+        let page_id_prefix = format!("p{}", format_pdf_object_ref(verified_page_id));
         Self {
             target,
             verified_page_id,
@@ -215,7 +215,7 @@ impl<'t, 'r, 'a, S: ByteSource + ?Sized> StructureExtractor<'t, 'r, 'a, S> {
             class_map: None,
             class_map_loaded: false,
             namespaces: HashMap::new(),
-            page_annot_canonical: HashMap::new(),
+            page_annot_ids: HashSet::new(),
             alias_to_canonical: HashMap::new(),
             nodes: HashMap::new(),
             seed_expectations: HashMap::new(),
@@ -500,29 +500,92 @@ impl<'t, 'r, 'a, S: ByteSource + ?Sized> StructureExtractor<'t, 'r, 'a, S> {
             return Err(ExtractError::Unsupported);
         }
 
+        let mut seen_annots = HashSet::new();
         let mut struct_parents = Vec::new();
         for annot in annots {
             self.charge_work(1)?;
-            let Object::Reference(raw_annot_id) = annot else {
-                continue;
+            let raw_annot_id = match annot {
+                Object::Reference(id) => id,
+                Object::Null | Object::Dictionary(_) => continue,
+                _ => return Err(ExtractError::Unsupported),
             };
+            if raw_annot_id.0 == 0 {
+                return Err(ExtractError::Unsupported);
+            }
             let (resolved_annot_id, resolved_obj) = self.resolve_ref_checked(raw_annot_id)?;
-            let Object::Dictionary(annot_dict) = resolved_obj else {
-                continue;
+            let annot_dict = match resolved_obj {
+                Object::Null => continue,
+                Object::Dictionary(dict) => dict,
+                _ => return Err(ExtractError::Unsupported),
             };
-            self.page_annot_canonical.insert(raw_annot_id, raw_annot_id);
-            self.page_annot_canonical
-                .insert(resolved_annot_id, raw_annot_id);
+            if resolved_annot_id.0 == 0 {
+                return Err(ExtractError::Unsupported);
+            }
+            if !seen_annots.insert(resolved_annot_id) {
+                continue;
+            }
+            self.page_annot_ids.insert(resolved_annot_id);
             if let Ok(raw_sp) = annot_dict.get(b"StructParent").cloned() {
                 let (_, resolved_sp) = self.resolve_object(raw_sp)?;
                 if let Object::Integer(sp) = resolved_sp {
                     if sp >= 0 {
-                        struct_parents.push((sp, raw_annot_id));
+                        struct_parents.push((sp, resolved_annot_id));
                     }
                 }
             }
         }
         Ok(struct_parents)
+    }
+
+    /// Resolves an `/OBJR /Obj` reference to the canonical dereferenced terminal
+    /// annotation `ObjectId` when it refers to an indirect annotation on this
+    /// page (directly, through an `/Annots` alias hop, or through a separate
+    /// indirect alias chain).
+    fn resolve_page_annot_canonical(
+        &mut self,
+        obj_ref: ObjectId,
+    ) -> ExtractResult<Option<ObjectId>> {
+        if obj_ref.0 == 0 || self.page_annot_ids.is_empty() {
+            return Ok(None);
+        }
+        if let Some(&canonical) = self.alias_to_canonical.get(&obj_ref) {
+            return Ok(self
+                .page_annot_ids
+                .contains(&canonical)
+                .then_some(canonical));
+        }
+        if self.page_annot_ids.contains(&obj_ref) {
+            return Ok(Some(obj_ref));
+        }
+        let (canonical, _) = self.resolve_ref_checked(obj_ref)?;
+        Ok(self
+            .page_annot_ids
+            .contains(&canonical)
+            .then_some(canonical))
+    }
+
+    fn serialize_objr_kid(
+        &mut self,
+        obj_ref: ObjectId,
+        serialized_children: &mut Vec<Value>,
+    ) -> ExtractResult<()> {
+        self.charge_emitted_node()?;
+        if let Some(canonical_annot_id) = self.resolve_page_annot_canonical(obj_ref)? {
+            let id = format_pdf_object_ref(canonical_annot_id);
+            self.charge_json_bytes(36 + id.len())?;
+            serialized_children.push(json!({
+                "type": "annotation",
+                "id": id,
+            }));
+        } else {
+            let id = format_pdf_object_ref(obj_ref);
+            self.charge_json_bytes(32 + id.len())?;
+            serialized_children.push(json!({
+                "type": "object",
+                "id": id,
+            }));
+        }
+        Ok(())
     }
 
     fn lookup_number_tree(
@@ -1020,25 +1083,7 @@ impl<'t, 'r, 'a, S: ByteSource + ?Sized> StructureExtractor<'t, 'r, 'a, S> {
                     }));
                 }
                 KidItem::Objr(obj_ref) => {
-                    self.charge_emitted_node()?;
-                    if let Some(&canonical_annot_id) = self.page_annot_canonical.get(&obj_ref) {
-                        let id = format!(
-                            "{ANNOTATION_ID_PREFIX}{}",
-                            format_pdfjs_annotation_ref(canonical_annot_id)
-                        );
-                        self.charge_json_bytes(36 + id.len())?;
-                        serialized_children.push(json!({
-                            "type": "annotation",
-                            "id": id,
-                        }));
-                    } else {
-                        let id = format_pdfjs_annotation_ref(obj_ref);
-                        self.charge_json_bytes(32 + id.len())?;
-                        serialized_children.push(json!({
-                            "type": "object",
-                            "id": id,
-                        }));
-                    }
+                    self.serialize_objr_kid(obj_ref, &mut serialized_children)?;
                 }
                 KidItem::InlineElem(inline_dict) => {
                     let child_val = self.serialize_inline_elem(&inline_dict, depth + 1)?;
@@ -1087,22 +1132,7 @@ impl<'t, 'r, 'a, S: ByteSource + ?Sized> StructureExtractor<'t, 'r, 'a, S> {
                                 serialized_children.push(json!({ "type": "content", "id": id }));
                             }
                             KidItem::Objr(obj_ref) => {
-                                self.charge_emitted_node()?;
-                                if let Some(&canonical_annot_id) =
-                                    self.page_annot_canonical.get(&obj_ref)
-                                {
-                                    let id = format!(
-                                        "{ANNOTATION_ID_PREFIX}{}",
-                                        format_pdfjs_annotation_ref(canonical_annot_id)
-                                    );
-                                    self.charge_json_bytes(36 + id.len())?;
-                                    serialized_children
-                                        .push(json!({ "type": "annotation", "id": id }));
-                                } else {
-                                    let id = format_pdfjs_annotation_ref(obj_ref);
-                                    self.charge_json_bytes(32 + id.len())?;
-                                    serialized_children.push(json!({ "type": "object", "id": id }));
-                                }
+                                self.serialize_objr_kid(obj_ref, &mut serialized_children)?;
                             }
                             KidItem::InlineElem(sub_dict) => {
                                 serialized_children
@@ -1163,8 +1193,10 @@ impl<'t, 'r, 'a, S: ByteSource + ?Sized> StructureExtractor<'t, 'r, 'a, S> {
                                 remaining_mcids.remove(mcid);
                             }
                             KidItem::Objr(obj_ref) => {
-                                if let Some(canonical) = self.page_annot_canonical.get(obj_ref) {
-                                    remaining_annots.remove(canonical);
+                                if let Some(canonical) =
+                                    self.resolve_page_annot_canonical(*obj_ref)?
+                                {
+                                    remaining_annots.remove(&canonical);
                                 }
                                 remaining_annots.remove(obj_ref);
                             }
@@ -1223,9 +1255,9 @@ impl<'t, 'r, 'a, S: ByteSource + ?Sized> StructureExtractor<'t, 'r, 'a, S> {
                                     }
                                     KidItem::Objr(obj_ref) => {
                                         if let Some(canonical) =
-                                            self.page_annot_canonical.get(obj_ref)
+                                            self.resolve_page_annot_canonical(*obj_ref)?
                                         {
-                                            remaining_annots.remove(canonical);
+                                            remaining_annots.remove(&canonical);
                                         }
                                         remaining_annots.remove(obj_ref);
                                     }

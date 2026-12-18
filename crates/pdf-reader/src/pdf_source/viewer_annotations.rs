@@ -10,7 +10,7 @@ use crate::pdf_source::{
     RangeCacheSource, SourcePdf, TargetedLoader, TargetedParts,
 };
 use crate::pdf_writer::BoundedPdfWriter;
-use crate::types::format_pdfjs_annotation_ref;
+use crate::types::format_pdf_object_ref;
 use crate::types::parse_default_appearance_bytes;
 use crate::types::pdf_string_to_text;
 use crate::types::{PageTreeResolver, Result};
@@ -505,7 +505,10 @@ fn read_annotations_inner<S: ByteSource + ?Sized>(
                     match target.document.objects.get(&resolved_id).cloned() {
                         Some(Object::Null) | None => continue,
                         Some(Object::Dictionary(dict)) => {
-                            (format_pdfjs_annotation_ref(resolved_id), dict)
+                            if resolved_id.0 == 0 {
+                                return Ok(unsupported());
+                            }
+                            (format_pdf_object_ref(resolved_id), dict)
                         }
                         Some(_) => return Ok(unsupported()),
                     }
@@ -753,7 +756,7 @@ fn extract_annotation<S: ByteSource + ?Sized>(
     let oc = match dict.get(b"OC") {
         Ok(Object::Null) | Err(_) => None,
         Ok(Object::Reference(oc_id)) if oc_id.0 > 0 => {
-            Some(OcRef::Id(format_pdfjs_annotation_ref(*oc_id)))
+            Some(OcRef::Id(format_pdf_object_ref(*oc_id)))
         }
         Ok(_) => Some(OcRef::Inline(true)),
     };
@@ -1226,7 +1229,7 @@ fn extract_set_ocg_state<S: ByteSource + ?Sized>(
                 _ => {}
             },
             Object::Reference(id) if id.0 > 0 => {
-                state.push(format_pdfjs_annotation_ref(id));
+                state.push(format_pdf_object_ref(id));
             }
             _ => {}
         }

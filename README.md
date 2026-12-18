@@ -9,23 +9,23 @@ Headless Rust/WASM PDF reading, text extraction, metadata, outline, and tiled RG
 Install from a GitHub Release tarball (npm registry publication is planned after `0.1.x` stabilization):
 
 ```bash
-npm install https://github.com/evb0110/evb-pdf-rs/releases/download/v0.1.4/evb-pdf-rs-0.1.4.tgz
+npm install https://github.com/evb0110/evb-pdf-rs/releases/download/v0.1.5/evb-pdf-rs-0.1.5.tgz
 ```
 
 Or consume the Rust crates directly via Cargo git dependency:
 
 ```toml
 [dependencies]
-evb-pdf-wasm-support = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.4" }
-evb-pdf-reader = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.4" }
-evb-pdf-tile = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.4" }
+evb-pdf-wasm-support = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.5" }
+evb-pdf-reader = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.5" }
+evb-pdf-tile = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.5" }
 ```
 
 Cargo only applies dependency patches from the workspace root. Rust consumers of the tile crate should add this patch there for the sequential multi-scan JPEG decoder used by the packaged WASM.
 
 ```toml
 [patch.crates-io]
-zune-jpeg = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.4" }
+zune-jpeg = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.5" }
 ```
 
 ## Quick Start
