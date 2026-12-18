@@ -6548,6 +6548,97 @@ fn include_char_metrics_emits_space_width_and_splits_nonuniform_justified_spaces
 }
 
 #[test]
+fn include_char_metrics_preserves_per_word_tz_and_invisible_ocr_word_boxes() {
+    use serde_json::json;
+
+    let mut doc = Document::with_version("1.7");
+    // Monospace 500-unit invisible OCR-like font (matching Tesseract's GlyphlessFont).
+    let f1 = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Courier",
+        "Encoding" => "WinAnsiEncoding",
+        "FirstChar" => 32,
+        "LastChar" => 126,
+        "Widths" => vec![500.into(); 95],
+    });
+    let res = dictionary! { "Font" => dictionary! { "F1" => f1 } };
+    // Line 1 (invisible OCR, 3 Tr): 3 words on one baseline with varying Tz (100%, 250%, 100%)
+    // plus a 4th word sharing Tz=100% with the 3rd word.
+    //   "Namen "   at x=100, Tz=100 -> 5*5 = 25pt (ends at 125), gap 4pt -> next at 129
+    //   "(xxx). "  at x=129, Tz=250 -> 6*12.5 = 75pt (ends at 204), gap 4pt -> next at 208
+    //   "Syrische " at x=208, Tz=100 -> 8*5 = 40pt (ends at 248), gap 4pt -> next at 252
+    //   "Kloster"  at x=252, Tz=100 -> 7*5 = 35pt (ends at 287)
+    // Line 2 (visible text, 0 Tr): Tz changes mid-line (100% -> 160%).
+    let stream = b"\
+BT 3 Tr \
+/F1 10 Tf 100 Tz 1 0 0 1 100 700 Tm (Namen ) Tj \
+/F1 10 Tf 250 Tz 1 0 0 1 129 700 Tm ((xxx). ) Tj \
+/F1 10 Tf 100 Tz 1 0 0 1 208 700 Tm (Syrische ) Tj \
+/F1 10 Tf 100 Tz 1 0 0 1 252 700 Tm (Kloster) Tj \
+0 Tr \
+/F1 10 Tf 100 Tz 1 0 0 1 100 680 Tm (Left ) Tj \
+/F1 10 Tf 160 Tz 1 0 0 1 124 680 Tm (Wide) Tj \
+ET";
+    let (bytes, _) = build_text_page(&mut doc, res, stream, &[]);
+
+    // Plain extraction (includeCharMetrics: false) preserves legacy line merging.
+    let plain = op54_text(&bytes, json!({}));
+    assert_eq!(
+        joined_text(&plain["content"]),
+        "Namen (xxx). Syrische Kloster\nLeft Wide"
+    );
+
+    // Metrics extraction preserves exact per-word coordinates and widths for both
+    // Tz changes and same-Tz invisible OCR words, with exact inter-word gap spaces.
+    let with_metrics = op54_text(&bytes, json!({ "includeCharMetrics": true }));
+    assert_eq!(
+        joined_text(&with_metrics["content"]),
+        "Namen (xxx). Syrische Kloster\nLeft Wide"
+    );
+    let items = with_metrics["content"]["items"].as_array().unwrap();
+    let find_word = |text: &str| {
+        items
+            .iter()
+            .find(|item| item["str"] == text)
+            .unwrap_or_else(|| panic!("expected standalone word item {text:?} in {items:?}"))
+    };
+
+    let namen = find_word("Namen");
+    assert_approx(namen["transform"][4].as_f64().unwrap(), 100.0, "Namen x");
+    assert_approx(namen["width"].as_f64().unwrap(), 25.0, "Namen w");
+
+    let xxx = find_word("(xxx).");
+    assert_approx(xxx["transform"][4].as_f64().unwrap(), 129.0, "(xxx). x");
+    assert_approx(xxx["width"].as_f64().unwrap(), 75.0, "(xxx). w");
+
+    let syrische = find_word("Syrische");
+    assert_approx(syrische["transform"][4].as_f64().unwrap(), 208.0, "Syrische x");
+    assert_approx(syrische["width"].as_f64().unwrap(), 40.0, "Syrische w");
+
+    let kloster = find_word("Kloster");
+    assert_approx(kloster["transform"][4].as_f64().unwrap(), 252.0, "Kloster x");
+    assert_approx(kloster["width"].as_f64().unwrap(), 35.0, "Kloster w");
+
+    let wide = find_word("Wide");
+    assert_approx(wide["transform"][4].as_f64().unwrap(), 124.0, "Wide x");
+    assert_approx(wide["width"].as_f64().unwrap(), 32.0, "Wide w");
+
+    // Check that each inter-word space on Line 1 carries the exact 4pt gap width.
+    let line1_spaces: Vec<f64> = items
+        .iter()
+        .filter(|item| {
+            item["str"] == " " && (item["transform"][5].as_f64().unwrap() - 700.0).abs() < 0.1
+        })
+        .map(|item| item["width"].as_f64().unwrap())
+        .collect();
+    assert_eq!(line1_spaces.len(), 3, "expected 3 inter-word gaps on OCR line");
+    for gap in line1_spaces {
+        assert_approx(gap, 4.0, "inter-word OCR gap width");
+    }
+}
+
+#[test]
 fn type1_builtin_encoding_handles_unmatched_rparen_and_notdef_override() {
     use serde_json::json;
 

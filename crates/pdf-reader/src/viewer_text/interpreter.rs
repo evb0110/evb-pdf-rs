@@ -26,6 +26,7 @@ const NOT_A_SPACE_FACTOR: f64 = 0.03;
 const NEGATIVE_SPACE_FACTOR: f64 = -0.2;
 const SPACE_IN_FLOW_MIN_FACTOR: f64 = 0.102;
 const SPACE_IN_FLOW_MAX_FACTOR: f64 = 0.6;
+const H_SCALE_FLUSH_REL_TOLERANCE: f64 = 0.005;
 const VERTICAL_SHIFT_RATIO: f64 = 0.25;
 
 #[derive(Clone)]
@@ -190,6 +191,7 @@ struct ActualTextFrame {
 #[derive(Clone, Debug)]
 struct ActiveTextSnapshot {
     font_size: f64,
+    text_h_scale: f64,
     font_style_name: Option<String>,
     font_base_name: Option<String>,
     font_vertical: bool,
@@ -1050,10 +1052,17 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
     ) -> Result<(), Decline> {
         let font = Rc::clone(state.font.as_ref().ok_or(Decline::ShowWithoutFont)?);
         let vertical = font.is_vertical();
+        let effective_h_scale =
+            state.text_h_scale * state.text_line_matrix.a.hypot(state.text_line_matrix.b);
         let needs_font_flush = match current_snapshot.as_ref() {
             None => true,
             Some(prev) => {
+                let h_scale_changed = self.options.include_char_metrics
+                    && !vertical
+                    && (prev.text_h_scale - effective_h_scale).abs()
+                        > prev.text_h_scale.abs().max(1e-6) * H_SCALE_FLUSH_REL_TOLERANCE;
                 prev.font_size != state.font_size
+                    || h_scale_changed
                     || (prev.font_style_name.as_deref() != Some(font.style_name.as_str())
                         && (prev.font_base_name.as_deref() != Some(font.base_name.as_str())
                             || prev.font_vertical != vertical))
@@ -1063,6 +1072,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             self.flush_chunk(chunk)?;
             *current_snapshot = Some(ActiveTextSnapshot {
                 font_size: state.font_size,
+                text_h_scale: effective_h_scale,
                 font_style_name: Some(font.style_name.clone()),
                 font_base_name: Some(font.base_name.clone()),
                 font_vertical: vertical,
@@ -1604,7 +1614,12 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 let prev = chunk.prev_transform.unwrap_or(current_trm);
                 let font_name = chunk.font_name.clone();
                 let ws_width = if self.options.include_char_metrics {
-                    (advance_x * chunk.text_advance_scale).abs()
+                    let forward = if text_orientation != 0.0 {
+                        (advance_x * text_orientation).max(0.0)
+                    } else {
+                        advance_x.abs()
+                    };
+                    forward * chunk.text_advance_scale
                 } else {
                     advance_x.abs()
                 };
@@ -1629,7 +1644,12 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 let prev = chunk.prev_transform.unwrap_or(current_trm);
                 let font_name = chunk.font_name.clone();
                 let ws_width = if self.options.include_char_metrics {
-                    (advance_x * chunk.text_advance_scale).abs()
+                    let forward = if text_orientation != 0.0 {
+                        (advance_x * text_orientation).max(0.0)
+                    } else {
+                        advance_x.abs()
+                    };
+                    forward * chunk.text_advance_scale
                 } else {
                     advance_x.abs()
                 };
@@ -1665,7 +1685,9 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 && chunk.height > 0.0
                 && ((space_w - chunk.min_space_width).abs() > 0.04 * chunk.height
                     || (space_w - chunk.max_space_width).abs() > 0.04 * chunk.height);
-            if !non_uniform_space {
+            let invisible_ocr_word_break =
+                self.options.include_char_metrics && !chunk.vertical && state.rendering_mode == 3;
+            if !non_uniform_space && !invisible_ocr_word_break {
                 if chunk.initialized {
                     reset_last_chars(two_last_chars, two_last_chars_pos);
                     if let Some(intersector) = self.intersector.as_deref_mut() {
@@ -1683,7 +1705,12 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         let (ws_width, ws_height) = if chunk.vertical {
             (0.0, width)
         } else if self.options.include_char_metrics {
-            (width * chunk.text_advance_scale, 0.0)
+            let forward = if text_orientation != 0.0 {
+                (width * text_orientation).max(0.0)
+            } else {
+                width.abs()
+            };
+            (forward * chunk.text_advance_scale, 0.0)
         } else {
             (width, 0.0)
         };
