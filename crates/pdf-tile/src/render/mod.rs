@@ -28,6 +28,7 @@ use vello_cpu::peniko::{Compose, Fill, Mix};
 use vello_cpu::{peniko, Mask, RenderContext};
 
 mod clip;
+mod direct;
 mod glyph;
 mod glyph_cache;
 mod image;
@@ -37,6 +38,8 @@ mod paint;
 mod path;
 mod resample;
 mod tiling;
+
+pub(crate) use direct::{render_tile_into, TileRenderOutput};
 
 type OutlineCache = FxHashMap<(u128, u32), Option<Rc<BezPath>>>;
 

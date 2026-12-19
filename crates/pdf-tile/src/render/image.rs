@@ -1,10 +1,13 @@
 use super::image_cache::{DecodedRaster, DecodedStencil, DrawnImage, DrawnKey};
 use super::resample::{
-    resample_packed_bilevel_hermite_region, try_decode_ccitt_raster_packed,
-    try_decode_ccitt_stencil_packed, PackedBilevel,
+    resample_luma_hermite_region, resample_packed_bilevel_hermite_region,
+    resample_rgb_hermite_region, try_decode_ccitt_raster_packed, try_decode_ccitt_stencil_packed,
+    try_decode_jbig2_raster_packed, try_decode_jbig2_stencil_packed, PackedBilevel,
 };
-use super::Renderer;
-use fearless_simd::{mask8x32, u16x16, u8x32, Level, Select, Simd, SimdBase, SimdInto};
+use super::{GlobalState, Renderer};
+use fearless_simd::{
+    mask8x16, mask8x32, u16x16, u8x16, u8x32, Level, Select, Simd, SimdBase, SimdInto,
+};
 use hayro_interpret::util::x_y_advances;
 use hayro_interpret::{FillRule, ImageData, ImageDrawProps, LumaData, Paint, RgbData};
 use kurbo::{Affine, Rect};
@@ -26,16 +29,16 @@ enum ImagePixelFormat {
     PremultipliedRgba,
 }
 
-struct SolidColorImage {
-    color: [u8; 3],
-    width: u32,
-    height: u32,
-    interpolate: bool,
+pub(super) struct SolidColorImage {
+    pub(super) color: [u8; 3],
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) interpolate: bool,
 }
 
 // EVB: image data is borrowed, so a decoded image cached by the slice is drawn
 // without copying it.
-enum RenderImageData<'d> {
+pub(super) enum RenderImageData<'d> {
     Rgb(&'d RgbData),
     Luma(&'d LumaData),
     Solid(SolidColorImage),
@@ -79,7 +82,7 @@ impl RenderImageData<'_> {
 /// EVB: image pixels at their drawn size, before expansion to premultiplied RGBA8.
 /// Upstream builds the RGBA8 buffer for the whole image right away; here the
 /// expansion waits until the region the target shows is known.
-enum ImagePlanes<'p> {
+pub(super) enum ImagePlanes<'p> {
     Luma(&'p [u8]),
     Rgb(&'p [u8]),
     /// Straight alpha, premultiplied on expansion.
@@ -96,20 +99,20 @@ enum ImagePlanes<'p> {
 }
 
 /// EVB: upstream's size and quality decisions for one image draw.
-struct ImagePlan {
-    cur_transform: Affine,
-    additional_transform: Affine,
-    quality: ImageQuality,
-    may_have_transparency: bool,
-    needs_resize: bool,
-    source_size: (u32, u32),
-    size: (u32, u32),
-    padded: bool,
-    whole: bool,
+pub(super) struct ImagePlan {
+    pub(super) cur_transform: Affine,
+    pub(super) additional_transform: Affine,
+    pub(super) quality: ImageQuality,
+    pub(super) may_have_transparency: bool,
+    pub(super) needs_resize: bool,
+    pub(super) source_size: (u32, u32),
+    pub(super) size: (u32, u32),
+    pub(super) padded: bool,
+    pub(super) whole: bool,
 }
 
 /// EVB: the owned planes of a resampled image.
-enum Planes {
+pub(super) enum Planes {
     Luma(Vec<u8>),
     Rgb(Vec<u8>),
     SolidAlpha([u8; 3], Vec<u8>),
@@ -130,7 +133,15 @@ impl<'p> From<&'p Planes> for ImagePlanes<'p> {
 impl ImagePlanes<'_> {
     /// Premultiplied RGBA8 for the pixel columns `x0..x1` of rows `y0..y1`.
     /// Each pixel gets exactly the value upstream computes for the whole image.
-    fn expand(&self, level: Level, width: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> Vec<u8> {
+    pub(super) fn expand(
+        &self,
+        level: Level,
+        width: u32,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+    ) -> Vec<u8> {
         match self {
             Self::PackedGray(packed) => return packed.expand_rgba_region(x0, y0, x1, y1, None),
             Self::PackedSolidAlpha(color, packed) => {
@@ -157,61 +168,64 @@ impl ImagePlanes<'_> {
 
         match self {
             Self::Luma(luma) => {
-                let out_px = out.as_chunks_mut::<4>().0;
                 if x0 == 0 && x1 == width {
-                    for (dst, &g) in out_px.iter_mut().zip(&luma[y0 * width..y1 * width]) {
-                        *dst = [g, g, g, 255];
-                    }
+                    expand_luma_row(level, &luma[y0 * width..y1 * width], &mut out);
                 } else {
                     for (dy, y) in (y0..y1).enumerate() {
-                        let dst_row = &mut out_px[dy * region_w..(dy + 1) * region_w];
-                        for (dst, &g) in dst_row.iter_mut().zip(row(luma, width, x0, x1, y, 1)) {
-                            *dst = [g, g, g, 255];
-                        }
+                        let dst_row = &mut out[dy * region_w * 4..(dy + 1) * region_w * 4];
+                        expand_luma_row(level, row(luma, width, x0, x1, y, 1), dst_row);
                     }
                 }
             }
             Self::Rgb(rgb) => {
-                let out_px = out.as_chunks_mut::<4>().0;
-                for (dy, y) in (y0..y1).enumerate() {
-                    let dst_row = &mut out_px[dy * region_w..(dy + 1) * region_w];
-                    for (dst, px) in dst_row
-                        .iter_mut()
-                        .zip(row(rgb, width, x0, x1, y, 3).as_chunks::<3>().0)
-                    {
-                        *dst = [px[0], px[1], px[2], 255];
+                if x0 == 0 && x1 == width {
+                    expand_rgb_row(level, &rgb[y0 * width * 3..y1 * width * 3], &mut out);
+                } else {
+                    for (dy, y) in (y0..y1).enumerate() {
+                        let dst_row = &mut out[dy * region_w * 4..(dy + 1) * region_w * 4];
+                        expand_rgb_row(level, row(rgb, width, x0, x1, y, 3), dst_row);
                     }
                 }
             }
             Self::LumaAlpha(luma, alpha) => {
-                let out_px = out.as_chunks_mut::<4>().0;
-                for (dy, y) in (y0..y1).enumerate() {
-                    let dst_row = &mut out_px[dy * region_w..(dy + 1) * region_w];
-                    for (dst, (&g, &a)) in dst_row.iter_mut().zip(
-                        row(luma, width, x0, x1, y, 1)
-                            .iter()
-                            .zip(row(alpha, width, x0, x1, y, 1)),
-                    ) {
-                        *dst = [g, g, g, a];
+                if x0 == 0 && x1 == width {
+                    expand_luma_alpha_premul_row(
+                        level,
+                        &luma[y0 * width..y1 * width],
+                        &alpha[y0 * width..y1 * width],
+                        &mut out,
+                    );
+                } else {
+                    for (dy, y) in (y0..y1).enumerate() {
+                        let dst_row = &mut out[dy * region_w * 4..(dy + 1) * region_w * 4];
+                        expand_luma_alpha_premul_row(
+                            level,
+                            row(luma, width, x0, x1, y, 1),
+                            row(alpha, width, x0, x1, y, 1),
+                            dst_row,
+                        );
                     }
                 }
-                premultiply_rgba(level, &mut out);
             }
             Self::RgbAlpha(rgb, alpha) => {
-                let out_px = out.as_chunks_mut::<4>().0;
-                for (dy, y) in (y0..y1).enumerate() {
-                    let dst_row = &mut out_px[dy * region_w..(dy + 1) * region_w];
-                    for (dst, (px, &a)) in dst_row.iter_mut().zip(
-                        row(rgb, width, x0, x1, y, 3)
-                            .as_chunks::<3>()
-                            .0
-                            .iter()
-                            .zip(row(alpha, width, x0, x1, y, 1)),
-                    ) {
-                        *dst = [px[0], px[1], px[2], a];
+                if x0 == 0 && x1 == width {
+                    expand_rgb_alpha_premul_row(
+                        level,
+                        &rgb[y0 * width * 3..y1 * width * 3],
+                        &alpha[y0 * width..y1 * width],
+                        &mut out,
+                    );
+                } else {
+                    for (dy, y) in (y0..y1).enumerate() {
+                        let dst_row = &mut out[dy * region_w * 4..(dy + 1) * region_w * 4];
+                        expand_rgb_alpha_premul_row(
+                            level,
+                            row(rgb, width, x0, x1, y, 3),
+                            row(alpha, width, x0, x1, y, 1),
+                            dst_row,
+                        );
                     }
                 }
-                premultiply_rgba(level, &mut out);
             }
             Self::SolidAlpha([r, g, b], alpha) => {
                 // Single-pass premultiplied [u8; 4] LUT matches `premultiply_rgba` (`div_255`)
@@ -351,9 +365,7 @@ impl Renderer<'_> {
                             ImagePixelFormat::Luma,
                         )
                     });
-                    if let Some((key, _)) = drawn_key {
-                        self.global.image_cache.borrow_mut().release_decoded(key);
-                    }
+                    release_decoded_if_needed(self.global, drawn_key, &plan);
                     drop(decoded);
                     self.draw_planes(&plan, ImagePlanes::Luma(&resized), drawn_key);
                 } else {
@@ -396,18 +408,69 @@ impl Renderer<'_> {
                 let image_data = RenderImageData::from(image);
                 let alpha_data = alpha.as_ref();
                 let plan = match self.plan_image(&image_data, alpha_data) {
-                    Some(plan) if plan.whole => plan,
-                    _ => return self.draw_image(image_data, alpha_data),
+                    Some(plan) => plan,
+                    None => return self.draw_image(image_data, alpha_data),
                 };
+                if !plan.whole {
+                    if plan.needs_resize && alpha_data.is_none() {
+                        let image_transform = plan.cur_transform * plan.additional_transform;
+                        let Some((x0, y0, x1, y1)) =
+                            self.visible_image_region(image_transform, plan.size.0, plan.size.1)
+                        else {
+                            return;
+                        };
+                        match image {
+                            ImageData::Luma(luma) => {
+                                if let Some(cropped) = resample_luma_hermite_region(
+                                    &luma.data,
+                                    luma.width,
+                                    luma.height,
+                                    plan.size.0,
+                                    plan.size.1,
+                                    (x0, y0, x1, y1),
+                                ) {
+                                    self.draw_cropped_planes(
+                                        &plan,
+                                        ImagePlanes::Luma(&cropped),
+                                        x0,
+                                        y0,
+                                        x1 - x0,
+                                        y1 - y0,
+                                    );
+                                    return;
+                                }
+                            }
+                            ImageData::Rgb(rgb) => {
+                                if let Some(cropped) = resample_rgb_hermite_region(
+                                    &rgb.data,
+                                    rgb.width,
+                                    rgb.height,
+                                    plan.size.0,
+                                    plan.size.1,
+                                    (x0, y0, x1, y1),
+                                ) {
+                                    self.draw_cropped_planes(
+                                        &plan,
+                                        ImagePlanes::Rgb(&cropped),
+                                        x0,
+                                        y0,
+                                        x1 - x0,
+                                        y1 - y0,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    return self.draw_image(image_data, alpha_data);
+                }
                 if !plan.needs_resize {
                     let planes = unscaled_planes(&image_data, alpha_data)
                         .expect("a decoded image has its own planes");
                     return self.draw_planes(&plan, planes, drawn_key);
                 }
                 let planes = self.resize_planes(&image_data, alpha_data, &plan);
-                if let Some((key, _)) = drawn_key {
-                    self.global.image_cache.borrow_mut().release_decoded(key);
-                }
+                release_decoded_if_needed(self.global, drawn_key, &plan);
                 drop(decoded);
                 self.draw_planes(&plan, ImagePlanes::from(&planes), drawn_key);
             }
@@ -448,9 +511,7 @@ impl Renderer<'_> {
                             ImagePixelFormat::Luma,
                         )
                     });
-                    if let Some((key, _)) = drawn_key {
-                        self.global.image_cache.borrow_mut().release_decoded(key);
-                    }
+                    release_decoded_if_needed(self.global, drawn_key, &plan);
                     drop(decoded);
                     self.draw_planes(&plan, ImagePlanes::SolidAlpha(color, &resized), drawn_key);
                 } else {
@@ -505,9 +566,7 @@ impl Renderer<'_> {
                     return self.draw_planes(&plan, planes, drawn_key);
                 }
                 let planes = self.resize_planes(&image_data, Some(stencil), &plan);
-                if let Some((key, _)) = drawn_key {
-                    self.global.image_cache.borrow_mut().release_decoded(key);
-                }
+                release_decoded_if_needed(self.global, drawn_key, &plan);
                 drop(decoded);
                 self.draw_planes(&plan, ImagePlanes::from(&planes), drawn_key);
             }
@@ -516,65 +575,13 @@ impl Renderer<'_> {
 
     /// EVB: `plan_image` equivalent for a 1-bit `PackedBilevel` raster or stencil.
     fn plan_packed(&self, packed: &PackedBilevel, may_have_transparency: bool) -> ImagePlan {
-        let cur_transform = *self.ctx.transform();
-        let mut additional_transform = Affine::IDENTITY;
-        let (x_scale, y_scale) = {
-            let (x, y) = x_y_advances(&cur_transform);
-            (x.length() as f32, y.length() as f32)
-        };
-        let img_width = packed.width;
-        let img_height = packed.height;
-        let interpolate = packed.interpolate || self.global.force_image_interpolation;
-
-        let mut quality = if interpolate {
-            ImageQuality::Medium
-        } else {
-            ImageQuality::Low
-        };
-        let mut has_alpha = may_have_transparency;
-        let needs_resize = x_scale < 1.0 || y_scale < 1.0;
-        let (new_width, new_height) = if needs_resize {
-            let w = (img_width as f32 * x_scale)
-                .ceil()
-                .max(1.0)
-                .min((u16::MAX / 2) as f32) as u32;
-            let h = (img_height as f32 * y_scale)
-                .ceil()
-                .max(1.0)
-                .min((u16::MAX / 2) as f32) as u32;
-            if self.in_type3_glyph {
-                quality = ImageQuality::High;
-            }
-            (w, h)
-        } else {
-            (img_width, img_height)
-        };
-
-        if needs_resize {
-            additional_transform = Affine::scale_non_uniform(
-                img_width as f64 / new_width as f64,
-                img_height as f64 / new_height as f64,
-            );
-        }
-        let padded = self.in_type3_glyph;
-        if padded {
-            additional_transform *= Affine::translate((-2.0, -2.0));
-            has_alpha = true;
-        }
-        let pixmap_bytes = (new_width as usize + 4) * (new_height as usize + 4) * 4;
-        let whole = padded || self.global.image_cache.borrow().fits(pixmap_bytes);
-
-        ImagePlan {
-            cur_transform,
-            additional_transform,
-            quality,
-            may_have_transparency: has_alpha,
-            needs_resize,
-            source_size: (img_width, img_height),
-            size: (new_width, new_height),
-            padded,
-            whole,
-        }
+        plan_packed_at(
+            self.global,
+            *self.ctx.transform(),
+            self.in_type3_glyph,
+            packed,
+            may_have_transparency,
+        )
     }
 
     /// EVB: upstream's size and quality decisions for one image draw, or `None`
@@ -584,80 +591,13 @@ impl Renderer<'_> {
         image_data: &RenderImageData<'_>,
         alpha_data: Option<&LumaData>,
     ) -> Option<ImagePlan> {
-        let cur_transform = *self.ctx.transform();
-        let mut additional_transform = Affine::IDENTITY;
-
-        let (x_scale, y_scale) = {
-            let (x, y) = x_y_advances(&cur_transform);
-            (x.length() as f32, y.length() as f32)
-        };
-        let img_width = image_data.width();
-        let img_height = image_data.height();
-        let interpolate = image_data.interpolate() || self.global.force_image_interpolation;
-
-        if alpha_data.is_some_and(|a| {
-            a.width != img_width
-                || a.height != img_height
-                || (a.interpolate || self.global.force_image_interpolation) != interpolate
-        }) {
-            return None;
-        }
-
-        let mut quality = if interpolate {
-            ImageQuality::Medium
-        } else {
-            ImageQuality::Low
-        };
-
-        let mut may_have_transparency = alpha_data.is_some();
-        let needs_resize = x_scale < 1.0 || y_scale < 1.0;
-        let (new_width, new_height) = if needs_resize {
-            let w = (img_width as f32 * x_scale)
-                .ceil()
-                .max(1.0)
-                .min((u16::MAX / 2) as f32) as u32;
-            let h = (img_height as f32 * y_scale)
-                .ceil()
-                .max(1.0)
-                .min((u16::MAX / 2) as f32) as u32;
-            if self.in_type3_glyph {
-                quality = ImageQuality::High;
-            }
-            (w, h)
-        } else {
-            (img_width, img_height)
-        };
-
-        if needs_resize {
-            additional_transform = Affine::scale_non_uniform(
-                img_width as f64 / new_width as f64,
-                img_height as f64 / new_height as f64,
-            );
-        }
-        // Pad Type3 glyph images with transparent pixels so edge sampling doesn't make them look bold.
-        let padded = self.in_type3_glyph;
-        if padded {
-            additional_transform *= Affine::translate((-2.0, -2.0));
-            may_have_transparency = true;
-        }
-
-        // EVB: build the whole pixmap, as upstream does, unless it would exceed
-        // the slice's image budget. Then expand only the pixels the target can
-        // sample. Type 3 glyph images are always whole for their transparent border.
-        let pixmap_bytes = (new_width as usize + 4) * (new_height as usize + 4) * 4;
-        let whole = padded || self.global.image_cache.borrow().fits(pixmap_bytes);
-
-        Some(ImagePlan {
-            cur_transform,
-            additional_transform,
-            quality,
-            may_have_transparency,
-            needs_resize,
-            source_size: (img_width, img_height),
-            size: (new_width, new_height),
-            padded,
-            whole,
-        })
+        plan_image_at(
+            self.global,
+            *self.ctx.transform(),
+            self.in_type3_glyph,
+            image_data,
+            alpha_data,
+        )
     }
 
     /// EVB: expand `planes` (at the plan's drawn size) and draw them; a whole
@@ -719,6 +659,7 @@ impl Renderer<'_> {
                 DrawnImage {
                     pixmap: pixmap.clone(),
                     quality: plan.quality,
+                    may_have_transparency: plan.may_have_transparency,
                     scale,
                     additional: plan.additional_transform,
                 },
@@ -764,61 +705,7 @@ impl Renderer<'_> {
         alpha_data: Option<&LumaData>,
         plan: &ImagePlan,
     ) -> Planes {
-        let (img_width, img_height) = plan.source_size;
-        let (new_width, new_height) = plan.size;
-        let scaler = &self.global.scaler;
-        let resize = |data: &[u8], format| {
-            resize_image_data(
-                scaler, data, img_width, img_height, new_width, new_height, format,
-            )
-        };
-        match (image_data, alpha_data) {
-            (RenderImageData::Solid(solid), Some(alpha)) => {
-                Planes::SolidAlpha(solid.color, resize(&alpha.data, ImagePixelFormat::Luma))
-            }
-            (RenderImageData::Luma(luma), None) => {
-                Planes::Luma(resize(&luma.data, ImagePixelFormat::Luma))
-            }
-            (RenderImageData::Luma(luma), Some(alpha)) => {
-                Planes::PremultipliedRgba(downscale_with_alpha::<1>(
-                    self.global.level,
-                    scaler,
-                    &luma.data,
-                    &alpha.data,
-                    img_width,
-                    img_height,
-                    new_width,
-                    new_height,
-                ))
-            }
-            (RenderImageData::Rgb(rgb), Some(alpha)) => {
-                Planes::PremultipliedRgba(downscale_with_alpha::<3>(
-                    self.global.level,
-                    scaler,
-                    &rgb.data,
-                    &alpha.data,
-                    img_width,
-                    img_height,
-                    new_width,
-                    new_height,
-                ))
-            }
-            (RenderImageData::Rgb(rgb), None) => {
-                Planes::Rgb(resize(&rgb.data, ImagePixelFormat::Rgb))
-            }
-            (RenderImageData::Solid(solid), None) => {
-                // Upstream premultiplies this opaque RGBA8 (a no-op) and resamples it.
-                let rgba = solid
-                    .color
-                    .repeat(solid.width as usize * solid.height as usize)
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
-                    .collect::<Vec<_>>();
-                Planes::PremultipliedRgba(resize(&rgba, ImagePixelFormat::PremultipliedRgba))
-            }
-        }
+        resize_planes_with(self.global, image_data, alpha_data, plan)
     }
 
     /// EVB: the image pixels `x0..x1, y0..y1` that can reach the target, padded
@@ -830,24 +717,13 @@ impl Renderer<'_> {
         width: u32,
         height: u32,
     ) -> Option<(u32, u32, u32, u32)> {
-        const PAD: f64 = 2.0;
-        let target = Rect::new(
-            0.0,
-            0.0,
-            f64::from(self.ctx.width()),
-            f64::from(self.ctx.height()),
-        );
-        let inverse = image_transform.inverse();
-        if !inverse.is_finite() {
-            return None;
-        }
-        let visible = inverse.transform_rect_bbox(target);
-        let clamp = |value: f64, max: u32| value.clamp(0.0, f64::from(max)) as u32;
-        let x0 = clamp((visible.x0 - PAD).floor(), width);
-        let y0 = clamp((visible.y0 - PAD).floor(), height);
-        let x1 = clamp((visible.x1 + PAD).ceil(), width);
-        let y1 = clamp((visible.y1 + PAD).ceil(), height);
-        (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
+        visible_image_region_for(
+            self.ctx.width(),
+            self.ctx.height(),
+            image_transform,
+            width,
+            height,
+        )
     }
 
     // EVB: also used for sparse drawing runs.
@@ -898,7 +774,7 @@ impl Renderer<'_> {
                 // EVB: reuse cached drawn pixmaps or packed 1-bit CCITT stencils
                 // across tiles instead of re-decoding the full mask per tile.
                 let target = (target_width, target_height);
-                let key = self.global.image_cache.borrow().stencil_key(&s, target);
+                let key = self.global.image_cache.borrow_mut().stencil_key(&s, target);
                 let paint = s.paint();
                 match paint {
                     Paint::Color(c) => {
@@ -952,6 +828,14 @@ impl Renderer<'_> {
                                     s.height(),
                                     s.interpolate(),
                                 )
+                                .or_else(|| {
+                                    try_decode_jbig2_stencil_packed(
+                                        s.stream(),
+                                        s.width(),
+                                        s.height(),
+                                        s.interpolate(),
+                                    )
+                                })
                                 .map(DecodedStencil::Packed);
                                 if decoded.is_none() {
                                     s.with_stencil(
@@ -1010,6 +894,14 @@ impl Renderer<'_> {
                                     s.height(),
                                     s.interpolate(),
                                 )
+                                .or_else(|| {
+                                    try_decode_jbig2_stencil_packed(
+                                        s.stream(),
+                                        s.width(),
+                                        s.height(),
+                                        s.interpolate(),
+                                    )
+                                })
                                 .map(DecodedStencil::Packed);
                                 if decoded.is_none() {
                                     s.with_stencil(
@@ -1077,7 +969,7 @@ impl Renderer<'_> {
                 // draw the pixmap an earlier tile built at this zoom, or reuse
                 // the decoded image. Otherwise decode as upstream does.
                 let target = (target_width, target_height);
-                let key = self.global.image_cache.borrow().key(&r, target);
+                let key = self.global.image_cache.borrow_mut().key(&r, target);
                 let drawn_key = key.map(|key| DrawnKey::new(key, transform, self.in_type3_glyph));
                 let drawn =
                     drawn_key.and_then(|key| self.global.image_cache.borrow_mut().drawn(key));
@@ -1096,26 +988,7 @@ impl Renderer<'_> {
                 let decoded = match cached {
                     Some(decoded) => decoded,
                     None => {
-                        let mut decoded = if self.global.image_cache.borrow().is_enabled() {
-                            try_decode_ccitt_raster_packed(
-                                r.stream(),
-                                r.width(),
-                                r.height(),
-                                r.interpolate(),
-                            )
-                            .map(DecodedRaster::PackedGray)
-                        } else {
-                            None
-                        };
-                        if decoded.is_none() {
-                            r.with_rgba(
-                                |image, alpha| {
-                                    decoded = Some(DecodedRaster::Standard { image, alpha })
-                                },
-                                Some(target),
-                            );
-                        }
-                        let Some(decoded) = decoded else {
+                        let Some(decoded) = decode_raster_for_cache(self.global, &r, target) else {
                             self.ctx
                                 .set_aliasing_threshold(self.global.aliasing_threshold);
                             return;
@@ -1141,6 +1014,321 @@ impl Renderer<'_> {
         self.ctx
             .set_aliasing_threshold(self.global.aliasing_threshold);
     }
+
+    /// EVB: hand off a cached `DrawnImage` to `vello_cpu` after `TileDevice`
+    /// already looked it up.
+    pub(super) fn draw_cached_drawn_raster(
+        &mut self,
+        props: &ImageDrawProps<'_>,
+        drawn: &DrawnImage,
+    ) {
+        self.apply_image_props(props);
+        self.ctx.set_paint_transform(Affine::IDENTITY);
+        self.ctx.set_aliasing_threshold(Some(1));
+        let image_transform = props.transform * drawn.scale;
+        self.draw_pixmap(
+            drawn.pixmap.clone(),
+            drawn.quality,
+            image_transform * drawn.additional,
+        );
+        self.ctx
+            .set_aliasing_threshold(self.global.aliasing_threshold);
+    }
+
+    /// EVB: hand off an already-decoded raster to `vello_cpu` after `TileDevice`
+    /// found it ineligible for the direct single-image fast path.
+    pub(super) fn draw_already_decoded_raster(
+        &mut self,
+        props: &ImageDrawProps<'_>,
+        decoded: Rc<DecodedRaster>,
+        drawn_key: Option<DrawnKey>,
+    ) {
+        self.apply_image_props(props);
+        self.ctx.set_paint_transform(Affine::IDENTITY);
+        self.ctx.set_aliasing_threshold(Some(1));
+        let (sx, sy) = decoded.scale_factors();
+        let scale = Affine::scale_non_uniform(sx as f64, sy as f64);
+        let transform = props.transform * scale;
+        self.ctx.set_transform(transform);
+        self.draw_decoded(decoded, drawn_key.map(|key| (key, scale)));
+        self.ctx
+            .set_aliasing_threshold(self.global.aliasing_threshold);
+    }
+}
+
+/// EVB: release the cached decoded source before `Pixmap` expansion only when
+/// keeping both decoded and drawn would exceed the cache budget.
+pub(super) fn release_decoded_if_needed(
+    global: &GlobalState,
+    drawn_key: Option<(DrawnKey, Affine)>,
+    plan: &ImagePlan,
+) {
+    if let Some((key, _)) = drawn_key {
+        let pixmap_bytes = plan.size.0 as usize * plan.size.1 as usize * 4;
+        if !global
+            .image_cache
+            .borrow()
+            .can_retain_decoded_with_drawn(key.image(), pixmap_bytes)
+        {
+            global.image_cache.borrow_mut().release_decoded(key);
+        }
+    }
+}
+
+/// EVB: `plan_image` equivalent for a 1-bit `PackedBilevel` raster or stencil.
+pub(super) fn plan_packed_at(
+    global: &GlobalState,
+    cur_transform: Affine,
+    in_type3_glyph: bool,
+    packed: &PackedBilevel,
+    may_have_transparency: bool,
+) -> ImagePlan {
+    let mut additional_transform = Affine::IDENTITY;
+    let (x_scale, y_scale) = {
+        let (x, y) = x_y_advances(&cur_transform);
+        (x.length() as f32, y.length() as f32)
+    };
+    let img_width = packed.width;
+    let img_height = packed.height;
+    let interpolate = packed.interpolate || global.force_image_interpolation;
+
+    let mut quality = if interpolate {
+        ImageQuality::Medium
+    } else {
+        ImageQuality::Low
+    };
+    let mut has_alpha = may_have_transparency;
+    let needs_resize = x_scale < 1.0 || y_scale < 1.0;
+    let (new_width, new_height) = if needs_resize {
+        let w = (img_width as f32 * x_scale)
+            .ceil()
+            .max(1.0)
+            .min((u16::MAX / 2) as f32) as u32;
+        let h = (img_height as f32 * y_scale)
+            .ceil()
+            .max(1.0)
+            .min((u16::MAX / 2) as f32) as u32;
+        if in_type3_glyph {
+            quality = ImageQuality::High;
+        }
+        (w, h)
+    } else {
+        (img_width, img_height)
+    };
+
+    if needs_resize {
+        additional_transform = Affine::scale_non_uniform(
+            img_width as f64 / new_width as f64,
+            img_height as f64 / new_height as f64,
+        );
+    }
+    let padded = in_type3_glyph;
+    if padded {
+        additional_transform *= Affine::translate((-2.0, -2.0));
+        has_alpha = true;
+    }
+    let pixmap_bytes = (new_width as usize + 4) * (new_height as usize + 4) * 4;
+    let whole = padded || global.image_cache.borrow().fits(pixmap_bytes);
+
+    ImagePlan {
+        cur_transform,
+        additional_transform,
+        quality,
+        may_have_transparency: has_alpha,
+        needs_resize,
+        source_size: (img_width, img_height),
+        size: (new_width, new_height),
+        padded,
+        whole,
+    }
+}
+
+/// EVB: upstream's size and quality decisions for one image draw, or `None`
+/// when the alpha plane needs the separate mask path.
+pub(super) fn plan_image_at(
+    global: &GlobalState,
+    cur_transform: Affine,
+    in_type3_glyph: bool,
+    image_data: &RenderImageData<'_>,
+    alpha_data: Option<&LumaData>,
+) -> Option<ImagePlan> {
+    let mut additional_transform = Affine::IDENTITY;
+
+    let (x_scale, y_scale) = {
+        let (x, y) = x_y_advances(&cur_transform);
+        (x.length() as f32, y.length() as f32)
+    };
+    let img_width = image_data.width();
+    let img_height = image_data.height();
+    let interpolate = image_data.interpolate() || global.force_image_interpolation;
+
+    if alpha_data.is_some_and(|a| {
+        a.width != img_width
+            || a.height != img_height
+            || (a.interpolate || global.force_image_interpolation) != interpolate
+    }) {
+        return None;
+    }
+
+    let mut quality = if interpolate {
+        ImageQuality::Medium
+    } else {
+        ImageQuality::Low
+    };
+
+    let mut may_have_transparency = alpha_data.is_some();
+    let needs_resize = x_scale < 1.0 || y_scale < 1.0;
+    let (new_width, new_height) = if needs_resize {
+        let w = (img_width as f32 * x_scale)
+            .ceil()
+            .max(1.0)
+            .min((u16::MAX / 2) as f32) as u32;
+        let h = (img_height as f32 * y_scale)
+            .ceil()
+            .max(1.0)
+            .min((u16::MAX / 2) as f32) as u32;
+        if in_type3_glyph {
+            quality = ImageQuality::High;
+        }
+        (w, h)
+    } else {
+        (img_width, img_height)
+    };
+
+    if needs_resize {
+        additional_transform = Affine::scale_non_uniform(
+            img_width as f64 / new_width as f64,
+            img_height as f64 / new_height as f64,
+        );
+    }
+    let padded = in_type3_glyph;
+    if padded {
+        additional_transform *= Affine::translate((-2.0, -2.0));
+        may_have_transparency = true;
+    }
+
+    let pixmap_bytes = (new_width as usize + 4) * (new_height as usize + 4) * 4;
+    let whole = padded || global.image_cache.borrow().fits(pixmap_bytes);
+
+    Some(ImagePlan {
+        cur_transform,
+        additional_transform,
+        quality,
+        may_have_transparency,
+        needs_resize,
+        source_size: (img_width, img_height),
+        size: (new_width, new_height),
+        padded,
+        whole,
+    })
+}
+
+/// EVB: visible image pixel region `x0..x1, y0..y1` padded by 2 pixels.
+pub(super) fn visible_image_region_for(
+    target_width: u16,
+    target_height: u16,
+    image_transform: Affine,
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    const PAD: f64 = 2.0;
+    let target = Rect::new(0.0, 0.0, f64::from(target_width), f64::from(target_height));
+    let inverse = image_transform.inverse();
+    if !inverse.is_finite() {
+        return None;
+    }
+    let visible = inverse.transform_rect_bbox(target);
+    let clamp = |value: f64, max: u32| value.clamp(0.0, f64::from(max)) as u32;
+    let x0 = clamp((visible.x0 - PAD).floor(), width);
+    let y0 = clamp((visible.y0 - PAD).floor(), height);
+    let x1 = clamp((visible.x1 + PAD).ceil(), width);
+    let y1 = clamp((visible.y1 + PAD).ceil(), height);
+    (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
+}
+
+/// EVB: upstream's resampling branches usable without a `Renderer`.
+pub(super) fn resize_planes_with(
+    global: &GlobalState,
+    image_data: &RenderImageData<'_>,
+    alpha_data: Option<&LumaData>,
+    plan: &ImagePlan,
+) -> Planes {
+    let (img_width, img_height) = plan.source_size;
+    let (new_width, new_height) = plan.size;
+    let scaler = &global.scaler;
+    let resize = |data: &[u8], format| {
+        resize_image_data(
+            scaler, data, img_width, img_height, new_width, new_height, format,
+        )
+    };
+    match (image_data, alpha_data) {
+        (RenderImageData::Solid(solid), Some(alpha)) => {
+            Planes::SolidAlpha(solid.color, resize(&alpha.data, ImagePixelFormat::Luma))
+        }
+        (RenderImageData::Luma(luma), None) => {
+            Planes::Luma(resize(&luma.data, ImagePixelFormat::Luma))
+        }
+        (RenderImageData::Luma(luma), Some(alpha)) => {
+            Planes::PremultipliedRgba(downscale_with_alpha::<1>(
+                global.level,
+                scaler,
+                &luma.data,
+                &alpha.data,
+                img_width,
+                img_height,
+                new_width,
+                new_height,
+            ))
+        }
+        (RenderImageData::Rgb(rgb), Some(alpha)) => {
+            Planes::PremultipliedRgba(downscale_with_alpha::<3>(
+                global.level,
+                scaler,
+                &rgb.data,
+                &alpha.data,
+                img_width,
+                img_height,
+                new_width,
+                new_height,
+            ))
+        }
+        (RenderImageData::Rgb(rgb), None) => Planes::Rgb(resize(&rgb.data, ImagePixelFormat::Rgb)),
+        (RenderImageData::Solid(solid), None) => {
+            let rgba = solid
+                .color
+                .repeat(solid.width as usize * solid.height as usize)
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
+                .collect::<Vec<_>>();
+            Planes::PremultipliedRgba(resize(&rgba, ImagePixelFormat::PremultipliedRgba))
+        }
+    }
+}
+
+/// EVB: decode a raster XObject using the packed bilevel fast paths or hayro.
+pub(super) fn decode_raster_for_cache(
+    global: &GlobalState,
+    r: &hayro_interpret::RasterImage<'_>,
+    target: (u32, u32),
+) -> Option<DecodedRaster> {
+    let mut decoded = if global.image_cache.borrow().is_enabled() {
+        try_decode_ccitt_raster_packed(r.stream(), r.width(), r.height(), r.interpolate())
+            .or_else(|| {
+                try_decode_jbig2_raster_packed(r.stream(), r.width(), r.height(), r.interpolate())
+            })
+            .map(DecodedRaster::PackedGray)
+    } else {
+        None
+    };
+    if decoded.is_none() {
+        r.with_rgba(
+            |image, alpha| decoded = Some(DecodedRaster::Standard { image, alpha }),
+            Some(target),
+        );
+    }
+    decoded
 }
 
 /// EVB: an unresampled image's own planes, borrowed; `None` for a solid
@@ -1163,26 +1351,9 @@ fn unscaled_planes<'p>(
     })
 }
 
-trait Splat4thExt {
-    fn splat_4th(self) -> Self;
-}
-
-impl<S: Simd> Splat4thExt for u8x32<S> {
-    #[inline(always)]
-    fn splat_4th(self) -> Self {
-        [
-            self[3], self[3], self[3], self[3], self[7], self[7], self[7], self[7], self[11],
-            self[11], self[11], self[11], self[15], self[15], self[15], self[15], self[19],
-            self[19], self[19], self[19], self[23], self[23], self[23], self[23], self[27],
-            self[27], self[27], self[27], self[31], self[31], self[31], self[31],
-        ]
-        .simd_into(self.simd)
-    }
-}
-
 /// Expand a whole 1-bit `PackedBilevel` into a dense 8-bit `Luma` slice
 /// (fallback only when `resample_packed_bilevel_hermite` declines).
-fn expand_packed_to_luma(packed: &PackedBilevel) -> Vec<u8> {
+pub(super) fn expand_packed_to_luma(packed: &PackedBilevel) -> Vec<u8> {
     let w = packed.width as usize;
     let h = packed.height as usize;
     let mut out = vec![0u8; w * h];
@@ -1397,31 +1568,282 @@ fn premultiply_with_alpha<const N: usize>(level: Level, color: &mut [u8], alpha:
     }
 }
 
-fn premultiply_rgba(level: Level, data: &mut [u8]) {
-    let simd_len = data.len() / 32 * 32;
-    let (simd_data, tail) = data.split_at_mut(simd_len);
+/// EVB: SIMD expand `Luma8` row into opaque `[g, g, g, 255]` RGBA8.
+pub(super) fn expand_luma_row(level: Level, luma: &[u8], out: &mut [u8]) {
+    debug_assert_eq!(luma.len() * 4, out.len());
+    let simd_px = luma.len() / 16 * 16;
+    let (src_simd, src_tail) = luma.split_at(simd_px);
+    let (dst_simd, dst_tail) = out.split_at_mut(simd_px * 4);
 
     #[inline(always)]
-    fn premultiply_rgba_simd<S: Simd>(simd: S, data: &mut [u8]) {
+    fn expand_luma_simd<S: Simd>(simd: S, src: &[u8], dst: &mut [u8]) {
+        const I0: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
+        const I1: [u8; 16] = [4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7];
+        const I2: [u8; 16] = [8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11];
+        const I3: [u8; 16] = [
+            12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+        ];
+        const ALPHA_OR: [u8; 16] = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
+
+        let (i0, i1, i2, i3) = (
+            I0.simd_into(simd),
+            I1.simd_into(simd),
+            I2.simd_into(simd),
+            I3.simd_into(simd),
+        );
+        let alpha_or: u8x16<S> = ALPHA_OR.simd_into(simd);
+
+        for (s_chunk, d_chunk) in src
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<64>().0)
+        {
+            let g = u8x16::from_slice(simd, s_chunk);
+            (simd.swizzle_dyn_u8x16(g, i0) | alpha_or).store_slice(&mut d_chunk[0..16]);
+            (simd.swizzle_dyn_u8x16(g, i1) | alpha_or).store_slice(&mut d_chunk[16..32]);
+            (simd.swizzle_dyn_u8x16(g, i2) | alpha_or).store_slice(&mut d_chunk[32..48]);
+            (simd.swizzle_dyn_u8x16(g, i3) | alpha_or).store_slice(&mut d_chunk[48..64]);
+        }
+    }
+
+    if simd_px > 0 {
+        fearless_simd::dispatch!(level, simd => expand_luma_simd(simd, src_simd, dst_simd));
+    }
+    for (dst, &g) in dst_tail.as_chunks_mut::<4>().0.iter_mut().zip(src_tail) {
+        *dst = [g, g, g, 255];
+    }
+}
+
+/// EVB: SIMD expand `Rgb8` row into opaque `[r, g, b, 255]` RGBA8.
+pub(super) fn expand_rgb_row(level: Level, rgb: &[u8], out: &mut [u8]) {
+    debug_assert_eq!(rgb.len() / 3 * 4, out.len());
+    let pixels = rgb.len() / 3;
+    let simd_px = pixels / 16 * 16;
+    let (src_simd, src_tail) = rgb.split_at(simd_px * 3);
+    let (dst_simd, dst_tail) = out.split_at_mut(simd_px * 4);
+
+    #[inline(always)]
+    fn expand_rgb_simd<S: Simd>(simd: S, src: &[u8], dst: &mut [u8]) {
+        const IDX_LO: [u8; 16] = [0, 1, 2, 0, 3, 4, 5, 0, 6, 7, 8, 0, 9, 10, 11, 0];
+        const IDX_HI: [u8; 16] = [4, 5, 6, 0, 7, 8, 9, 0, 10, 11, 12, 0, 13, 14, 15, 0];
+        const ALPHA_OR: [u8; 16] = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
+
+        let idx_lo: u8x16<S> = IDX_LO.simd_into(simd);
+        let idx_hi: u8x16<S> = IDX_HI.simd_into(simd);
+        let alpha_or: u8x16<S> = ALPHA_OR.simd_into(simd);
+
+        for (s_chunk, d_chunk) in src
+            .as_chunks::<48>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<64>().0)
+        {
+            let v0 = u8x16::from_slice(simd, &s_chunk[0..16]);
+            let v1 = u8x16::from_slice(simd, &s_chunk[12..28]);
+            let v2 = u8x16::from_slice(simd, &s_chunk[24..40]);
+            let v3 = u8x16::from_slice(simd, &s_chunk[32..48]);
+            (simd.swizzle_dyn_u8x16(v0, idx_lo) | alpha_or).store_slice(&mut d_chunk[0..16]);
+            (simd.swizzle_dyn_u8x16(v1, idx_lo) | alpha_or).store_slice(&mut d_chunk[16..32]);
+            (simd.swizzle_dyn_u8x16(v2, idx_lo) | alpha_or).store_slice(&mut d_chunk[32..48]);
+            (simd.swizzle_dyn_u8x16(v3, idx_hi) | alpha_or).store_slice(&mut d_chunk[48..64]);
+        }
+    }
+
+    if simd_px > 0 {
+        fearless_simd::dispatch!(level, simd => expand_rgb_simd(simd, src_simd, dst_simd));
+    }
+    for (dst, px) in dst_tail
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src_tail.as_chunks::<3>().0)
+    {
+        *dst = [px[0], px[1], px[2], 255];
+    }
+}
+
+/// EVB: single-pass fused SIMD expand + premultiply for `Luma8 + Alpha8`.
+fn expand_luma_alpha_premul_row(level: Level, luma: &[u8], alpha: &[u8], out: &mut [u8]) {
+    debug_assert_eq!(luma.len(), alpha.len());
+    debug_assert_eq!(luma.len() * 4, out.len());
+    let simd_px = luma.len() / 32 * 32;
+    let (l_simd, l_tail) = luma.split_at(simd_px);
+    let (a_simd, a_tail) = alpha.split_at(simd_px);
+    let (dst_simd, dst_tail) = out.split_at_mut(simd_px * 4);
+
+    #[inline(always)]
+    fn expand_luma_alpha_simd<S: Simd>(simd: S, luma: &[u8], alpha: &[u8], dst: &mut [u8]) {
+        const I0: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
+        const I1: [u8; 16] = [4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7];
+        const I2: [u8; 16] = [8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11];
+        const I3: [u8; 16] = [
+            12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+        ];
+        let (i0, i1, i2, i3) = (
+            I0.simd_into(simd),
+            I1.simd_into(simd),
+            I2.simd_into(simd),
+            I3.simd_into(simd),
+        );
+        let alpha_lanes: mask8x16<S> =
+            [0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1].simd_into(simd);
+
+        for ((lc, ac), dc) in luma
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .zip(alpha.as_chunks::<32>().0)
+            .zip(dst.as_chunks_mut::<128>().0)
+        {
+            let g = u8x32::from_slice(simd, lc);
+            let a = u8x32::from_slice(simd, ac);
+            let pm = normalized_mul(simd, g, a);
+            let (pm_lo, pm_hi) = simd.split_u8x32(pm);
+            let (a_lo, a_hi) = simd.split_u8x32(a);
+
+            alpha_lanes
+                .select(
+                    simd.swizzle_dyn_u8x16(a_lo, i0),
+                    simd.swizzle_dyn_u8x16(pm_lo, i0),
+                )
+                .store_slice(&mut dc[0..16]);
+            alpha_lanes
+                .select(
+                    simd.swizzle_dyn_u8x16(a_lo, i1),
+                    simd.swizzle_dyn_u8x16(pm_lo, i1),
+                )
+                .store_slice(&mut dc[16..32]);
+            alpha_lanes
+                .select(
+                    simd.swizzle_dyn_u8x16(a_lo, i2),
+                    simd.swizzle_dyn_u8x16(pm_lo, i2),
+                )
+                .store_slice(&mut dc[32..48]);
+            alpha_lanes
+                .select(
+                    simd.swizzle_dyn_u8x16(a_lo, i3),
+                    simd.swizzle_dyn_u8x16(pm_lo, i3),
+                )
+                .store_slice(&mut dc[48..64]);
+            alpha_lanes
+                .select(
+                    simd.swizzle_dyn_u8x16(a_hi, i0),
+                    simd.swizzle_dyn_u8x16(pm_hi, i0),
+                )
+                .store_slice(&mut dc[64..80]);
+            alpha_lanes
+                .select(
+                    simd.swizzle_dyn_u8x16(a_hi, i1),
+                    simd.swizzle_dyn_u8x16(pm_hi, i1),
+                )
+                .store_slice(&mut dc[80..96]);
+            alpha_lanes
+                .select(
+                    simd.swizzle_dyn_u8x16(a_hi, i2),
+                    simd.swizzle_dyn_u8x16(pm_hi, i2),
+                )
+                .store_slice(&mut dc[96..112]);
+            alpha_lanes
+                .select(
+                    simd.swizzle_dyn_u8x16(a_hi, i3),
+                    simd.swizzle_dyn_u8x16(pm_hi, i3),
+                )
+                .store_slice(&mut dc[112..128]);
+        }
+    }
+
+    if simd_px > 0 {
+        fearless_simd::dispatch!(level, simd => expand_luma_alpha_simd(simd, l_simd, a_simd, dst_simd));
+    }
+    for (dst, (&g, &a)) in dst_tail
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(l_tail.iter().zip(a_tail))
+    {
+        let pm = div_255(u16::from(g) * u16::from(a)) as u8;
+        *dst = [pm, pm, pm, a];
+    }
+}
+
+/// EVB: single-pass fused SIMD expand + premultiply for `Rgb8 + Alpha8`.
+fn expand_rgb_alpha_premul_row(level: Level, rgb: &[u8], alpha: &[u8], out: &mut [u8]) {
+    debug_assert_eq!(rgb.len() / 3, alpha.len());
+    debug_assert_eq!(alpha.len() * 4, out.len());
+    let simd_px = alpha.len() / 16 * 16;
+    let (r_simd, r_tail) = rgb.split_at(simd_px * 3);
+    let (a_simd, a_tail) = alpha.split_at(simd_px);
+    let (dst_simd, dst_tail) = out.split_at_mut(simd_px * 4);
+
+    #[inline(always)]
+    fn expand_rgb_alpha_simd<S: Simd>(simd: S, rgb: &[u8], alpha: &[u8], dst: &mut [u8]) {
+        const IDX_LO: [u8; 16] = [0, 1, 2, 0, 3, 4, 5, 0, 6, 7, 8, 0, 9, 10, 11, 0];
+        const IDX_HI: [u8; 16] = [4, 5, 6, 0, 7, 8, 9, 0, 10, 11, 12, 0, 13, 14, 15, 0];
+        const A0: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
+        const A1: [u8; 16] = [4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7];
+        const A2: [u8; 16] = [8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11];
+        const A3: [u8; 16] = [
+            12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+        ];
+        let idx_lo: u8x16<S> = IDX_LO.simd_into(simd);
+        let idx_hi: u8x16<S> = IDX_HI.simd_into(simd);
+        let (a0, a1, a2, a3) = (
+            A0.simd_into(simd),
+            A1.simd_into(simd),
+            A2.simd_into(simd),
+            A3.simd_into(simd),
+        );
         let alpha_lanes: mask8x32<S> = [
             0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0,
             -1, 0, 0, 0, -1,
         ]
         .simd_into(simd);
-        for chunk in data.as_chunks_mut::<32>().0 {
-            let rgba = u8x32::from_slice(simd, chunk);
-            let premultiplied = normalized_mul(simd, rgba, rgba.splat_4th());
-            alpha_lanes.select(rgba, premultiplied).store_slice(chunk);
+
+        for ((rc, ac), dc) in rgb
+            .as_chunks::<48>()
+            .0
+            .iter()
+            .zip(alpha.as_chunks::<16>().0)
+            .zip(dst.as_chunks_mut::<64>().0)
+        {
+            let a = u8x16::from_slice(simd, ac);
+            let c01 = simd.combine_u8x16(
+                simd.swizzle_dyn_u8x16(u8x16::from_slice(simd, &rc[0..16]), idx_lo),
+                simd.swizzle_dyn_u8x16(u8x16::from_slice(simd, &rc[12..28]), idx_lo),
+            );
+            let a01 =
+                simd.combine_u8x16(simd.swizzle_dyn_u8x16(a, a0), simd.swizzle_dyn_u8x16(a, a1));
+            let pm01 = normalized_mul(simd, c01, a01);
+            alpha_lanes.select(a01, pm01).store_slice(&mut dc[0..32]);
+
+            let c23 = simd.combine_u8x16(
+                simd.swizzle_dyn_u8x16(u8x16::from_slice(simd, &rc[24..40]), idx_lo),
+                simd.swizzle_dyn_u8x16(u8x16::from_slice(simd, &rc[32..48]), idx_hi),
+            );
+            let a23 =
+                simd.combine_u8x16(simd.swizzle_dyn_u8x16(a, a2), simd.swizzle_dyn_u8x16(a, a3));
+            let pm23 = normalized_mul(simd, c23, a23);
+            alpha_lanes.select(a23, pm23).store_slice(&mut dc[32..64]);
         }
     }
 
-    fearless_simd::dispatch!(level, simd => premultiply_rgba_simd(simd, simd_data));
-
-    for pixel in tail.as_chunks_mut::<4>().0 {
-        let alpha = u16::from(pixel[3]);
-        pixel[0] = div_255(u16::from(pixel[0]) * alpha) as u8;
-        pixel[1] = div_255(u16::from(pixel[1]) * alpha) as u8;
-        pixel[2] = div_255(u16::from(pixel[2]) * alpha) as u8;
+    if simd_px > 0 {
+        fearless_simd::dispatch!(level, simd => expand_rgb_alpha_simd(simd, r_simd, a_simd, dst_simd));
+    }
+    for (dst, (px, &a)) in dst_tail
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(r_tail.as_chunks::<3>().0.iter().zip(a_tail))
+    {
+        let au = u16::from(a);
+        *dst = [
+            div_255(u16::from(px[0]) * au) as u8,
+            div_255(u16::from(px[1]) * au) as u8,
+            div_255(u16::from(px[2]) * au) as u8,
+            a,
+        ];
     }
 }
 
@@ -1444,6 +1866,67 @@ impl<S: Simd> Div255Ext for u16x16<S> {
 }
 
 #[inline(always)]
-const fn div_255(value: u16) -> u16 {
+pub(super) const fn div_255(value: u16) -> u16 {
     (value + 255) >> 8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simd_expand_rows_match_scalar_across_tail_lengths() {
+        let level = Level::new();
+        for len in 0..=99usize {
+            let luma: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+            let alpha: Vec<u8> = (0..len).map(|i| ((i * 71 + 5) & 0xFF) as u8).collect();
+            let rgb: Vec<u8> = (0..len * 3).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+
+            let mut got = vec![0u8; len * 4];
+            expand_luma_row(level, &luma, &mut got);
+            let exp: Vec<u8> = luma.iter().flat_map(|&g| [g, g, g, 255]).collect();
+            assert_eq!(got, exp, "expand_luma_row len={len}");
+
+            got.fill(0);
+            expand_rgb_row(level, &rgb, &mut got);
+            let exp: Vec<u8> = rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect();
+            assert_eq!(got, exp, "expand_rgb_row len={len}");
+
+            got.fill(0);
+            expand_luma_alpha_premul_row(level, &luma, &alpha, &mut got);
+            let exp: Vec<u8> = luma
+                .iter()
+                .zip(&alpha)
+                .flat_map(|(&g, &a)| {
+                    let pm = div_255(u16::from(g) * u16::from(a)) as u8;
+                    [pm, pm, pm, a]
+                })
+                .collect();
+            assert_eq!(got, exp, "expand_luma_alpha_premul_row len={len}");
+
+            got.fill(0);
+            expand_rgb_alpha_premul_row(level, &rgb, &alpha, &mut got);
+            let exp: Vec<u8> = rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(&alpha)
+                .flat_map(|(p, &a)| {
+                    let au = u16::from(a);
+                    [
+                        div_255(u16::from(p[0]) * au) as u8,
+                        div_255(u16::from(p[1]) * au) as u8,
+                        div_255(u16::from(p[2]) * au) as u8,
+                        a,
+                    ]
+                })
+                .collect();
+            assert_eq!(got, exp, "expand_rgb_alpha_premul_row len={len}");
+        }
+    }
 }

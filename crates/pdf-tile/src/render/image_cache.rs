@@ -99,10 +99,22 @@ impl DecodedRaster {
 pub(crate) struct DrawnImage {
     pub(crate) pixmap: Arc<Pixmap>,
     pub(crate) quality: ImageQuality,
+    /// Whether `pixmap` may contain non-opaque pixels.
+    pub(crate) may_have_transparency: bool,
     /// The decoded image's `scale_factors`.
     pub(crate) scale: Affine,
     /// Upstream's `additional_transform`: resampling and Type 3 padding.
     pub(crate) additional: Affine,
+}
+
+/// How a JPX stream's decoded resolution depends on the draw's target dimensions.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum JpxKey {
+    None,
+    /// Fallback exact target dimensions when the JPX SIZ header wasn't parsed.
+    Exact(u32, u32),
+    /// Exact `hayro-jpeg2000` `skipped_resolution_levels` for `(main, mask)`.
+    Levels(u8, u8),
 }
 
 /// Identity of one decoded image or stencil within the slice.
@@ -110,7 +122,7 @@ pub(crate) struct DrawnImage {
 pub(crate) struct ImageKey {
     stream: u128,
     /// JPX decodes at the resolution level nearest the drawn size.
-    jpx_target: Option<(u32, u32)>,
+    jpx: JpxKey,
     /// Distinguishes stencil mask decodes from raster decodes of the same stream.
     is_stencil: bool,
 }
@@ -152,6 +164,10 @@ impl DrawnKey {
             padded,
         }
     }
+
+    pub(crate) fn image(self) -> ImageKey {
+        self.image
+    }
 }
 
 struct Entry<T> {
@@ -165,6 +181,9 @@ pub(crate) struct ImageCache {
     decoded: FxHashMap<ImageKey, Entry<DecodedRaster>>,
     decoded_stencils: FxHashMap<ImageKey, Entry<DecodedStencil>>,
     drawn: FxHashMap<DrawnKey, Entry<DrawnImage>>,
+    /// Cached JPX codestream SIZ dimensions `(img_w, img_h)` per stream key so
+    /// nearby zoom levels sharing the same `skipped_resolution_levels` hit cache.
+    jpx_dims: FxHashMap<u128, Option<(u32, u32)>>,
     bytes: usize,
     max_bytes: usize,
     clock: u64,
@@ -179,6 +198,7 @@ impl ImageCache {
             decoded: FxHashMap::default(),
             decoded_stencils: FxHashMap::default(),
             drawn: FxHashMap::default(),
+            jpx_dims: FxHashMap::default(),
             bytes: 0,
             max_bytes: MAX_IMAGE_CACHE_BYTES,
             clock: 0,
@@ -186,9 +206,19 @@ impl ImageCache {
         }
     }
 
+    fn jpx_stream_dims(&mut self, stream: &Stream<'_>) -> Option<(u32, u32)> {
+        let id = stream.cache_key();
+        if let Some(&dims) = self.jpx_dims.get(&id) {
+            return dims;
+        }
+        let dims = parse_jpx_codestream_dims(stream);
+        self.jpx_dims.insert(id, dims);
+        dims
+    }
+
     /// The key for `raster` drawn at `target`, or `None` when its decoded
     /// pixels can depend on the draw site.
-    pub(crate) fn key(&self, raster: &RasterImage<'_>, target: (u32, u32)) -> Option<ImageKey> {
+    pub(crate) fn key(&mut self, raster: &RasterImage<'_>, target: (u32, u32)) -> Option<ImageKey> {
         if !self.enabled {
             return None;
         }
@@ -209,15 +239,34 @@ impl ImageCache {
         }
         // Hayro selects a JPX resolution for the color and mask streams
         // independently, using the same target dimensions for both.
-        let uses_jpx = stream.filters().contains(&Filter::JpxDecode)
-            || dict
-                .get::<Stream<'_>>(SMASK)
-                .or_else(|| dict.get::<Stream<'_>>(MASK))
-                .is_some_and(|mask| mask.filters().contains(&Filter::JpxDecode));
-        let jpx_target = uses_jpx.then_some(target);
+        let main_jpx = stream.filters().contains(&Filter::JpxDecode);
+        let mask_stream = dict
+            .get::<Stream<'_>>(SMASK)
+            .or_else(|| dict.get::<Stream<'_>>(MASK))
+            .filter(|mask| mask.filters().contains(&Filter::JpxDecode));
+        let jpx = if !main_jpx && mask_stream.is_none() {
+            JpxKey::None
+        } else {
+            let main_level = if main_jpx {
+                self.jpx_stream_dims(stream)
+                    .map(|(w, h)| jpx_skip_level(w, h, target))
+            } else {
+                Some(0)
+            };
+            let mask_level = match mask_stream.as_ref() {
+                Some(ms) => self
+                    .jpx_stream_dims(ms)
+                    .map(|(w, h)| jpx_skip_level(w, h, target)),
+                None => Some(0),
+            };
+            match (main_level, mask_level) {
+                (Some(ml), Some(kl)) => JpxKey::Levels(ml, kl),
+                _ => JpxKey::Exact(target.0, target.1),
+            }
+        };
         Some(ImageKey {
             stream: raster.cache_key(),
-            jpx_target,
+            jpx,
             is_stencil: false,
         })
     }
@@ -225,7 +274,7 @@ impl ImageCache {
     /// The key for `stencil` drawn at `target`, or `None` for inline stencils
     /// or pages with transfer functions.
     pub(crate) fn stencil_key(
-        &self,
+        &mut self,
         stencil: &StencilImage<'_, '_>,
         target: (u32, u32),
     ) -> Option<ImageKey> {
@@ -235,10 +284,17 @@ impl ImageCache {
         let stream = stencil.stream();
         stream.dict().obj_id()?;
         let uses_jpx = stream.filters().contains(&Filter::JpxDecode);
-        let jpx_target = uses_jpx.then_some(target);
+        let jpx = if !uses_jpx {
+            JpxKey::None
+        } else {
+            match self.jpx_stream_dims(stream) {
+                Some((w, h)) => JpxKey::Levels(jpx_skip_level(w, h, target), 0),
+                None => JpxKey::Exact(target.0, target.1),
+            }
+        };
         Some(ImageKey {
             stream: stencil.cache_key(),
-            jpx_target,
+            jpx,
             is_stencil: true,
         })
     }
@@ -324,11 +380,50 @@ impl ImageCache {
         }
     }
 
-    /// Retain a whole drawn pixmap in place of its decoded source: tiles at
-    /// this zoom need only the pixmap, and another zoom decodes once again.
+    /// Whether the decoded source for `image` and a new `drawn_bytes` pixmap can
+    /// coexist within the cache budget (avoiding a re-decode on the next zoom).
+    pub(crate) fn can_retain_decoded_with_drawn(
+        &self,
+        image: ImageKey,
+        drawn_bytes: usize,
+    ) -> bool {
+        let decoded_bytes = self
+            .decoded
+            .get(&image)
+            .map(|e| e.bytes)
+            .or_else(|| self.decoded_stencils.get(&image).map(|e| e.bytes))
+            .unwrap_or(0);
+        decoded_bytes.saturating_add(drawn_bytes) <= self.max_bytes
+    }
+
+    /// Retain a whole drawn pixmap. Keeps its decoded source cached alongside it
+    /// whenever both fit within `max_bytes` so subsequent zoom changes avoid
+    /// re-decoding the compressed stream; under budget pressure, stale entries
+    /// (and, if necessary, the decoded source itself) are evicted strictly within
+    /// `max_bytes`.
     pub(crate) fn insert_drawn(&mut self, key: DrawnKey, value: DrawnImage) {
-        self.release_decoded(key);
         let bytes = usize::from(value.pixmap.width()) * usize::from(value.pixmap.height()) * 4;
+        if bytes > self.max_bytes {
+            return;
+        }
+        if let Some(prev) = self.drawn.remove(&key) {
+            self.bytes -= prev.bytes;
+        }
+        // Keep the decoded source warm if both fit together; otherwise drop it
+        // first so we don't needlessly evict other cached entries only to evict
+        // the decoded source right after.
+        let keep_decoded = self.can_retain_decoded_with_drawn(key.image, bytes);
+        if !keep_decoded {
+            self.release_decoded(key);
+        } else {
+            self.clock += 1;
+            if let Some(entry) = self.decoded.get_mut(&key.image) {
+                entry.last_used = self.clock;
+            }
+            if let Some(entry) = self.decoded_stencils.get_mut(&key.image) {
+                entry.last_used = self.clock;
+            }
+        }
         if self.make_room(bytes) {
             self.clock += 1;
             let entry = Entry {
@@ -428,6 +523,134 @@ fn is_device_color_space(name: &Name<'_>) -> bool {
     )
 }
 
+/// Exact `hayro-jpeg2000` `skipped_resolution_levels` pre-clamp exponent.
+#[inline]
+fn jpx_skip_level(img_w: u32, img_h: u32, target: (u32, u32)) -> u8 {
+    let wl = img_w
+        .checked_div(target.0)
+        .and_then(|v| v.checked_ilog2())
+        .unwrap_or(0);
+    let hl = img_h
+        .checked_div(target.1)
+        .and_then(|v| v.checked_ilog2())
+        .unwrap_or(0);
+    wl.min(hl) as u8
+}
+
+/// Extract the full-resolution codestream `(image_width, image_height)` from a
+/// single-filter `JPXDecode` stream's SIZ marker, matching `hayro-jpeg2000`.
+fn parse_jpx_codestream_dims(stream: &Stream<'_>) -> Option<(u32, u32)> {
+    let filters = stream.filters();
+    if filters.len() != 1 || filters[0] != Filter::JpxDecode {
+        return None;
+    }
+    let raw = stream.raw_data();
+    let codestream = locate_j2k_codestream(&raw)?;
+    parse_j2k_siz_dims(codestream)
+}
+
+fn locate_j2k_codestream(data: &[u8]) -> Option<&[u8]> {
+    if data.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) {
+        return Some(data);
+    }
+    // JP2 file format signature box (12 bytes).
+    const JP2_SIG: [u8; 12] = [
+        0x00, 0x00, 0x00, 0x0C, b'j', b'P', b' ', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+    ];
+    if !data.starts_with(&JP2_SIG) {
+        return None;
+    }
+    let mut pos = 0usize;
+    for _ in 0..64 {
+        if pos + 8 > data.len() {
+            return None;
+        }
+        let lbox = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+        let tbox = &data[pos + 4..pos + 8];
+        let (hdr_len, box_end) = if lbox == 0 {
+            (8usize, data.len())
+        } else if lbox == 1 {
+            if pos + 16 > data.len() {
+                return None;
+            }
+            let xl = u64::from_be_bytes([
+                data[pos + 8],
+                data[pos + 9],
+                data[pos + 10],
+                data[pos + 11],
+                data[pos + 12],
+                data[pos + 13],
+                data[pos + 14],
+                data[pos + 15],
+            ]);
+            let len = usize::try_from(xl).ok()?;
+            if len < 16 {
+                return None;
+            }
+            (16usize, pos.checked_add(len)?)
+        } else {
+            let len = lbox as usize;
+            if len < 8 {
+                return None;
+            }
+            (8usize, pos.checked_add(len)?)
+        };
+        if box_end > data.len() {
+            return None;
+        }
+        if tbox == b"jp2c" {
+            let payload = &data[pos + hdr_len..box_end];
+            return payload
+                .starts_with(&[0xFF, 0x4F, 0xFF, 0x51])
+                .then_some(payload);
+        }
+        pos = box_end;
+    }
+    None
+}
+
+fn parse_j2k_siz_dims(cs: &[u8]) -> Option<(u32, u32)> {
+    // SOC (2) + SIZ (2) + Lsiz (2) + Rsiz (2) + 8*u32 (32) + Csiz (2) = 42 bytes minimum.
+    if cs.len() < 42 || !cs.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) {
+        return None;
+    }
+    let read_u32 = |off: usize| -> u32 {
+        u32::from_be_bytes([cs[off], cs[off + 1], cs[off + 2], cs[off + 3]])
+    };
+    let xsiz = read_u32(8);
+    let ysiz = read_u32(12);
+    let xosiz = read_u32(16);
+    let yosiz = read_u32(20);
+    let csiz = u16::from_be_bytes([cs[40], cs[41]]) as usize;
+    if csiz == 0 || xosiz >= xsiz || yosiz >= ysiz {
+        return None;
+    }
+    let comp_end = 42usize.checked_add(csiz.checked_mul(3)?)?;
+    if comp_end > cs.len() {
+        return None;
+    }
+    let hr0 = cs[43];
+    let vr0 = cs[44];
+    let mut same_res = true;
+    for i in 0..csiz {
+        let base = 42 + i * 3;
+        let precision = (cs[base] & 0x7F) + 1;
+        let hr = cs[base + 1];
+        let vr = cs[base + 2];
+        if precision > 38 || hr == 0 || vr == 0 {
+            return None;
+        }
+        same_res &= hr == hr0 && vr == vr0;
+    }
+    let x_shrink = if same_res { u64::from(hr0) } else { 1 };
+    let y_shrink = if same_res { u64::from(vr0) } else { 1 };
+    let w = (u64::from(xsiz).div_ceil(x_shrink) as u32)
+        .checked_sub(u64::from(xosiz).div_ceil(x_shrink) as u32)?;
+    let h = (u64::from(ysiz).div_ceil(y_shrink) as u32)
+        .checked_sub(u64::from(yosiz).div_ceil(y_shrink) as u32)?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,7 +672,7 @@ mod tests {
     fn key(stream: u128) -> ImageKey {
         ImageKey {
             stream,
-            jpx_target: None,
+            jpx: JpxKey::None,
             is_stencil: false,
         }
     }
@@ -458,6 +681,7 @@ mod tests {
         DrawnImage {
             pixmap: Arc::new(Pixmap::new(width, 1)),
             quality: ImageQuality::Low,
+            may_have_transparency: false,
             scale: Affine::IDENTITY,
             additional: Affine::IDENTITY,
         }
@@ -505,10 +729,12 @@ mod tests {
         assert_eq!(cache.retained_bytes(), 800);
         assert!(cache.decoded(key(4)).is_none());
 
-        // A drawn pixmap replaces its own decoded source.
+        // A drawn pixmap retains its decoded source when both fit inside the
+        // budget (evicting the oldest unrelated entry first).
         let at_zoom = DrawnKey::new(key(1), Affine::scale(0.5), false);
         cache.insert_drawn(at_zoom, drawn(100));
-        assert!(cache.decoded(key(1)).is_none());
+        assert!(cache.decoded(key(1)).is_some());
+        assert!(cache.decoded(key(3)).is_none(), "oldest unrelated evicted");
         assert!(cache.drawn(at_zoom).is_some());
         assert_eq!(cache.retained_bytes(), 400 + 400);
         assert_eq!(cache.entry_counts(), (1, 1));
@@ -523,5 +749,14 @@ mod tests {
         assert!(cache
             .drawn(DrawnKey::new(key(1), Affine::scale(0.6), false))
             .is_none());
+
+        // Under tight budget where decoded + drawn exceeds max_bytes, the
+        // decoded source is evicted so total retained bytes never exceed budget.
+        let large_zoom = DrawnKey::new(key(1), Affine::scale(0.8), false);
+        cache.insert_drawn(large_zoom, drawn(200)); // 800 B + 400 B decoded > 1000 B
+        assert!(cache.decoded(key(1)).is_none());
+        assert!(cache.drawn(large_zoom).is_some());
+        assert!(cache.retained_bytes() <= 1000);
+        assert_eq!(cache.retained_bytes(), 800);
     }
 }
