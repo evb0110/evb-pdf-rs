@@ -13,7 +13,7 @@
 use hayro_ccitt::{DecodeSettings, Decoder, EncodingMode};
 use hayro_interpret::hayro_syntax::object::dict::keys::{
     BITS_PER_COMPONENT, BLACK_IS_1, BPC, COLORSPACE, COLUMNS, CS, D, DECODE, DECODE_PARMS, DP,
-    ENCODED_BYTE_ALIGN, END_OF_BLOCK, END_OF_LINE, K, MASK, ROWS, SMASK,
+    ENCODED_BYTE_ALIGN, END_OF_BLOCK, END_OF_LINE, JBIG2_GLOBALS, K, MASK, ROWS, SMASK,
 };
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Object, Stream};
 use hayro_interpret::hayro_syntax::Filter;
@@ -1061,4 +1061,578 @@ pub(crate) fn resample_packed_bilevel_hermite_region(
     }
 
     Some(out)
+}
+
+/// Try to decode a single-filter JBIG2 `ImageMask` stencil stream directly into
+/// a compact 1-bit packed bitmap, matching `hayro_syntax` + `hayro_interpret`
+/// `decode_mask` polarity bit-for-bit.
+pub(crate) fn try_decode_jbig2_stencil_packed(
+    stream: &Stream<'_>,
+    width: u32,
+    height: u32,
+    interpolate: bool,
+) -> Option<PackedBilevel> {
+    try_decode_jbig2_bilevel_packed(stream, width, height, interpolate, true)
+}
+
+/// Try to decode a single-filter 1-bit JBIG2 `DeviceGray` raster image (with no
+/// `/Mask` or `/SMask`) directly into a compact 1-bit packed bitmap, matching
+/// `hayro_syntax` + `hayro_interpret` `decode_image` polarity bit-for-bit.
+pub(crate) fn try_decode_jbig2_raster_packed(
+    stream: &Stream<'_>,
+    width: u32,
+    height: u32,
+    interpolate: bool,
+) -> Option<PackedBilevel> {
+    let dict = stream.dict();
+    if dict.contains_key(SMASK) || dict.contains_key(MASK) {
+        return None;
+    }
+    if let Some(bpc) = dict
+        .get::<u32>(BITS_PER_COMPONENT)
+        .or_else(|| dict.get::<u32>(BPC))
+    {
+        if bpc != 1 {
+            return None;
+        }
+    }
+    if let Some(cs) = dict
+        .get::<Object<'_>>(CS)
+        .or_else(|| dict.get::<Object<'_>>(COLORSPACE))
+    {
+        match cs {
+            Object::Name(name) if matches!(name.as_ref(), b"DeviceGray" | b"G") => {}
+            _ => return None,
+        }
+    }
+    try_decode_jbig2_bilevel_packed(stream, width, height, interpolate, false)
+}
+
+fn try_decode_jbig2_bilevel_packed(
+    stream: &Stream<'_>,
+    width: u32,
+    height: u32,
+    interpolate: bool,
+    invert_mask: bool,
+) -> Option<PackedBilevel> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let filters = stream.filters();
+    if filters.len() != 1 || filters[0] != Filter::Jbig2Decode {
+        return None;
+    }
+    let dict = stream.dict();
+    let invert_decode = match dict
+        .get::<Array<'_>>(DECODE)
+        .or_else(|| dict.get::<Array<'_>>(D))
+    {
+        None => false,
+        Some(arr) => {
+            let mut vals = arr.iter::<f32>();
+            let d0 = vals.next()?;
+            let d1 = vals.next()?;
+            if vals.next().is_some() {
+                return None;
+            }
+            if d0 == 0.0 && d1 == 1.0 {
+                false
+            } else if d0 == 1.0 && d1 == 0.0 {
+                true
+            } else {
+                return None;
+            }
+        }
+    };
+
+    let params = dict
+        .get::<Dict<'_>>(DECODE_PARMS)
+        .or_else(|| dict.get::<Dict<'_>>(DP))
+        .or_else(|| {
+            dict.get::<Array<'_>>(DECODE_PARMS)
+                .or_else(|| dict.get::<Array<'_>>(DP))
+                .and_then(|a| a.iter::<Dict<'_>>().next())
+        });
+
+    let globals_bytes = params
+        .as_ref()
+        .and_then(|p| p.get::<Stream<'_>>(JBIG2_GLOBALS))
+        .and_then(|g| g.decoded_data().ok());
+    let settings = hayro_jbig2::DecodeSettings::default();
+    let globals = globals_bytes
+        .as_deref()
+        .map(|g| hayro_jbig2::Globals::new(g, &settings))
+        .transpose()
+        .ok()?;
+
+    let raw = stream.raw_data();
+    let page = hayro_jbig2::Page::new_embedded(&raw, globals.as_ref(), &settings).ok()?;
+    let bitmap = page.decode().ok()?;
+    if bitmap.width() != width || bitmap.height() != height {
+        return None;
+    }
+
+    let stride = (width as usize).div_ceil(8);
+    let total_bytes = stride.checked_mul(height as usize)?;
+    let mut data = Vec::with_capacity(total_bytes);
+    // JBIG2 uses bit 1 = black, bit 0 = white; PackedBilevel uses 1 = 255, 0 = 0.
+    // Raster default Decode [0 1] maps black->0, white->255 (invert = 0xFF).
+    // Stencil default Decode [0 1] paints black->255, white->0 (keep = 0x00).
+    let xor_mask: u8 = if invert_decode ^ invert_mask {
+        0x00
+    } else {
+        0xFF
+    };
+    let padding_mask: u8 = !0u8 << ((8 - (width as usize % 8)) % 8);
+
+    for row in bitmap.rows() {
+        let mut rem = stride;
+        for &word in row {
+            let bytes = word.to_be_bytes();
+            let take = rem.min(4);
+            for &b in &bytes[..take] {
+                data.push(b ^ xor_mask);
+            }
+            rem -= take;
+            if rem == 0 {
+                break;
+            }
+        }
+        if let Some(last) = data.last_mut() {
+            *last &= padding_mask;
+        }
+    }
+    if data.len() != total_bytes {
+        return None;
+    }
+
+    Some(PackedBilevel {
+        data,
+        width,
+        height,
+        stride,
+        interpolate,
+        scale_factors: (1.0, 1.0),
+    })
+}
+
+/// Resample a cropped destination rectangle `(x0, y0, x1, y1)` of an 8-bit `Luma`
+/// image using exact `pic-scale` 0.7.16 Hermite weights (vertical-first, then
+/// horizontal), touching only the source columns and rows that contribute to the crop.
+pub(crate) fn resample_luma_hermite_region(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    crop: (u32, u32, u32, u32),
+) -> Option<Vec<u8>> {
+    let (sw, sh, dw, dh) = (
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+    );
+    let (x0, y0, x1, y1) = (
+        crop.0 as usize,
+        crop.1 as usize,
+        crop.2 as usize,
+        crop.3 as usize,
+    );
+    if x0 >= x1 || y0 >= y1 || x1 > dw || y1 > dh || src.len() < sw.checked_mul(sh)? {
+        return None;
+    }
+    let out_w = x1 - x0;
+    let out_h = y1 - y0;
+
+    let h_weights = if sw != dw {
+        Some(HermiteWeights::new(sw, dw, false)?)
+    } else {
+        None
+    };
+    let v_weights = if sh != dh {
+        Some(HermiteWeights::new(sh, dh, false)?)
+    } else {
+        None
+    };
+
+    let mut out = vec![0u8; out_w * out_h];
+
+    let Some(ref vw) = v_weights else {
+        let Some(ref hw) = h_weights else {
+            for (oy, y) in (y0..y1).enumerate() {
+                out[oy * out_w..(oy + 1) * out_w].copy_from_slice(&src[y * sw + x0..y * sw + x1]);
+            }
+            return Some(out);
+        };
+        for (oy, y) in (y0..y1).enumerate() {
+            let src_row = &src[y * sw..(y + 1) * sw];
+            convolve_horiz_u8_row_range(
+                src_row,
+                &mut out[oy * out_w..(oy + 1) * out_w],
+                hw,
+                x0,
+                x1,
+            );
+        }
+        return Some(out);
+    };
+
+    let (sx_lo, sx_hi) = if let Some(ref hw) = h_weights {
+        let first = hw.bounds[x0];
+        let last = hw.bounds[x1 - 1];
+        (first.start, (last.start + last.size).min(sw))
+    } else {
+        (x0, x1)
+    };
+    let sx_span = sx_hi - sx_lo;
+    let mut acc = vec![0i32; sx_span];
+
+    let compute_vert_span = |dy: usize, acc: &mut [i32], dst: &mut [u8]| {
+        let vb = vw.bounds[dy];
+        let w_slice = &vw.weights[dy * vw.kernel_size..dy * vw.kernel_size + vb.size];
+        acc.fill(ROUNDING_CONST);
+        for (j, &w) in w_slice.iter().enumerate() {
+            let wi = i32::from(w);
+            let row = &src[(vb.start + j) * sw + sx_lo..(vb.start + j) * sw + sx_hi];
+            for (a, &p) in acc.iter_mut().zip(row) {
+                *a = a.wrapping_add(i32::from(p).wrapping_mul(wi));
+            }
+        }
+        for (d, &a) in dst.iter_mut().zip(acc.iter()) {
+            *d = (a >> PRECISION).clamp(0, 255) as u8;
+        }
+    };
+
+    if let Some(ref hw) = h_weights {
+        let ks = hw.kernel_size;
+        let h_slice = &hw.weights[x0 * ks..x1 * ks];
+        let mut vert_batch = vec![0u8; sx_span * 4];
+        let mut y_idx = y0;
+        let mut oy = 0usize;
+        while y_idx + 4 <= y1 {
+            for r in 0..4 {
+                compute_vert_span(
+                    y_idx + r,
+                    &mut acc,
+                    &mut vert_batch[r * sx_span..(r + 1) * sx_span],
+                );
+            }
+            let (v0, rest) = vert_batch.split_at(sx_span);
+            let (v1, rest) = rest.split_at(sx_span);
+            let (v2, v3) = rest.split_at(sx_span);
+            let (d0, rest) = out[oy * out_w..(oy + 4) * out_w].split_at_mut(out_w);
+            let (d1, rest) = rest.split_at_mut(out_w);
+            let (d2, d3) = rest.split_at_mut(out_w);
+            for (ox, (bound, w_row)) in hw.bounds[x0..x1]
+                .iter()
+                .zip(h_slice.chunks_exact(ks))
+                .enumerate()
+            {
+                let start = bound.start - sx_lo;
+                let end = start + bound.size;
+                let w_taps = &w_row[..bound.size];
+                let mut a4 = [ROUNDING_CONST; 4];
+                for (((&p0, &p1), (&p2, &p3)), &w) in v0[start..end]
+                    .iter()
+                    .zip(&v1[start..end])
+                    .zip(v2[start..end].iter().zip(&v3[start..end]))
+                    .zip(w_taps)
+                {
+                    let wi = i32::from(w);
+                    a4[0] = a4[0].wrapping_add(i32::from(p0).wrapping_mul(wi));
+                    a4[1] = a4[1].wrapping_add(i32::from(p1).wrapping_mul(wi));
+                    a4[2] = a4[2].wrapping_add(i32::from(p2).wrapping_mul(wi));
+                    a4[3] = a4[3].wrapping_add(i32::from(p3).wrapping_mul(wi));
+                }
+                d0[ox] = (a4[0] >> PRECISION).clamp(0, 255) as u8;
+                d1[ox] = (a4[1] >> PRECISION).clamp(0, 255) as u8;
+                d2[ox] = (a4[2] >> PRECISION).clamp(0, 255) as u8;
+                d3[ox] = (a4[3] >> PRECISION).clamp(0, 255) as u8;
+            }
+            y_idx += 4;
+            oy += 4;
+        }
+        while y_idx < y1 {
+            let v0 = &mut vert_batch[..sx_span];
+            compute_vert_span(y_idx, &mut acc, v0);
+            let dst_row = &mut out[oy * out_w..(oy + 1) * out_w];
+            for ((dst, bound), w_row) in dst_row
+                .iter_mut()
+                .zip(&hw.bounds[x0..x1])
+                .zip(h_slice.chunks_exact(ks))
+            {
+                let start = bound.start - sx_lo;
+                let end = start + bound.size;
+                let mut a = ROUNDING_CONST;
+                for (&p, &w) in v0[start..end].iter().zip(&w_row[..bound.size]) {
+                    a = a.wrapping_add(i32::from(p).wrapping_mul(i32::from(w)));
+                }
+                *dst = (a >> PRECISION).clamp(0, 255) as u8;
+            }
+            y_idx += 1;
+            oy += 1;
+        }
+    } else {
+        for (oy, dy) in (y0..y1).enumerate() {
+            compute_vert_span(dy, &mut acc, &mut out[oy * out_w..(oy + 1) * out_w]);
+        }
+    }
+
+    Some(out)
+}
+
+/// Horizontal Hermite pass on a sub-range `x0..x1` of an interleaved `Rgb8` row
+/// whose pixel 0 corresponds to source column `sx_lo`.
+#[inline]
+fn convolve_horiz_rgb_row_range(
+    src_rgb: &[u8],
+    dst_rgb: &mut [u8],
+    h: &HermiteWeights,
+    x0: usize,
+    x1: usize,
+    sx_lo: usize,
+) {
+    let ks = h.kernel_size;
+    let weights = &h.weights[x0 * ks..x1 * ks];
+    for ((dst_px, bound), w_row) in dst_rgb
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(&h.bounds[x0..x1])
+        .zip(weights.chunks_exact(ks))
+    {
+        let start = (bound.start - sx_lo) * 3;
+        let end = start + bound.size * 3;
+        let mut r = ROUNDING_CONST;
+        let mut g = ROUNDING_CONST;
+        let mut b = ROUNDING_CONST;
+        for (px, &w) in src_rgb[start..end]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(&w_row[..bound.size])
+        {
+            let wi = i32::from(w);
+            r = r.wrapping_add(i32::from(px[0]).wrapping_mul(wi));
+            g = g.wrapping_add(i32::from(px[1]).wrapping_mul(wi));
+            b = b.wrapping_add(i32::from(px[2]).wrapping_mul(wi));
+        }
+        dst_px[0] = (r >> PRECISION).clamp(0, 255) as u8;
+        dst_px[1] = (g >> PRECISION).clamp(0, 255) as u8;
+        dst_px[2] = (b >> PRECISION).clamp(0, 255) as u8;
+    }
+}
+
+/// Resample a cropped destination rectangle `(x0, y0, x1, y1)` of an 8-bit `Rgb`
+/// image using exact `pic-scale` 0.7.16 Hermite weights (vertical-first, then
+/// horizontal), touching only the source columns and rows that contribute to the crop.
+pub(crate) fn resample_rgb_hermite_region(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    crop: (u32, u32, u32, u32),
+) -> Option<Vec<u8>> {
+    let (sw, sh, dw, dh) = (
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+    );
+    let (x0, y0, x1, y1) = (
+        crop.0 as usize,
+        crop.1 as usize,
+        crop.2 as usize,
+        crop.3 as usize,
+    );
+    let src_stride = sw.checked_mul(3)?;
+    if x0 >= x1 || y0 >= y1 || x1 > dw || y1 > dh || src.len() < src_stride.checked_mul(sh)? {
+        return None;
+    }
+    let out_w = x1 - x0;
+    let out_h = y1 - y0;
+    let out_stride = out_w * 3;
+
+    let h_weights = if sw != dw {
+        Some(HermiteWeights::new(sw, dw, false)?)
+    } else {
+        None
+    };
+    let v_weights = if sh != dh {
+        Some(HermiteWeights::new(sh, dh, false)?)
+    } else {
+        None
+    };
+
+    let mut out = vec![0u8; out_stride * out_h];
+
+    let Some(ref vw) = v_weights else {
+        let Some(ref hw) = h_weights else {
+            for (oy, y) in (y0..y1).enumerate() {
+                out[oy * out_stride..(oy + 1) * out_stride]
+                    .copy_from_slice(&src[y * src_stride + x0 * 3..y * src_stride + x1 * 3]);
+            }
+            return Some(out);
+        };
+        for (oy, y) in (y0..y1).enumerate() {
+            let src_row = &src[y * src_stride..(y + 1) * src_stride];
+            convolve_horiz_rgb_row_range(
+                src_row,
+                &mut out[oy * out_stride..(oy + 1) * out_stride],
+                hw,
+                x0,
+                x1,
+                0,
+            );
+        }
+        return Some(out);
+    };
+
+    let (sx_lo, sx_hi) = if let Some(ref hw) = h_weights {
+        let first = hw.bounds[x0];
+        let last = hw.bounds[x1 - 1];
+        (first.start, (last.start + last.size).min(sw))
+    } else {
+        (x0, x1)
+    };
+    let byte_lo = sx_lo * 3;
+    let byte_hi = sx_hi * 3;
+    let byte_span = byte_hi - byte_lo;
+    let mut acc = vec![0i32; byte_span];
+
+    let compute_vert_span = |dy: usize, acc: &mut [i32], dst: &mut [u8]| {
+        let vb = vw.bounds[dy];
+        let w_slice = &vw.weights[dy * vw.kernel_size..dy * vw.kernel_size + vb.size];
+        acc.fill(ROUNDING_CONST);
+        for (j, &w) in w_slice.iter().enumerate() {
+            let wi = i32::from(w);
+            let row =
+                &src[(vb.start + j) * src_stride + byte_lo..(vb.start + j) * src_stride + byte_hi];
+            for (a, &p) in acc.iter_mut().zip(row) {
+                *a = a.wrapping_add(i32::from(p).wrapping_mul(wi));
+            }
+        }
+        for (d, &a) in dst.iter_mut().zip(acc.iter()) {
+            *d = (a >> PRECISION).clamp(0, 255) as u8;
+        }
+    };
+
+    if let Some(ref hw) = h_weights {
+        let mut vert_row = vec![0u8; byte_span];
+        for (oy, dy) in (y0..y1).enumerate() {
+            compute_vert_span(dy, &mut acc, &mut vert_row);
+            convolve_horiz_rgb_row_range(
+                &vert_row,
+                &mut out[oy * out_stride..(oy + 1) * out_stride],
+                hw,
+                x0,
+                x1,
+                sx_lo,
+            );
+        }
+    } else {
+        for (oy, dy) in (y0..y1).enumerate() {
+            compute_vert_span(
+                dy,
+                &mut acc,
+                &mut out[oy * out_stride..(oy + 1) * out_stride],
+            );
+        }
+    }
+
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pic_scale::{ImageSize, ImageStore, ImageStoreMut, ResamplingFunction, Scaler};
+
+    #[test]
+    fn roi_luma_and_rgb_hermite_match_pic_scale_bit_for_bit() {
+        let scaler = Scaler::new(ResamplingFunction::Hermite);
+        let mut seed = 0x51a7_3c1du32;
+        let mut next_u8 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed & 0xFF) as u8
+        };
+
+        for (sw, sh, dw, dh, crop) in [
+            (
+                257u32,
+                311u32,
+                173u32,
+                209u32,
+                (13u32, 17u32, 91u32, 113u32),
+            ),
+            (180, 120, 180, 61, (0, 10, 180, 55)),
+            (180, 120, 77, 120, (5, 0, 70, 120)),
+            (64, 64, 64, 64, (4, 8, 60, 56)),
+        ] {
+            let luma: Vec<u8> = (0..(sw * sh) as usize).map(|_| next_u8()).collect();
+            let mut expected_luma = vec![0u8; (dw * dh) as usize];
+            let plan = scaler
+                .plan_planar_resampling(
+                    ImageSize::new(sw as usize, sh as usize),
+                    ImageSize::new(dw as usize, dh as usize),
+                )
+                .unwrap();
+            plan.resample(
+                &ImageStore::<u8, 1>::from_slice(&luma, sw as usize, sh as usize).unwrap(),
+                &mut ImageStoreMut::<u8, 1>::from_slice(
+                    &mut expected_luma,
+                    dw as usize,
+                    dh as usize,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let got_luma = resample_luma_hermite_region(&luma, sw, sh, dw, dh, crop).unwrap();
+            let (x0, y0, x1, y1) = (
+                crop.0 as usize,
+                crop.1 as usize,
+                crop.2 as usize,
+                crop.3 as usize,
+            );
+            let cw = x1 - x0;
+            for (oy, y) in (y0..y1).enumerate() {
+                assert_eq!(
+                    &got_luma[oy * cw..(oy + 1) * cw],
+                    &expected_luma[y * dw as usize + x0..y * dw as usize + x1],
+                    "luma ROI mismatch ({sw}x{sh}->{dw}x{dh}) row {y}"
+                );
+            }
+
+            let rgb: Vec<u8> = (0..(sw * sh * 3) as usize).map(|_| next_u8()).collect();
+            let mut expected_rgb = vec![0u8; (dw * dh * 3) as usize];
+            let plan = scaler
+                .plan_rgb_resampling(
+                    ImageSize::new(sw as usize, sh as usize),
+                    ImageSize::new(dw as usize, dh as usize),
+                )
+                .unwrap();
+            plan.resample(
+                &ImageStore::<u8, 3>::from_slice(&rgb, sw as usize, sh as usize).unwrap(),
+                &mut ImageStoreMut::<u8, 3>::from_slice(
+                    &mut expected_rgb,
+                    dw as usize,
+                    dh as usize,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let got_rgb = resample_rgb_hermite_region(&rgb, sw, sh, dw, dh, crop).unwrap();
+            for (oy, y) in (y0..y1).enumerate() {
+                assert_eq!(
+                    &got_rgb[oy * cw * 3..(oy + 1) * cw * 3],
+                    &expected_rgb[(y * dw as usize + x0) * 3..(y * dw as usize + x1) * 3],
+                    "rgb ROI mismatch ({sw}x{sh}->{dw}x{dh}) row {y}"
+                );
+            }
+        }
+    }
 }

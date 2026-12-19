@@ -23,7 +23,9 @@ use vello_cpu::{
     TargetInit,
 };
 
-use crate::render::{render_into, RenderCache, RenderSettings as HayroRenderSettings};
+use crate::render::{
+    render_tile_into, RenderCache, RenderSettings as HayroRenderSettings, TileRenderOutput,
+};
 use crate::validate::{invalid_request, too_large};
 
 /// Binary request magic (`EVPT`).
@@ -260,42 +262,55 @@ impl SinglePageSlice {
             glyph_caching: false,
         };
 
-        let ctx = acquire_context(&mut scratch.ctx, w, h);
-        let complete = self.pdf.with_dependent(|pdf, cache| {
-            render_into(
+        let output = self.pdf.with_dependent(|pdf, cache| {
+            render_tile_into(
                 &pdf.pages()[0],
                 cache,
                 &interp_settings,
                 &render_settings,
-                ctx,
+                &mut scratch.ctx,
+                w,
+                h,
+                background,
                 transform,
                 self.drawing.as_ref(),
             )
         });
-        if !complete {
-            scratch.ctx = None;
-            return Err(too_large("Drawing exceeds the tile replay budget"));
-        }
-        ctx.flush();
+        let pixels = match output {
+            TileRenderOutput::Direct(rgba) => rgba,
+            TileRenderOutput::Vello { complete } => {
+                if !complete {
+                    scratch.ctx = None;
+                    return Err(too_large("Drawing exceeds the tile replay budget"));
+                }
+                let ctx = scratch
+                    .ctx
+                    .as_mut()
+                    .expect("vello context initialized for vello output");
+                ctx.flush();
 
-        let mut pixmap = Pixmap::new(w, h);
-        ctx.render_with(
-            &mut pixmap,
-            &mut scratch.resources,
-            rasterizer_settings(background),
-        );
+                let mut pixmap = Pixmap::new(w, h);
+                ctx.render_with(
+                    &mut pixmap,
+                    &mut scratch.resources,
+                    rasterizer_settings(background),
+                );
 
-        // A retained rasterizer can pin a large decoded image across tiles.
-        // Keep the parsed page and font caches in either case.
-        if !self.reuse_context {
-            scratch.ctx = None;
-        }
+                // A retained rasterizer can pin a large decoded image across tiles.
+                // Keep the parsed page and font caches in either case.
+                if !self.reuse_context {
+                    scratch.ctx = None;
+                }
 
-        let alpha_type = match background {
-            TileBackground::Transparent => ImageAlphaType::Alpha,
-            TileBackground::OpaqueWhite => ImageAlphaType::AlphaPremultiplied,
+                let alpha_type = match background {
+                    TileBackground::Transparent => ImageAlphaType::Alpha,
+                    TileBackground::OpaqueWhite => ImageAlphaType::AlphaPremultiplied,
+                };
+                pixmap.take_rgba8(alpha_type)
+            }
         };
-        Ok(pixmap.take_rgba8(alpha_type))
+
+        Ok(pixels)
     }
 
     #[cfg(test)]
@@ -474,7 +489,7 @@ fn read_f64_le(bytes: &[u8], offset: usize) -> f64 {
     ])
 }
 
-fn acquire_context(
+pub(crate) fn acquire_context(
     slot: &mut Option<RenderContext>,
     width: u16,
     height: u16,

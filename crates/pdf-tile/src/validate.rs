@@ -5,8 +5,7 @@ use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
 use hayro_interpret::hayro_syntax::page::{Page, Resources};
 use kurbo::Affine;
-use miniz_oxide::inflate::core::{decompress, DecompressorOxide};
-use miniz_oxide::inflate::TINFLStatus;
+use zlib_rs::{Inflate, InflateFlush, Status};
 
 use crate::{
     MAX_CONTENT_STREAMS, MAX_CONTENT_STREAM_BYTES, MAX_FAX_PIXELS, MAX_FLATE_SCAN_SAMPLES,
@@ -16,7 +15,7 @@ use crate::{
 };
 
 const MIN_ABS_DETERMINANT: f64 = 1e-18;
-const INFLATE_RING_BYTES: usize = 32 * 1024;
+const INFLATE_SCRATCH_BYTES: usize = 64 * 1024;
 
 pub(crate) fn invalid_request(message: impl Into<String>) -> NativeError {
     NativeError::new(NativeErrorCode::InvalidRequest, message)
@@ -72,6 +71,10 @@ struct ResourceBudget {
     max_image_pixels: u64,
     large_flate_scan: Option<ObjectIdentifier>,
     sets_transfer_functions: bool,
+    /// Reused SIMD raw-deflate decompressor and scratch buffer across all Flate
+    /// streams validated for one page.
+    inflater: Option<Inflate>,
+    inflate_scratch: Vec<u8>,
 }
 
 impl ResourceBudget {
@@ -85,6 +88,8 @@ impl ResourceBudget {
             max_image_pixels: 0,
             sets_transfer_functions: false,
             large_flate_scan: None,
+            inflater: None,
+            inflate_scratch: Vec::new(),
         }
     }
 
@@ -176,7 +181,7 @@ pub(crate) fn validate_page_resources(page: &Page<'_>) -> Result<PageResources, 
         budget.visit_node()?;
     }
     validate_resources(page.resources(), 0, &mut budget)?;
-    let drawing = match measure_page_contents(&streams) {
+    let drawing = match measure_page_contents(&streams, &mut budget) {
         Ok(len) => {
             budget.charge_decoded(len)?;
             None
@@ -351,10 +356,14 @@ fn page_content_streams<'a>(page: &Dict<'a>) -> Result<Vec<Stream<'a>>, NativeEr
     }
 }
 
-fn measure_page_contents(streams: &[Stream<'_>]) -> Result<usize, NativeError> {
+fn measure_page_contents(
+    streams: &[Stream<'_>],
+    budget: &mut ResourceBudget,
+) -> Result<usize, NativeError> {
     let mut bytes = 0;
     for stream in streams {
-        bytes += validate_stream_decompression(stream, MAX_CONTENT_STREAM_BYTES - bytes, None)?;
+        bytes +=
+            validate_stream_decompression(stream, MAX_CONTENT_STREAM_BYTES - bytes, false, budget)?;
     }
     Ok(bytes)
 }
@@ -450,7 +459,7 @@ fn scan_xobject_stream(
             } else {
                 MAX_IMAGE_DECODED_BYTES
             };
-            let decoded_len = validate_stream_decompression(stream, limit, Some(budget))?;
+            let decoded_len = validate_stream_decompression(stream, limit, true, budget)?;
             if decoded_len > MAX_IMAGE_DECODED_BYTES {
                 if decoded_len != limit {
                     return Err(too_large(
@@ -475,7 +484,7 @@ fn scan_xobject_stream(
         }
         Some(b"Form") => {
             let decoded_len =
-                validate_stream_decompression(stream, MAX_CONTENT_STREAM_BYTES, None)?;
+                validate_stream_decompression(stream, MAX_CONTENT_STREAM_BYTES, false, budget)?;
             budget.charge_decoded(decoded_len)?;
             if let Some(res) = dict.get::<Dict<'_>>(b"Resources") {
                 validate_resources_dict(&res, depth + 1, budget)?;
@@ -491,7 +500,7 @@ fn scan_xobject_stream(
         }
         _ => {
             let decoded_len =
-                validate_stream_decompression(stream, MAX_CONTENT_STREAM_BYTES, None)?;
+                validate_stream_decompression(stream, MAX_CONTENT_STREAM_BYTES, false, budget)?;
             budget.charge_decoded(decoded_len)?;
         }
     }
@@ -512,8 +521,12 @@ fn scan_patterns(
                     if !budget.enter_stream(&stream)? {
                         continue;
                     }
-                    let decoded_len =
-                        validate_stream_decompression(&stream, MAX_CONTENT_STREAM_BYTES, None)?;
+                    let decoded_len = validate_stream_decompression(
+                        &stream,
+                        MAX_CONTENT_STREAM_BYTES,
+                        false,
+                        budget,
+                    )?;
                     budget.charge_decoded(decoded_len)?;
                     if let Some(res) = stream.dict().get::<Dict<'_>>(b"Resources") {
                         validate_resources_dict(&res, depth + 1, budget)?;
@@ -719,7 +732,7 @@ fn scan_non_image_stream(
     if !budget.enter_stream(stream)? {
         return Ok(());
     }
-    let decoded_len = validate_stream_decompression(stream, max_bytes, None)?;
+    let decoded_len = validate_stream_decompression(stream, max_bytes, false, budget)?;
     budget.charge_decoded(decoded_len)
 }
 
@@ -980,7 +993,8 @@ fn parse_stream_filters<'a>(dict: &Dict<'a>) -> Result<Vec<(StreamFilter, Dict<'
 fn validate_stream_decompression(
     stream: &Stream<'_>,
     max_decoded_bytes: usize,
-    image_budget: Option<&mut ResourceBudget>,
+    is_image: bool,
+    budget: &mut ResourceBudget,
 ) -> Result<usize, NativeError> {
     let dict = stream.dict();
     if matches!(
@@ -1004,7 +1018,7 @@ fn validate_stream_decompression(
                 }
                 expanding = true;
             }
-            StreamFilter::CcittFax if image_budget.is_some() => check_ccitt_params(dict, params)?,
+            StreamFilter::CcittFax if is_image => check_ccitt_params(dict, params)?,
             _ => {}
         }
     }
@@ -1024,7 +1038,7 @@ fn validate_stream_decompression(
                 data = Cow::Owned(decode_ascii85(&data, max_decoded_bytes)?);
             }
             StreamFilter::Flate => {
-                return measure_flate_bounded(&data, max_decoded_bytes);
+                return measure_flate_bounded(&data, max_decoded_bytes, budget);
             }
             StreamFilter::RunLength => {
                 return measure_run_length_bounded(&data, max_decoded_bytes);
@@ -1034,7 +1048,7 @@ fn validate_stream_decompression(
                 return measure_lzw_bounded(&data, early_change, max_decoded_bytes);
             }
             StreamFilter::Jbig2 => {
-                if let Some(budget) = image_budget {
+                if is_image {
                     if let Some(globals) = params.get::<Stream<'_>>(b"JBIG2Globals") {
                         scan_non_image_stream(&globals, MAX_CONTENT_STREAM_BYTES, budget)?;
                     }
@@ -1105,16 +1119,32 @@ fn zlib_body(data: &[u8]) -> Option<&[u8]> {
     }
 }
 
-fn measure_flate_bounded(data: &[u8], max_bytes: usize) -> Result<usize, NativeError> {
+fn measure_flate_bounded(
+    data: &[u8],
+    max_bytes: usize,
+    budget: &mut ResourceBudget,
+) -> Result<usize, NativeError> {
     let mut input = zlib_body(data).unwrap_or(data);
-    let mut decompressor = Box::<DecompressorOxide>::default();
-    let mut ring = vec![0u8; INFLATE_RING_BYTES];
-    let mut out_pos = 0usize;
+    let inflater = match budget.inflater.as_mut() {
+        Some(inflater) => {
+            inflater.reset(false);
+            inflater
+        }
+        None => budget.inflater.insert(Inflate::new(false, 15)),
+    };
+    if budget.inflate_scratch.len() < INFLATE_SCRATCH_BYTES {
+        budget.inflate_scratch.resize(INFLATE_SCRATCH_BYTES, 0);
+    }
+    let scratch = &mut budget.inflate_scratch[..INFLATE_SCRATCH_BYTES];
     let mut total_out = 0usize;
+    let mut done = false;
 
     loop {
-        let (status, consumed, produced) =
-            decompress(&mut decompressor, input, &mut ring, out_pos, 0);
+        let before_in = inflater.total_in();
+        let before_out = inflater.total_out();
+        let res = inflater.decompress(input, scratch, InflateFlush::NoFlush);
+        let consumed = (inflater.total_in() - before_in) as usize;
+        let produced = (inflater.total_out() - before_out) as usize;
         total_out = total_out.saturating_add(produced);
         if total_out > max_bytes {
             return Err(too_large(format!(
@@ -1122,14 +1152,28 @@ fn measure_flate_bounded(data: &[u8], max_bytes: usize) -> Result<usize, NativeE
             )));
         }
         input = input.get(consumed..).unwrap_or_default();
-        out_pos = (out_pos + produced) & (INFLATE_RING_BYTES - 1);
 
-        if status != TINFLStatus::HasMoreOutput || (consumed == 0 && produced == 0) {
-            if total_out > MAX_IMAGE_DECODED_BYTES && status != TINFLStatus::Done {
-                return Err(too_large("Incomplete high-resolution Flate scan"));
+        match res {
+            Ok(Status::StreamEnd) => {
+                done = true;
+                break;
             }
-            break;
+            Ok(Status::Ok) => {
+                if consumed == 0 && produced == 0 {
+                    break;
+                }
+            }
+            Ok(Status::BufError) => {
+                if produced == 0 {
+                    break;
+                }
+            }
+            Err(_) => break,
         }
+    }
+
+    if total_out > MAX_IMAGE_DECODED_BYTES && !done {
+        return Err(too_large("Incomplete high-resolution Flate scan"));
     }
 
     Ok(total_out)

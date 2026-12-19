@@ -185,7 +185,7 @@ fn scan_tiles_reuse_one_decode_and_one_resample_per_zoom() {
 
     // Downscaled: 960 px drawn into 139 px, so hayro resamples before drawing.
     // The first tile decodes and draws the pixmap; the rest reuse the pixmap,
-    // which replaces the decoded pixels.
+    // while keeping the decoded pixels warm within the budget for later zooms.
     assert_tiles_match_stock(
         &mut slice,
         &pdf,
@@ -194,9 +194,12 @@ fn scan_tiles_reuse_one_decode_and_one_resample_per_zoom() {
         (3, 3),
         TileBackground::OpaqueWhite,
     );
-    assert_eq!(slice.image_cache_stats(), (139 * 185 * 4, 0, 1));
+    assert_eq!(
+        slice.image_cache_stats(),
+        (width * height + 139 * 185 * 4, 1, 1)
+    );
 
-    // Another zoom decodes once more and keeps both pixmaps.
+    // Another zoom reuses the retained decoded pixels without re-decoding.
     assert_tiles_match_stock(
         &mut slice,
         &pdf,
@@ -207,7 +210,7 @@ fn scan_tiles_reuse_one_decode_and_one_resample_per_zoom() {
     );
     assert_eq!(
         slice.image_cache_stats(),
-        ((139 * 185 + width * height) * 4, 0, 2)
+        (width * height + (139 * 185 + width * height) * 4, 1, 2)
     );
 }
 
@@ -336,7 +339,7 @@ fn draw_dependent_decodes_are_not_reused() {
     let (_, decoded, drawn) = slice.image_cache_stats();
     assert_eq!(
         (decoded, drawn),
-        (0, 1),
+        (1, 1),
         "only the device-space image is reused"
     );
 }
@@ -493,7 +496,8 @@ fn stencil_mask_tiles_reuse_cached_pixmap_and_match_stock_with_invisible_ocr() {
     );
     let mut slice = SinglePageSlice::open(pdf.clone()).unwrap();
 
-    // Downscaled multi-tile grid caches the drawn stencil pixmap across tiles.
+    // Downscaled multi-tile grid caches the drawn stencil pixmap across tiles
+    // while retaining the decoded stencil within the budget for later zooms.
     assert_tiles_match_stock(
         &mut slice,
         &pdf,
@@ -503,10 +507,10 @@ fn stencil_mask_tiles_reuse_cached_pixmap_and_match_stock_with_invisible_ocr() {
         TileBackground::OpaqueWhite,
     );
     let (bytes, decoded, drawn) = slice.image_cache_stats();
-    assert_eq!((decoded, drawn), (0, 1));
+    assert_eq!((decoded, drawn), (1, 1));
     assert!(bytes > 0);
 
-    // Upscaled multi-tile grid caches a second drawn pixmap and still matches stock.
+    // Upscaled multi-tile grid reuses the retained stencil and matches stock.
     assert_tiles_match_stock(
         &mut slice,
         &pdf,
@@ -516,5 +520,108 @@ fn stencil_mask_tiles_reuse_cached_pixmap_and_match_stock_with_invisible_ocr() {
         TileBackground::Transparent,
     );
     let (_, decoded2, drawn2) = slice.image_cache_stats();
-    assert_eq!((decoded2, drawn2), (0, 2));
+    assert_eq!((decoded2, drawn2), (1, 2));
+}
+
+#[test]
+fn decoded_retention_respects_tight_budget_and_releases_on_close() {
+    let (width, height) = (240, 320);
+    let bitmap = bilevel_text_bitmap(width, height);
+    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&bitmap, 6);
+    let media = (120.0, 160.0);
+    let pdf = page_pdf(
+        vec![stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode"
+            ),
+            &compressed,
+        )],
+        media,
+        "/XObject << /Im 1 0 R >>",
+        "q 120 0 0 160 0 0 cm /Im Do Q",
+    );
+
+    // Budget holds the drawn downscale (120*160*4 = 76,800 B) OR the decoded
+    // plane (240*320 = 76,800 B), but NOT both simultaneously (153,600 B > 100,000 B).
+    let mut slice = SinglePageSlice::open(pdf.clone()).unwrap();
+    slice.set_image_budget(100_000);
+    assert_tiles_match_stock(
+        &mut slice,
+        &pdf,
+        media,
+        1.0,
+        (2, 2),
+        TileBackground::OpaqueWhite,
+    );
+    let (bytes, decoded, drawn) = slice.image_cache_stats();
+    assert!(
+        bytes <= 100_000,
+        "retained bytes {bytes} exceeded tight budget"
+    );
+    assert_eq!((decoded, drawn), (0, 1));
+
+    // TileSession::close drops the slice and frees all retained state cleanly
+    // across repeated open/render/close cycles (G09 invariant).
+    let mut session = TileSession::new();
+    for _ in 0..10 {
+        let mut open = b"EVPT".to_vec();
+        open.extend_from_slice(&1u32.to_le_bytes());
+        open.extend_from_slice(&1u32.to_le_bytes());
+        open.extend_from_slice(&pdf);
+        session.handle_request(&open).unwrap();
+        assert!(session.is_open());
+        let mut render = b"EVPT".to_vec();
+        render.extend_from_slice(&1u32.to_le_bytes());
+        render.extend_from_slice(&2u32.to_le_bytes());
+        for value in [120u32, 160, 1] {
+            render.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [1.0f64, 0.0, 0.0, -1.0, 0.0, 160.0] {
+            render.extend_from_slice(&value.to_le_bytes());
+        }
+        let tile = session.handle_request(&render).unwrap();
+        assert_eq!(tile.len(), 120 * 160 * 4);
+        session.close();
+        assert!(!session.is_open());
+    }
+}
+
+#[test]
+fn jpx_nearby_scales_share_single_decoded_entry_and_match_stock() {
+    let mask = include_bytes!("../tests/fixtures/checkerboard-mask.jp2");
+    let pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 128 /Height 128 /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /JPXDecode",
+            mask,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    let mut slice = SinglePageSlice::open(pdf.clone()).unwrap();
+    // 0.25 -> target 32x32 (skip=2), 0.26 -> target 34x34 (128/34=3 -> ilog2=1),
+    // 0.24 -> target 31x31 (128/31=4 -> ilog2=2, shares decoded entry with 0.25!).
+    for zoom in [0.25f64, 0.24f64, 0.23f64] {
+        let w = (128.0 * zoom).ceil() as u32;
+        let matrix = [zoom, 0.0, 0.0, -zoom, 0.0, 128.0 * zoom];
+        let ours = slice
+            .render_tile(w, w, TileBackground::OpaqueWhite, matrix)
+            .unwrap();
+        let stock = stock_render(
+            &pdf,
+            w as u16,
+            w as u16,
+            TileBackground::OpaqueWhite,
+            matrix,
+        );
+        assert_eq!(ours, stock, "JPX zoom {zoom} diverged from stock hayro");
+    }
+    let (_, decoded, drawn) = slice.image_cache_stats();
+    assert_eq!(
+        decoded, 1,
+        "all 3 nearby scales in skip=2 must share 1 decoded entry"
+    );
+    // 0.25 matches the 32x32 skip=2 decode 1:1 and renders directly from
+    // `decoded` without an intermediate `drawn` pixmap; 0.24 and 0.23 downscale.
+    assert_eq!(drawn, 2);
 }
