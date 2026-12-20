@@ -122,22 +122,43 @@ pub(super) fn outline_fill_run_misses_target(
         return false;
     }
     let hint = global.hinting && glyph_run.writing_mode() == WritingMode::Horizontal;
+    let mut cache_ref = global.outline_cache.borrow();
     for glyph in glyph_run.glyphs() {
         let Glyph::Outline(outline) = &**glyph else {
             return false;
         };
-        let id = outline.identifier().glyph_key();
-        let (cached, transform, _) = fill_outline_at(
-            global,
-            outline,
-            id,
-            props.transform * glyph.transform(),
-            hint,
-        );
-        if !cached.path.elements().is_empty() && !rect_misses_target(transform, cached.cbox, target)
+        let id = glyph
+            .outline_glyph_key()
+            .unwrap_or_else(|| outline.identifier().glyph_key());
+        let transform = props.transform * glyph.transform();
+        let [a, b, c, d, e, f] = transform.as_coeffs();
+        let ppem = d.abs() * 1000.0;
+        let use_hint = hint && b == 0.0 && (MIN_HINTING_PPEM..=MAX_HINTING_PPEM).contains(&ppem);
+        let key = if use_hint {
+            (id, (ppem as f32).to_bits())
+        } else {
+            (id, 0u32)
+        };
+        if let Some(entry) = cache_ref.get(&key) {
+            let (cached, final_transform) = match entry {
+                OutlineCacheEntry::Hinted(o) => (o, Affine::new([a, b, c, d, e, f.round()])),
+                OutlineCacheEntry::Unhinted(o) => (o, transform),
+            };
+            if !cached.path.elements().is_empty()
+                && !rect_misses_target(final_transform, cached.cbox, target)
+            {
+                return false;
+            }
+            continue;
+        }
+        drop(cache_ref);
+        let (cached, final_transform, _) = fill_outline_at(global, outline, id, transform, hint);
+        if !cached.path.elements().is_empty()
+            && !rect_misses_target(final_transform, cached.cbox, target)
         {
             return false;
         }
+        cache_ref = global.outline_cache.borrow();
     }
     true
 }
@@ -315,30 +336,79 @@ impl Renderer<'_> {
                 if !use_cache {
                     self.ctx.set_paint(color);
                 }
+                let mut cache_ref = self.global.outline_cache.borrow();
                 for glyph in glyph_run.glyphs() {
                     let Glyph::Outline(outline) = &**glyph else {
                         continue;
                     };
 
-                    let id = outline.identifier().glyph_key();
-                    let (cached, transform, hinted) =
-                        self.fill_outline(outline, id, props.transform * glyph.transform(), hint);
+                    let id = glyph
+                        .outline_glyph_key()
+                        .unwrap_or_else(|| outline.identifier().glyph_key());
+                    let raw_transform = props.transform * glyph.transform();
+                    let [a, b, c, d, e, f] = raw_transform.as_coeffs();
+                    let ppem = d.abs() * 1000.0;
+                    let use_hint =
+                        hint && b == 0.0 && (MIN_HINTING_PPEM..=MAX_HINTING_PPEM).contains(&ppem);
+                    let key = if use_hint {
+                        (id, (ppem as f32).to_bits())
+                    } else {
+                        (id, 0u32)
+                    };
 
-                    if cached.path.elements().is_empty()
-                        || rect_misses_target(transform, cached.cbox, target)
-                    {
+                    if let Some(entry) = cache_ref.get(&key) {
+                        let (cached, transform, hinted) = match entry {
+                            OutlineCacheEntry::Hinted(o) => {
+                                (o, Affine::new([a, b, c, d, e, f.round()]), true)
+                            }
+                            OutlineCacheEntry::Unhinted(o) => (o, raw_transform, false),
+                        };
+                        if cached.path.elements().is_empty()
+                            || rect_misses_target(transform, cached.cbox, target)
+                        {
+                            continue;
+                        }
+                        if !use_cache {
+                            self.ctx.set_transform(transform);
+                            self.ctx.fill_path(&cached.path);
+                        } else {
+                            let cached = cached.clone();
+                            drop(cache_ref);
+                            if !self.fill_cached_glyph(id, hinted, &cached.path, transform, color) {
+                                self.ctx.set_paint(color);
+                                self.ctx.set_transform(transform);
+                                self.ctx.fill_path(&cached.path);
+                            }
+                            cache_ref = self.global.outline_cache.borrow();
+                        }
                         continue;
                     }
 
-                    if !use_cache {
-                        self.ctx.set_transform(transform);
-                        self.ctx.fill_path(&cached.path);
-                    } else if !self.fill_cached_glyph(id, hinted, &cached.path, transform, color) {
-                        self.ctx.set_paint(color);
-                        self.ctx.set_transform(transform);
-                        self.ctx.fill_path(&cached.path);
+                    drop(cache_ref);
+                    let (cached, transform, hinted) =
+                        self.fill_outline(outline, id, raw_transform, hint);
+
+                    if !cached.path.elements().is_empty()
+                        && !rect_misses_target(transform, cached.cbox, target)
+                    {
+                        if !use_cache {
+                            self.ctx.set_transform(transform);
+                            self.ctx.fill_path(&cached.path);
+                        } else if !self.fill_cached_glyph(
+                            id,
+                            hinted,
+                            &cached.path,
+                            transform,
+                            color,
+                        ) {
+                            self.ctx.set_paint(color);
+                            self.ctx.set_transform(transform);
+                            self.ctx.fill_path(&cached.path);
+                        }
                     }
+                    cache_ref = self.global.outline_cache.borrow();
                 }
+                drop(cache_ref);
                 self.finish_run(clip_path);
             }
             Paint::Pattern(_) => {

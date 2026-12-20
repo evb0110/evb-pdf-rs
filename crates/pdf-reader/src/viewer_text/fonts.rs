@@ -1,7 +1,7 @@
 //! Font metrics, simple encodings (via `lopdf` built-in tables + AGL + Symbol),
 //! `/ToUnicode` CMap loading, and style inference for `viewer_text`.
 
-use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -15,7 +15,7 @@ use super::cjk_cmap::{
     is_predefined_cjk_encoding_name, is_standard_latin_cid_override_name,
     parse_cid_system_info_collection, AdobeCjkCollection,
 };
-use super::cmap::{parse_to_unicode_cmap, ToUnicodeCMap};
+use super::cmap::{parse_to_unicode_cmap, DecodedText, ToUnicodeCMap};
 use super::pdf_helpers::{
     read_and_decode_stream, resolve_array, resolve_dict, resolve_name, resolve_number,
     resolve_object, Matrix2D,
@@ -536,20 +536,28 @@ enum SimpleCodeTable {
 }
 
 impl SimpleCodeTable {
-    fn decode(&self, code: u8) -> Option<Cow<'_, str>> {
+    #[inline]
+    fn decode_inline(&self, code: u8) -> Option<DecodedText<'_>> {
         match self {
             Self::None => None,
             Self::PrintableAscii => (0x20..=0x7E)
                 .contains(&code)
-                .then(|| Cow::Owned(char::from(code).to_string())),
-            Self::Base(base) => base.decode_byte(code).map(|c| Cow::Owned(c.to_string())),
+                .then_some(DecodedText::Inline([code, 0, 0, 0], 1)),
+            Self::Base(base) => base.decode_byte(code).map(DecodedText::from_char),
             Self::Custom { base, differences } => {
                 if let Some(mapped) = differences.get(&code) {
-                    return mapped.as_deref().map(Cow::Borrowed);
+                    return mapped.as_deref().map(DecodedText::Borrowed);
                 }
                 base.and_then(|b| b.decode_byte(code))
-                    .map(|c| Cow::Owned(c.to_string()))
+                    .map(DecodedText::from_char)
             }
+        }
+    }
+
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Custom { differences, .. } => differences.len() * 40,
+            _ => 0,
         }
     }
 }
@@ -621,13 +629,6 @@ enum ResolvedFontMetrics {
     Type3(Type3FontMetrics),
 }
 
-pub(super) struct DecodedGlyph {
-    pub code: u32,
-    pub advance: f64,
-    pub text: Option<String>,
-    pub from_encoding: bool,
-}
-
 pub(super) struct ResolvedFont {
     pub(super) style_name: String,
     pub(super) base_name: String,
@@ -684,56 +685,156 @@ impl ResolvedFont {
         }
     }
 
-    /// Decodes a raw PDF show-string into measured glyphs,
-    /// reusing `FontMetrics::{glyphs, width}` (or `Type0CMapFont::decode_glyphs`
-    /// for vertical / embedded-CMap / predefined-CJK `Type0` fonts) and enforcing
-    /// the page glyph budget. When `omit_unmapped` is `true`, reliably measurable
-    /// glyphs without a Unicode mapping yield `text: None` instead of declining.
-    pub(super) fn decode_codes(
+    #[inline]
+    fn decode_code_text(
+        &self,
+        code: u32,
+        cid: u16,
+        omit_unmapped: bool,
+    ) -> Result<(Option<DecodedText<'_>>, bool), Decline> {
+        let mut from_encoding = false;
+        let text = match &self.unicode {
+            FontUnicode::ActualTextOnly if !omit_unmapped => {
+                return Err(Decline::UnsupportedEncoding)
+            }
+            FontUnicode::ActualTextOnly => None,
+            FontUnicode::Simple {
+                encoding,
+                to_unicode,
+            } => {
+                let mut fallback = || {
+                    from_encoding = true;
+                    u8::try_from(code)
+                        .ok()
+                        .and_then(|b| encoding.decode_inline(b))
+                };
+                match to_unicode {
+                    Some(cmap) => cmap.lookup_decoded_or_else(code, fallback),
+                    None => fallback(),
+                }
+            }
+            FontUnicode::Type0ToUnicode { to_unicode } => {
+                to_unicode.lookup_decoded_or_else(code, || None)
+            }
+            FontUnicode::Type0CidUcs2 { collection } => {
+                collection.lookup_unicode(cid).map(DecodedText::Owned)
+            }
+        };
+        if text.is_none() && !omit_unmapped {
+            return Err(Decline::UnmappedCharacterCode);
+        }
+        Ok((text, from_encoding))
+    }
+
+    /// Streams decoded glyphs without intermediate `Vec` or per-glyph `String`
+    /// allocations, enforcing exact glyph-budget and unmapped-code rules.
+    pub(super) fn for_each_decoded_glyph(
         &self,
         bytes: &[u8],
         glyphs_left: &mut usize,
         omit_unmapped: bool,
-    ) -> Result<Vec<DecodedGlyph>, Decline> {
-        let measured = self.measure_glyphs(bytes, glyphs_left)?;
-        let mut out = Vec::with_capacity(measured.len());
-        for (code, cid, advance) in measured {
-            let mut from_encoding = false;
-            let text = match &self.unicode {
-                FontUnicode::ActualTextOnly if !omit_unmapped => {
-                    return Err(Decline::UnsupportedEncoding)
-                }
-                FontUnicode::ActualTextOnly => None,
-                FontUnicode::Simple {
-                    encoding,
-                    to_unicode,
-                } => {
-                    let mut fallback = || {
-                        from_encoding = true;
-                        u8::try_from(code).ok().and_then(|b| encoding.decode(b))
-                    };
-                    match to_unicode {
-                        Some(cmap) => cmap.lookup_or_else(code, fallback),
-                        None => fallback(),
+        mut visit: impl FnMut(bool, u32, f64, Option<DecodedText<'_>>, bool) -> Result<(), Decline>,
+    ) -> Result<(), Decline> {
+        match &self.metrics {
+            ResolvedFontMetrics::Standard(FontMetrics::Simple(widths)) => {
+                let count = bytes.len();
+                *glyphs_left = glyphs_left
+                    .checked_sub(count)
+                    .ok_or(Decline::BudgetExceeded)?;
+                // Pre-validate all widths match `measure_glyphs` error precedence
+                // before emitting any glyphs.
+                for &b in bytes {
+                    let w = widths
+                        .width(u16::from(b))
+                        .map_err(|_| Decline::UnsupportedFontMetrics)?;
+                    if !w.is_finite() {
+                        return Err(Decline::UnsupportedFontMetrics);
                     }
-                    .map(Cow::into_owned)
                 }
-                FontUnicode::Type0ToUnicode { to_unicode } => {
-                    to_unicode.lookup(code).map(Cow::into_owned)
+                for (i, &b) in bytes.iter().enumerate() {
+                    let code = u32::from(b);
+                    let advance = widths
+                        .width(u16::from(b))
+                        .map_err(|_| Decline::UnsupportedFontMetrics)?;
+                    let (text, from_encoding) =
+                        self.decode_code_text(code, u16::from(b), omit_unmapped)?;
+                    visit(i + 1 == count, code, advance, text, from_encoding)?;
                 }
-                FontUnicode::Type0CidUcs2 { collection } => collection.lookup_unicode(cid),
-            };
-            if text.is_none() && !omit_unmapped {
-                return Err(Decline::UnmappedCharacterCode);
+                Ok(())
             }
-            out.push(DecodedGlyph {
-                code,
-                advance,
-                text,
-                from_encoding,
-            });
+            ResolvedFontMetrics::Standard(FontMetrics::IdentityH {
+                default_width,
+                widths,
+            }) => {
+                if !bytes.len().is_multiple_of(2) {
+                    return Err(Decline::MalformedOperator);
+                }
+                let count = bytes.len() / 2;
+                *glyphs_left = glyphs_left
+                    .checked_sub(count)
+                    .ok_or(Decline::BudgetExceeded)?;
+                for pair in bytes.chunks_exact(2) {
+                    let cid = u16::from_be_bytes([pair[0], pair[1]]);
+                    let w = widths.get(&cid).copied().unwrap_or(*default_width);
+                    if !w.is_finite() {
+                        return Err(Decline::UnsupportedFontMetrics);
+                    }
+                }
+                for (i, pair) in bytes.chunks_exact(2).enumerate() {
+                    let cid = u16::from_be_bytes([pair[0], pair[1]]);
+                    let code = u32::from(cid);
+                    let advance = widths.get(&cid).copied().unwrap_or(*default_width);
+                    let (text, from_encoding) = self.decode_code_text(code, cid, omit_unmapped)?;
+                    visit(i + 1 == count, code, advance, text, from_encoding)?;
+                }
+                Ok(())
+            }
+            ResolvedFontMetrics::Type3(metrics) => {
+                let count = bytes.len();
+                *glyphs_left = glyphs_left
+                    .checked_sub(count)
+                    .ok_or(Decline::BudgetExceeded)?;
+                for (i, &b) in bytes.iter().enumerate() {
+                    let code = u32::from(b);
+                    let advance = metrics.width(b);
+                    let (text, from_encoding) =
+                        self.decode_code_text(code, u16::from(b), omit_unmapped)?;
+                    visit(i + 1 == count, code, advance, text, from_encoding)?;
+                }
+                Ok(())
+            }
+            ResolvedFontMetrics::Type0CMap(cmap_font) => {
+                let measured = cmap_font.decode_glyphs(bytes, glyphs_left)?;
+                let count = measured.len();
+                for (i, (code, cid, advance)) in measured.into_iter().enumerate() {
+                    let (text, from_encoding) = self.decode_code_text(code, cid, omit_unmapped)?;
+                    visit(i + 1 == count, code, advance, text, from_encoding)?;
+                }
+                Ok(())
+            }
         }
-        Ok(out)
+    }
+
+    pub(super) fn approx_bytes(&self) -> usize {
+        let metrics_bytes = match &self.metrics {
+            ResolvedFontMetrics::Standard(FontMetrics::Simple(_)) => 2048,
+            ResolvedFontMetrics::Standard(FontMetrics::IdentityH { widths, .. }) => {
+                widths.len() * 24 + 256
+            }
+            ResolvedFontMetrics::Type0CMap(_) => 32 * 1024,
+            ResolvedFontMetrics::Type3(m) => m.widths.len() * 8 + 256,
+        };
+        let unicode_bytes = match &self.unicode {
+            FontUnicode::ActualTextOnly | FontUnicode::Type0CidUcs2 { .. } => 0,
+            FontUnicode::Simple {
+                encoding,
+                to_unicode,
+            } => {
+                encoding.approx_bytes() + to_unicode.as_ref().map_or(0, ToUnicodeCMap::approx_bytes)
+            }
+            FontUnicode::Type0ToUnicode { to_unicode } => to_unicode.approx_bytes(),
+        };
+        metrics_bytes + unicode_bytes + 512
     }
 
     /// Measures glyph advances only (used inside `/ActualText` where Unicode comes
@@ -789,8 +890,68 @@ impl ResolvedFont {
     }
 }
 
+const MAX_SESSION_CACHED_TEXT_FONTS: usize = 64;
+const MAX_SESSION_TEXT_FONT_BYTES: usize = 2 * 1024 * 1024;
+
+struct SessionFontEntry {
+    font: Rc<ResolvedFont>,
+    cmap_bytes: usize,
+    font_program_bytes: usize,
+    /// True only when the indirect reference resolved directly to its target
+    /// dictionary without alias indirection.
+    is_direct: bool,
+}
+
+/// Bounded session-scoped cache of parsed `ResolvedFont` objects keyed by
+/// indirect font `ObjectId`, reused across pages of an immutable PDF source.
+#[derive(Default)]
+pub(crate) struct SessionTextFontCache {
+    entries: HashMap<ObjectId, SessionFontEntry>,
+    total_bytes: usize,
+}
+
+impl SessionTextFontCache {
+    pub(crate) fn contains_direct(&self, id: ObjectId) -> bool {
+        self.entries.get(&id).is_some_and(|e| e.is_direct)
+    }
+
+    fn get(&self, id: ObjectId) -> Option<&SessionFontEntry> {
+        self.entries.get(&id)
+    }
+
+    fn insert(
+        &mut self,
+        id: ObjectId,
+        font: Rc<ResolvedFont>,
+        cmap_bytes: usize,
+        font_program_bytes: usize,
+        is_direct: bool,
+    ) {
+        if self.entries.contains_key(&id) || self.entries.len() >= MAX_SESSION_CACHED_TEXT_FONTS {
+            return;
+        }
+        let approx_bytes = font.approx_bytes();
+        if self.total_bytes.saturating_add(approx_bytes) > MAX_SESSION_TEXT_FONT_BYTES {
+            return;
+        }
+        self.total_bytes += approx_bytes;
+        self.entries.insert(
+            id,
+            SessionFontEntry {
+                font,
+                cmap_bytes,
+                font_program_bytes,
+                is_direct,
+            },
+        );
+    }
+}
+
+pub(crate) type SharedTextFontCache = Rc<RefCell<SessionTextFontCache>>;
+
 pub(super) struct FontCache {
     by_id: HashMap<ObjectId, Rc<ResolvedFont>>,
+    session: Option<SharedTextFontCache>,
     inline_count: usize,
     remaining_cmap_bytes: usize,
     remaining_font_program_bytes: usize,
@@ -798,9 +959,14 @@ pub(super) struct FontCache {
 }
 
 impl FontCache {
-    pub(super) fn new(max_total_cmap_bytes: usize, allow_unmapped_fonts: bool) -> Self {
+    pub(super) fn new(
+        max_total_cmap_bytes: usize,
+        allow_unmapped_fonts: bool,
+        session: Option<SharedTextFontCache>,
+    ) -> Self {
         Self {
             by_id: HashMap::new(),
+            session,
             inline_count: 0,
             remaining_cmap_bytes: max_total_cmap_bytes,
             remaining_font_program_bytes: MAX_TOTAL_FONT_PROGRAM_BYTES,
@@ -813,6 +979,41 @@ impl FontCache {
         pdf: &SourcePdf<S>,
         font_obj: &Object,
     ) -> Result<Rc<ResolvedFont>, Decline> {
+        let raw_ref_id = match font_obj {
+            Object::Reference(id) => Some(*id),
+            _ => None,
+        };
+        if let Some(id) = raw_ref_id {
+            if let Some(cached) = self.by_id.get(&id) {
+                return Ok(Rc::clone(cached));
+            }
+            if let Some(session_hit) = self.session.as_ref().and_then(|s| {
+                s.borrow()
+                    .get(id)
+                    .filter(|e| e.is_direct)
+                    .map(|e| (Rc::clone(&e.font), e.cmap_bytes, e.font_program_bytes))
+            }) {
+                if self.by_id.len() + self.inline_count >= MAX_FONTS {
+                    return Err(Decline::BudgetExceeded);
+                }
+                let (resolved, cmap_bytes, font_program_bytes) = session_hit;
+                self.remaining_cmap_bytes = self
+                    .remaining_cmap_bytes
+                    .checked_sub(cmap_bytes)
+                    .ok_or(Decline::BudgetExceeded)?;
+                self.remaining_font_program_bytes = self
+                    .remaining_font_program_bytes
+                    .checked_sub(font_program_bytes)
+                    .ok_or(Decline::BudgetExceeded)?;
+                if !self.allow_unmapped_fonts
+                    && matches!(resolved.unicode, FontUnicode::ActualTextOnly)
+                {
+                    return Err(Decline::UnsupportedEncoding);
+                }
+                self.by_id.insert(id, Rc::clone(&resolved));
+                return Ok(resolved);
+            }
+        }
         let (obj_id, _) =
             resolve_object(&pdf.document, font_obj).ok_or(Decline::UnsupportedFont)?;
         if let Some(cached) = obj_id.and_then(|id| self.by_id.get(&id)) {
@@ -821,6 +1022,30 @@ impl FontCache {
         if self.by_id.len() + self.inline_count >= MAX_FONTS {
             return Err(Decline::BudgetExceeded);
         }
+        if let Some(id) = obj_id {
+            if let Some(session_hit) = self.session.as_ref().and_then(|s| {
+                s.borrow()
+                    .get(id)
+                    .map(|e| (Rc::clone(&e.font), e.cmap_bytes, e.font_program_bytes))
+            }) {
+                let (resolved, cmap_bytes, font_program_bytes) = session_hit;
+                self.remaining_cmap_bytes = self
+                    .remaining_cmap_bytes
+                    .checked_sub(cmap_bytes)
+                    .ok_or(Decline::BudgetExceeded)?;
+                self.remaining_font_program_bytes = self
+                    .remaining_font_program_bytes
+                    .checked_sub(font_program_bytes)
+                    .ok_or(Decline::BudgetExceeded)?;
+                if !self.allow_unmapped_fonts
+                    && matches!(resolved.unicode, FontUnicode::ActualTextOnly)
+                {
+                    return Err(Decline::UnsupportedEncoding);
+                }
+                self.by_id.insert(id, Rc::clone(&resolved));
+                return Ok(resolved);
+            }
+        }
         let style_name = match obj_id {
             Some((number, generation)) => format!("f_{number}_{generation}"),
             None => {
@@ -828,6 +1053,8 @@ impl FontCache {
                 format!("f_inline_{}", self.inline_count)
             }
         };
+        let cmap_before = self.remaining_cmap_bytes;
+        let prog_before = self.remaining_font_program_bytes;
         let resolved = resolve_font_uncached(
             pdf,
             font_obj,
@@ -835,6 +1062,19 @@ impl FontCache {
             &mut self.remaining_cmap_bytes,
             &mut self.remaining_font_program_bytes,
         )?;
+        let cmap_used = cmap_before - self.remaining_cmap_bytes;
+        let prog_used = prog_before - self.remaining_font_program_bytes;
+        if let Some(id) = obj_id {
+            if let Some(session) = self.session.as_ref() {
+                session.borrow_mut().insert(
+                    id,
+                    Rc::clone(&resolved),
+                    cmap_used,
+                    prog_used,
+                    raw_ref_id == Some(id),
+                );
+            }
+        }
         if !self.allow_unmapped_fonts && matches!(resolved.unicode, FontUnicode::ActualTextOnly) {
             return Err(Decline::UnsupportedEncoding);
         }

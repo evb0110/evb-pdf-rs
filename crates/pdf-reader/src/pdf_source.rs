@@ -4273,28 +4273,52 @@ impl<'a> Cursor<'a> {
             b"false" => return Ok(Object::Boolean(false)),
             _ => {}
         }
-        let text = std::str::from_utf8(token).map_err(|_| Invalid)?;
-        let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-        if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            if let Ok(value) = text.parse::<i64>() {
-                if digits.len() == text.len() {
+        let (&first, rest) = token.split_first().ok_or(Invalid)?;
+        let (signed, digits) = if first == b'+' || first == b'-' {
+            (true, rest)
+        } else {
+            (false, token)
+        };
+        let mut dot_pos: Option<usize> = None;
+        for (idx, &b) in digits.iter().enumerate() {
+            if b.is_ascii_digit() {
+                continue;
+            }
+            if b == b'.' && dot_pos.is_none() {
+                dot_pos = Some(idx);
+            } else {
+                return Err(Invalid);
+            }
+        }
+        if dot_pos.is_none() {
+            if digits.is_empty() {
+                return Err(Invalid);
+            }
+            // Fast path for ordinary PDF integers (<= 18 digits never overflows i64).
+            let parsed_i64 = if digits.len() <= 18 {
+                let mut acc = 0i64;
+                for &b in digits {
+                    acc = acc * 10 + i64::from(b - b'0');
+                }
+                Some(if first == b'-' { -acc } else { acc })
+            } else {
+                std::str::from_utf8(token)
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+            };
+            if let Some(value) = parsed_i64 {
+                if !signed {
                     if let Some(reference) = self.reference_tail(value)? {
                         return Ok(reference);
                     }
                 }
                 return Ok(Object::Integer(value));
             }
-        } else {
-            let (whole, fraction) = digits.split_once('.').ok_or(Invalid)?;
-            if whole.len() + fraction.len() == 0
-                || !whole
-                    .bytes()
-                    .chain(fraction.bytes())
-                    .all(|byte| byte.is_ascii_digit())
-            {
-                return Err(Invalid);
-            }
+        } else if digits.len() <= 1 {
+            // Bare "." without digits is invalid.
+            return Err(Invalid);
         }
+        let text = std::str::from_utf8(token).map_err(|_| Invalid)?;
         let value = text.parse::<f32>().map_err(|_| Invalid)?;
         if self.track_reals && decimal(text) != decimal(&value.to_string()) {
             self.reals

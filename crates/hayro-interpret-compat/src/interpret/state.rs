@@ -96,10 +96,21 @@ impl<'a> State<'a> {
     }
 }
 
+use crate::context::FontCodeTable;
+use std::sync::{Arc, Mutex};
+
 #[derive(Clone, Debug)]
 pub(crate) enum TextStateFont<'a> {
-    Font(Font<'a>),
-    Fallback(Font<'a>),
+    Font(Font<'a>, Arc<Mutex<FontCodeTable>>),
+    Fallback(Font<'a>, Arc<Mutex<FontCodeTable>>),
+}
+
+impl<'a> TextStateFont<'a> {
+    pub(crate) fn code_table(&self) -> &Arc<Mutex<FontCodeTable>> {
+        match self {
+            Self::Font(_, table) | Self::Fallback(_, table) => table,
+        }
+    }
 }
 
 impl<'a> Deref for TextStateFont<'a> {
@@ -107,8 +118,8 @@ impl<'a> Deref for TextStateFont<'a> {
 
     fn deref(&self) -> &Self::Target {
         match self {
-            TextStateFont::Font(f) => f,
-            TextStateFont::Fallback(f) => f,
+            TextStateFont::Font(f, _) => f,
+            TextStateFont::Fallback(f, _) => f,
         }
     }
 }
@@ -173,12 +184,8 @@ impl<'a> TextState<'a> {
         self.text_matrix *= Affine::new([1.0, 0.0, 0.0, 1.0, tx as f64, ty as f64]);
     }
 
-    pub(crate) fn apply_code_advance(&mut self, char_code: CharCode) {
-        let glyph_advance = self
-            .font
-            .as_ref()
-            .map(|f| f.code_advance(char_code))
-            .unwrap_or(Vec2::ZERO);
+    #[inline]
+    pub(crate) fn apply_advance(&mut self, char_code: CharCode, glyph_advance: Vec2) {
         let horizontal = self.font_horizontal();
 
         let word_space = if char_code == (CharCode { value: 32, len: 1 }) {

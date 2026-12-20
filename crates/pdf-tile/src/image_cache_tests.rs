@@ -788,3 +788,137 @@ fn direct_blit_matches_stock_for_margined_rot90_stencil_overwritten_ocr_and_roi(
         "cropped !plan.whole ROI tile diverged from stock"
     );
 }
+
+#[test]
+fn compact_luma_cache_rotation_reuse_and_cover_image_fallbacks() {
+    // 1. Compact DrawnPixels::Luma caching when 4 B/px exceeds budget but 1 B/px fits,
+    //    plus rotation-invariant DrawnKey reuse and fractional-edge vello_cpu parity.
+    let (w, h) = (320usize, 400usize);
+    let gray: Vec<u8> = (0..w * h)
+        .map(|i| ((i * 29 + (i / w) * 17) & 0xFF) as u8)
+        .collect();
+    let flate = miniz_oxide::deflate::compress_to_vec_zlib(&gray, 6);
+    let media = (160.25, 200.25);
+    let pdf = page_pdf(
+        vec![stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"
+            ),
+            &flate,
+        )],
+        media,
+        "/XObject << /Im 1 0 R >>",
+        "q 160.25 0 0 200.25 0 0 cm /Im Do Q",
+    );
+    let mut slice = SinglePageSlice::open(pdf.clone()).unwrap();
+    // 161*201*4 = 129,444 B > 80,000 B (won't fit as RGBA Pixmap),
+    // but 161*201*1 = 32,361 B <= 80,000 B (fits as compact Luma).
+    slice.set_image_budget(80_000);
+    assert_tiles_match_stock(
+        &mut slice,
+        &pdf,
+        media,
+        1.0,
+        (2, 2),
+        TileBackground::OpaqueWhite,
+    );
+    let (bytes_before_rot, _, drawn_before_rot) = slice.image_cache_stats();
+    assert!(bytes_before_rot <= 80_000);
+    assert_eq!(drawn_before_rot, 1);
+
+    // 90-degree rotation at the exact same scale hits the cached DrawnKey (including
+    // fractional-edge tiles that fall back to vello_cpu).
+    for (tx, ty) in [(0.0, 0.0), (100.0, 0.0), (0.0, 80.0), (100.0, 80.0)] {
+        let m = [0.0, 1.0, 1.0, 0.0, -tx, -ty];
+        let ours = slice
+            .render_tile(101, 81, TileBackground::OpaqueWhite, m)
+            .unwrap();
+        let stock = stock_render(&pdf, 101, 81, TileBackground::OpaqueWhite, m);
+        assert_eq!(ours, stock, "compact Luma rot90 ({tx},{ty}) diverged");
+    }
+    let (_, _, drawn_after_rot) = slice.image_cache_stats();
+    assert_eq!(drawn_after_rot, 1);
+
+    // 2. Visible (0 Tr) OCR text painted BEFORE a full-page opaque cover scan
+    //    exercises the CoverImage fast path and stays bit-identical to stock.
+    let font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec();
+    let cover_ocr_pdf = page_pdf(
+        vec![
+            font.clone(),
+            stream(
+                &format!(
+                    "/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"
+                ),
+                &flate,
+            ),
+        ],
+        (160.0, 200.0),
+        "/Font << /F1 1 0 R >> /XObject << /Im 2 0 R >>",
+        "BT /F1 14 Tf 0 Tr 12 100 Td (Occluded OCR text) Tj ET q 160 0 0 200 0 0 cm /Im Do Q",
+    );
+    let mut cover_slice = SinglePageSlice::open(cover_ocr_pdf.clone()).unwrap();
+    assert_tiles_match_stock(
+        &mut cover_slice,
+        &cover_ocr_pdf,
+        (160.0, 200.0),
+        1.0,
+        (2, 2),
+        TileBackground::OpaqueWhite,
+    );
+    let rot_m = [0.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+    assert_eq!(
+        cover_slice
+            .render_tile(200, 160, TileBackground::OpaqueWhite, rot_m)
+            .unwrap(),
+        stock_render(&cover_ocr_pdf, 200, 160, TileBackground::OpaqueWhite, rot_m)
+    );
+
+    // 3. Corrupt cover image painted over visible text must fall back to full
+    //    interpretation so the underlying text still renders identically to stock.
+    let corrupt_cover_pdf = page_pdf(
+        vec![
+            font.clone(),
+            stream(
+                "/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+                b"not-a-valid-jpeg",
+            ),
+        ],
+        (160.0, 200.0),
+        "/Font << /F1 1 0 R >> /XObject << /Im 2 0 R >>",
+        "BT /F1 14 Tf 0 Tr 12 100 Td (Fallback text) Tj ET q 160 0 0 200 0 0 cm /Im Do Q",
+    );
+    let mut corrupt_slice = SinglePageSlice::open(corrupt_cover_pdf.clone()).unwrap();
+    assert_tiles_match_stock(
+        &mut corrupt_slice,
+        &corrupt_cover_pdf,
+        (160.0, 200.0),
+        1.0,
+        (2, 2),
+        TileBackground::OpaqueWhite,
+    );
+
+    // 4. Visible text painted AFTER a full-page scan must not be skipped.
+    let overlay_text_pdf = page_pdf(
+        vec![
+            font,
+            stream(
+                &format!(
+                    "/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"
+                ),
+                &flate,
+            ),
+        ],
+        (160.0, 200.0),
+        "/Font << /F1 1 0 R >> /XObject << /Im 2 0 R >>",
+        "q 160 0 0 200 0 0 cm /Im Do Q BT /F1 14 Tf 0 Tr 12 100 Td (Foreground) Tj ET",
+    );
+    let mut overlay_slice = SinglePageSlice::open(overlay_text_pdf.clone()).unwrap();
+    assert_tiles_match_stock(
+        &mut overlay_slice,
+        &overlay_text_pdf,
+        (160.0, 200.0),
+        1.0,
+        (2, 2),
+        TileBackground::OpaqueWhite,
+    );
+}

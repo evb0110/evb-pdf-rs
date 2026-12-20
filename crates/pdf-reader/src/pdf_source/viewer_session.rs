@@ -338,6 +338,7 @@ pub struct ViewerIndexes {
     standard: Option<XrefIndex>,
     object_streams: SharedObjectStreams,
     page_tree: SharedPageTreeCache,
+    text_fonts: crate::viewer_text::SharedTextFontCache,
 }
 
 impl ViewerIndexes {
@@ -351,12 +352,18 @@ impl ViewerIndexes {
             standard: None,
             object_streams: SharedObjectStreams::default(),
             page_tree: SharedPageTreeCache::default(),
+            text_fonts: crate::viewer_text::SharedTextFontCache::default(),
         })
     }
 
     /// Returns the session's shared page-tree branch cache.
     pub(super) fn page_tree_cache(&self) -> SharedPageTreeCache {
         self.page_tree.clone()
+    }
+
+    /// Returns the session's bounded text-font cache.
+    pub(super) fn text_font_cache(&self) -> crate::viewer_text::SharedTextFontCache {
+        self.text_fonts.clone()
     }
 
     /// The distance to the next indexed object is a cost hint only. It can

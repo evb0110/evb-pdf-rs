@@ -19,6 +19,73 @@ pub(crate) fn show_text_string<'a>(
     show_glyph_run(ctx, device);
 }
 
+pub(crate) fn show_text_array<'a>(
+    ctx: &mut Context<'a>,
+    device: &mut impl Device<'a>,
+    resources: &Resources<'a>,
+    array: &object::Array<'_>,
+) {
+    let Some(font) = ctx.text_state().font.clone() else {
+        return;
+    };
+    begin_glyph_run(ctx);
+    let skip_invisible = !device.needs_invisible_text()
+        && matches!(ctx.text_state().render_mode, TextRenderingMode::Invisible);
+    let ocg_visible = ctx.ocg_state.is_visible();
+    let is_real_font = matches!(font, TextStateFont::Font(..));
+    let table_arc = font.code_table().clone();
+    let mut table = table_arc.lock().unwrap();
+
+    for obj in array.iter::<object::Object<'_>>() {
+        match obj {
+            object::Object::Number(num) => {
+                ctx.text_state_mut().apply_adjustment(num.as_f32());
+            }
+            object::Object::String(text) => {
+                let bytes = text.as_bytes();
+                let emit_visible =
+                    !skip_invisible && ocg_visible && (is_real_font || bytes.is_ascii());
+                let mut cur_idx = 0;
+                while cur_idx < bytes.len() {
+                    let code = font.read_code(bytes, cur_idx);
+                    cur_idx += code.len as usize;
+                    let cached = table.get_or_compute(&font, code);
+                    let advance = cached.advance;
+                    if emit_visible {
+                        let origin_displacement = cached.origin_displacement;
+                        let glyph_id = cached.glyph_id;
+                        let glyph_stretch = cached.glyph_stretch;
+                        let transform = ctx.text_state().full_transform()
+                            * Affine::scale(1.0 / UNITS_PER_EM as f64)
+                            * Affine::translate(origin_displacement)
+                            * Affine::scale_non_uniform(glyph_stretch, 1.0);
+                        if let Some((outline, outline_key)) = cached.outline.as_ref() {
+                            ctx.glyph_scratch.push(PositionedGlyph {
+                                glyph: Glyph::Outline(outline.clone()),
+                                transform,
+                                outline_key: Some(*outline_key),
+                            });
+                        } else {
+                            drop(table);
+                            let glyph = get_glyph(&font, glyph_id, code, ctx, resources);
+                            ctx.glyph_scratch.push(PositionedGlyph {
+                                glyph,
+                                transform,
+                                outline_key: None,
+                            });
+                            table = table_arc.lock().unwrap();
+                        }
+                    }
+                    ctx.text_state_mut().apply_advance(code, advance);
+                }
+            }
+            _ => {}
+        }
+    }
+    drop(table);
+    show_glyph_run(ctx, device);
+}
+
 pub(crate) fn begin_glyph_run(ctx: &mut Context<'_>) {
     ctx.glyph_scratch.clear();
 }
@@ -38,32 +105,49 @@ pub(crate) fn append_text_string<'a>(
         && matches!(ctx.text_state().render_mode, TextRenderingMode::Invisible);
 
     let show_glyphs = !skip_invisible
-        && (matches!(font, TextStateFont::Font(_))
-            || (matches!(font, TextStateFont::Fallback(_)) && bytes.is_ascii()));
+        && (matches!(font, TextStateFont::Font(..))
+            || (matches!(font, TextStateFont::Fallback(..)) && bytes.is_ascii()));
+    let emit_visible = show_glyphs && ctx.ocg_state.is_visible();
 
+    let table_arc = font.code_table().clone();
+    let mut table = table_arc.lock().unwrap();
     let mut cur_idx = 0;
     while cur_idx < bytes.len() {
         let code = font.read_code(bytes, cur_idx);
         cur_idx += code.len as usize;
 
-        if show_glyphs && ctx.ocg_state.is_visible() {
-            let origin_displacement = font.origin_displacement(code);
-            let glyph_id = font.map_code(code);
+        let cached = table.get_or_compute(&font, code);
+        let advance = cached.advance;
+
+        if emit_visible {
+            let origin_displacement = cached.origin_displacement;
+            let glyph_id = cached.glyph_id;
+            let glyph_stretch = cached.glyph_stretch;
             let transform = ctx.text_state().full_transform()
                 * Affine::scale(1.0 / UNITS_PER_EM as f64)
                 * Affine::translate(origin_displacement)
-                * Affine::scale_non_uniform(font.glyph_stretch(glyph_id, code), 1.0);
-            let glyph = get_glyph(&font, glyph_id, code, ctx, resources);
-
-            ctx.glyph_scratch.push(PositionedGlyph { glyph, transform });
+                * Affine::scale_non_uniform(glyph_stretch, 1.0);
+            if let Some((outline, outline_key)) = cached.outline.as_ref() {
+                ctx.glyph_scratch.push(PositionedGlyph {
+                    glyph: Glyph::Outline(outline.clone()),
+                    transform,
+                    outline_key: Some(*outline_key),
+                });
+            } else {
+                // Release lock before Type 3 glyph construction / potential nested rendering.
+                drop(table);
+                let glyph = get_glyph(&font, glyph_id, code, ctx, resources);
+                ctx.glyph_scratch.push(PositionedGlyph {
+                    glyph,
+                    transform,
+                    outline_key: None,
+                });
+                table = table_arc.lock().unwrap();
+            }
         }
 
-        ctx.text_state_mut().apply_code_advance(code);
+        ctx.text_state_mut().apply_advance(code, advance);
     }
-}
-
-pub(crate) fn apply_glyph_run_adjustment(ctx: &mut Context<'_>, adjustment: f32) {
-    ctx.text_state_mut().apply_adjustment(adjustment);
 }
 
 pub(crate) fn next_line(ctx: &mut Context<'_>, tx: f64, ty: f64) {

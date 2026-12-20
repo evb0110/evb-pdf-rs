@@ -44,8 +44,37 @@ struct LinearBfRange {
     target: LinearRangeTarget,
 }
 
+/// Stack-allocated or borrowed decoded Unicode text for one glyph, avoiding a
+/// heap `String` allocation for every single character decoded from a PDF.
+pub(super) enum DecodedText<'a> {
+    Borrowed(&'a str),
+    Inline([u8; 4], u8),
+    Owned(String),
+}
+
+impl<'a> DecodedText<'a> {
+    #[inline]
+    pub(super) fn from_char(ch: char) -> Self {
+        let mut buf = [0u8; 4];
+        let len = ch.encode_utf8(&mut buf).len() as u8;
+        Self::Inline(buf, len)
+    }
+
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Inline(buf, len) => {
+                // SAFETY/invariants: only constructed via `char::encode_utf8`.
+                std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or("")
+            }
+            Self::Owned(s) => s.as_str(),
+        }
+    }
+}
+
 impl LinearBfRange {
-    fn decode(&self, code: u32) -> Option<String> {
+    fn decode_text(&self, code: u32) -> Option<DecodedText<'_>> {
         let offset = code.checked_sub(self.lo)?;
         match &self.target {
             LinearRangeTarget::Utf16 {
@@ -54,17 +83,30 @@ impl LinearBfRange {
             } => {
                 let offset = u16::try_from(offset).ok()?;
                 let unit = last_unit.checked_add(offset)?;
+                if prefix_units.is_empty() {
+                    return char::from_u32(u32::from(unit)).map(DecodedText::from_char);
+                }
                 let mut units = Vec::with_capacity(prefix_units.len() + 1);
                 units.extend_from_slice(prefix_units);
                 units.push(unit);
-                char::decode_utf16(units).map(Result::ok).collect()
+                let s: String = char::decode_utf16(units)
+                    .map(Result::ok)
+                    .collect::<Option<_>>()?;
+                Some(DecodedText::Owned(s))
             }
             LinearRangeTarget::Codepoint(start_cp) => {
                 let cp = start_cp.checked_add(offset)?;
-                char::from_u32(cp).map(|ch| ch.to_string())
+                char::from_u32(cp).map(DecodedText::from_char)
             }
             LinearRangeTarget::Invalid => None,
         }
+    }
+
+    fn decode(&self, code: u32) -> Option<String> {
+        self.decode_text(code).map(|t| match t {
+            DecodedText::Owned(s) => s,
+            other => other.as_str().to_owned(),
+        })
     }
 
     fn shifted(&self, new_lo: u32) -> Self {
@@ -99,6 +141,14 @@ impl LinearBfRange {
 }
 
 #[derive(Clone, Debug)]
+enum FastByteEntry {
+    Absent,
+    Invalid,
+    Inline([u8; 4], u8),
+    Heap(Box<str>),
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct ToUnicodeCMap {
     /// Explicit single-code mappings (`bfchar`, `cidchar`, and `bfrange` array
     /// entries) keyed by 1..=4-byte big-endian character code with precedence
@@ -110,6 +160,9 @@ pub(super) struct ToUnicodeCMap {
     /// True when the CMap inherits `/Identity-H` or `/Identity-V` directly or
     /// via `usecmap`.
     identity_fallback: bool,
+    /// Pre-resolved O(1) lookup table for 1-byte codes `0..=255`, eliminating
+    /// SipHash + range binary search on every character of simple/ASCII fonts.
+    fast_bytes: Option<Box<[FastByteEntry; 256]>>,
 }
 
 impl ToUnicodeCMap {
@@ -118,6 +171,7 @@ impl ToUnicodeCMap {
             singles: HashMap::new(),
             ranges: Vec::new(),
             identity_fallback: false,
+            fast_bytes: None,
         }
     }
 
@@ -126,6 +180,7 @@ impl ToUnicodeCMap {
             singles: HashMap::new(),
             ranges: Vec::new(),
             identity_fallback: true,
+            fast_bytes: None,
         }
     }
 
@@ -133,8 +188,126 @@ impl ToUnicodeCMap {
         !self.identity_fallback && self.singles.is_empty() && self.ranges.is_empty()
     }
 
+    pub(super) fn approx_bytes(&self) -> usize {
+        self.singles.len() * 48
+            + self.ranges.len() * 48
+            + if self.fast_bytes.is_some() {
+                256 * 24
+            } else {
+                0
+            }
+    }
+
+    fn build_fast_bytes(
+        singles: &HashMap<u32, (u32, Option<String>)>,
+        ranges: &[LinearBfRange],
+        identity_fallback: bool,
+    ) -> Option<Box<[FastByteEntry; 256]>> {
+        let has_low_single = singles.keys().any(|&k| k <= 255);
+        let has_low_range = ranges.first().is_some_and(|r| r.lo <= 255);
+        if !has_low_single && !has_low_range {
+            return None;
+        }
+        let mut table = Box::new(std::array::from_fn(|code| {
+            if identity_fallback {
+                match char::from_u32(code as u32) {
+                    Some(ch) => {
+                        let mut buf = [0u8; 4];
+                        let len = ch.encode_utf8(&mut buf).len() as u8;
+                        FastByteEntry::Inline(buf, len)
+                    }
+                    None => FastByteEntry::Invalid,
+                }
+            } else {
+                FastByteEntry::Absent
+            }
+        }));
+        let mut seqs = [0u32; 256];
+        let mut has_entry = [false; 256];
+        for (&code, (seq, text)) in singles {
+            if code <= 255 {
+                let idx = code as usize;
+                seqs[idx] = *seq;
+                has_entry[idx] = true;
+                table[idx] = match text.as_deref() {
+                    Some(s) if s.len() <= 4 => {
+                        let mut buf = [0u8; 4];
+                        buf[..s.len()].copy_from_slice(s.as_bytes());
+                        FastByteEntry::Inline(buf, s.len() as u8)
+                    }
+                    Some(s) => FastByteEntry::Heap(s.into()),
+                    None => FastByteEntry::Invalid,
+                };
+            }
+        }
+        for r in ranges {
+            if r.lo > 255 {
+                break;
+            }
+            let hi = r.hi.min(255);
+            for code in r.lo..=hi {
+                let idx = code as usize;
+                if has_entry[idx] && r.seq < seqs[idx] {
+                    continue;
+                }
+                seqs[idx] = r.seq;
+                has_entry[idx] = true;
+                table[idx] = match r.decode_text(code) {
+                    Some(DecodedText::Inline(buf, len)) => FastByteEntry::Inline(buf, len),
+                    Some(DecodedText::Owned(s)) => FastByteEntry::Heap(s.into_boxed_str()),
+                    Some(DecodedText::Borrowed(s)) => FastByteEntry::Heap(s.into()),
+                    None => FastByteEntry::Invalid,
+                };
+            }
+        }
+        Some(table)
+    }
+
     pub(super) fn lookup(&self, code: u32) -> Option<Cow<'_, str>> {
         self.lookup_or_else(code, || None)
+    }
+
+    /// Zero-allocation lookup variant used by the hot glyph-decoding loop.
+    #[inline]
+    pub(super) fn lookup_decoded_or_else<'a>(
+        &'a self,
+        code: u32,
+        fallback: impl FnOnce() -> Option<DecodedText<'a>>,
+    ) -> Option<DecodedText<'a>> {
+        if code <= 255 {
+            if let Some(table) = self.fast_bytes.as_deref() {
+                return match &table[code as usize] {
+                    FastByteEntry::Inline(buf, len) => Some(DecodedText::Inline(*buf, *len)),
+                    FastByteEntry::Heap(s) => Some(DecodedText::Borrowed(s)),
+                    FastByteEntry::Invalid => None,
+                    FastByteEntry::Absent => fallback(),
+                };
+            }
+        }
+        let single = self.singles.get(&code);
+        let single_seq = single.map(|(seq, _)| *seq);
+
+        if !self.ranges.is_empty() {
+            let idx = self.ranges.partition_point(|range| range.hi < code);
+            if let Some(range) = self.ranges.get(idx) {
+                if code >= range.lo
+                    && code <= range.hi
+                    && single_seq.is_none_or(|seq| range.seq >= seq)
+                {
+                    return range.decode_text(code);
+                }
+            }
+        }
+        if let Some((_, text)) = single {
+            return text.as_deref().map(DecodedText::Borrowed);
+        }
+        if self.identity_fallback {
+            return u16::try_from(code)
+                .ok()
+                .and_then(|c| char::from_u32(u32::from(c)))
+                .map(DecodedText::from_char);
+        }
+        fallback()
     }
 
     /// Only an absent mapping may use a simple font's encoding. An invalid
@@ -322,12 +495,28 @@ fn insert_codepoint_range(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum CMapToken {
-    Bytes(Vec<u8>),
+enum CMapBytes {
+    Inline([u8; 8], u8),
+    Heap(Vec<u8>),
+}
+
+impl CMapBytes {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline(buf, len) => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CMapToken<'a> {
+    Bytes(CMapBytes),
     LBracket,
     RBracket,
-    Name(Vec<u8>),
-    Word(Vec<u8>),
+    Name(&'a [u8]),
+    Word(&'a [u8]),
     Other,
 }
 
@@ -365,7 +554,7 @@ impl<'a> CMapLexer<'a> {
         }
     }
 
-    fn next_token(&mut self) -> Result<Option<CMapToken>, Decline> {
+    fn next_token(&mut self) -> Result<Option<CMapToken<'a>>, Decline> {
         self.skip_ws_and_comments();
         if self.pos >= self.bytes.len() {
             return Ok(None);
@@ -382,20 +571,39 @@ impl<'a> CMapLexer<'a> {
                     return Ok(Some(CMapToken::Other));
                 }
                 self.pos += 1;
-                let mut nibbles = Vec::new();
+                let mut inline = [0u8; 8];
+                let mut len = 0usize;
+                let mut heap: Option<Vec<u8>> = None;
+                let mut high: Option<u8> = None;
+                let push_byte = |byte: u8,
+                                 inline: &mut [u8; 8],
+                                 len: &mut usize,
+                                 heap: &mut Option<Vec<u8>>| {
+                    if let Some(vec) = heap.as_mut() {
+                        vec.push(byte);
+                    } else if *len < 8 {
+                        inline[*len] = byte;
+                        *len += 1;
+                    } else {
+                        let mut vec = Vec::with_capacity(16);
+                        vec.extend_from_slice(&inline[..*len]);
+                        vec.push(byte);
+                        *heap = Some(vec);
+                    }
+                };
                 while self.pos < self.bytes.len() {
                     let c = self.bytes[self.pos];
                     self.pos += 1;
                     if c == b'>' {
                         // ISO 32000-1 §7.3.4.3 and PDF.js pad odd hex strings with a trailing 0.
-                        if nibbles.len() % 2 != 0 {
-                            nibbles.push(0);
+                        if let Some(hi) = high {
+                            push_byte(hi << 4, &mut inline, &mut len, &mut heap);
                         }
-                        let mut out = Vec::with_capacity(nibbles.len() / 2);
-                        for pair in nibbles.chunks_exact(2) {
-                            out.push((pair[0] << 4) | pair[1]);
-                        }
-                        return Ok(Some(CMapToken::Bytes(out)));
+                        let bytes = match heap {
+                            Some(vec) => CMapBytes::Heap(vec),
+                            None => CMapBytes::Inline(inline, len as u8),
+                        };
+                        return Ok(Some(CMapToken::Bytes(bytes)));
                     }
                     if matches!(c, b' ' | b'\t' | b'\r' | b'\n' | 0x00 | 0x0C) {
                         continue;
@@ -406,7 +614,11 @@ impl<'a> CMapLexer<'a> {
                         b'A'..=b'F' => c - b'A' + 10,
                         _ => return Err(Decline::MalformedToUnicodeCMap),
                     };
-                    nibbles.push(digit);
+                    if let Some(hi) = high.take() {
+                        push_byte((hi << 4) | digit, &mut inline, &mut len, &mut heap);
+                    } else {
+                        high = Some(digit);
+                    }
                 }
                 Err(Decline::MalformedToUnicodeCMap)
             }
@@ -493,7 +705,7 @@ impl<'a> CMapLexer<'a> {
                 if depth != 0 {
                     return Err(Decline::MalformedToUnicodeCMap);
                 }
-                Ok(Some(CMapToken::Bytes(out)))
+                Ok(Some(CMapToken::Bytes(CMapBytes::Heap(out))))
             }
             b'/' => {
                 self.pos += 1;
@@ -501,7 +713,7 @@ impl<'a> CMapLexer<'a> {
                 while self.pos < self.bytes.len() && !is_cmap_delim(self.bytes[self.pos]) {
                     self.pos += 1;
                 }
-                Ok(Some(CMapToken::Name(self.bytes[start..self.pos].to_vec())))
+                Ok(Some(CMapToken::Name(&self.bytes[start..self.pos])))
             }
             _ => {
                 let start = self.pos;
@@ -511,7 +723,7 @@ impl<'a> CMapLexer<'a> {
                 if self.pos == start {
                     return Err(Decline::MalformedToUnicodeCMap);
                 }
-                Ok(Some(CMapToken::Word(self.bytes[start..self.pos].to_vec())))
+                Ok(Some(CMapToken::Word(&self.bytes[start..self.pos])))
             }
         }
     }
@@ -571,6 +783,22 @@ fn decode_cmap_dst_units(bytes: &[u8]) -> Option<Vec<u16>> {
 }
 
 fn decode_cmap_dst_string(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.len() == 2 {
+        let u = u16::from_be_bytes([bytes[0], bytes[1]]);
+        return char::from_u32(u32::from(u)).map(|ch| {
+            let mut buf = [0u8; 4];
+            ch.encode_utf8(&mut buf).to_owned()
+        });
+    }
+    if bytes.len() == 1 {
+        return char::from_u32(u32::from(bytes[0])).map(|ch| {
+            let mut buf = [0u8; 4];
+            ch.encode_utf8(&mut buf).to_owned()
+        });
+    }
     let units = decode_cmap_dst_units(bytes)?;
     char::decode_utf16(units).map(Result::ok).collect()
 }
@@ -608,7 +836,7 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
     let mut range_count: usize = 0;
     let mut saw_cmap_structure = false;
     let mut identity_fallback = false;
-    let mut prev_name: Option<Vec<u8>> = None;
+    let mut prev_name: Option<&[u8]> = None;
     let max_segments = max_ranges.saturating_mul(2).max(1);
 
     while let Some(token) = lexer.next_token()? {
@@ -624,7 +852,7 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
             }
         };
         let last_name = prev_name.take();
-        match word.as_slice() {
+        match word {
             b"begincmap" => {
                 saw_cmap_structure = true;
             }
@@ -633,7 +861,7 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                 break;
             }
             b"usecmap" => {
-                if matches!(last_name.as_deref(), Some(b"Identity-H" | b"Identity-V")) {
+                if matches!(last_name, Some(b"Identity-H" | b"Identity-V")) {
                     identity_fallback = true;
                     saw_cmap_structure = true;
                 } else {
@@ -647,7 +875,7 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                 saw_cmap_structure = true;
                 loop {
                     let tok = lexer.next_token()?.ok_or(Decline::MalformedToUnicodeCMap)?;
-                    if matches!(&tok, CMapToken::Word(w) if w == b"endcodespacerange") {
+                    if matches!(tok, CMapToken::Word(b"endcodespacerange")) {
                         break;
                     }
                 }
@@ -656,7 +884,7 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                 saw_cmap_structure = true;
                 loop {
                     let tok = lexer.next_token()?.ok_or(Decline::MalformedToUnicodeCMap)?;
-                    if matches!(&tok, CMapToken::Word(w) if w == b"endnotdefchar") {
+                    if matches!(tok, CMapToken::Word(b"endnotdefchar")) {
                         break;
                     }
                 }
@@ -665,7 +893,7 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                 saw_cmap_structure = true;
                 loop {
                     let tok = lexer.next_token()?.ok_or(Decline::MalformedToUnicodeCMap)?;
-                    if matches!(&tok, CMapToken::Word(w) if w == b"endnotdefrange") {
+                    if matches!(tok, CMapToken::Word(b"endnotdefrange")) {
                         break;
                     }
                 }
@@ -674,7 +902,7 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                 saw_cmap_structure = true;
                 loop {
                     let first = lexer.next_token()?.ok_or(Decline::MalformedToUnicodeCMap)?;
-                    if matches!(&first, CMapToken::Word(w) if w == b"endbfchar") {
+                    if matches!(first, CMapToken::Word(b"endbfchar")) {
                         break;
                     }
                     let CMapToken::Bytes(src_bytes) = first else {
@@ -687,8 +915,8 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                     if entry_count > max_entries {
                         return Err(Decline::BudgetExceeded);
                     }
-                    let src = cmap_code_from_bytes(&src_bytes)?;
-                    let text = decode_cmap_dst_string(&dst_bytes);
+                    let src = cmap_code_from_bytes(src_bytes.as_slice())?;
+                    let text = decode_cmap_dst_string(dst_bytes.as_slice());
                     seq = seq.saturating_add(1);
                     singles.insert(src, (seq, text));
                 }
@@ -697,7 +925,7 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                 saw_cmap_structure = true;
                 loop {
                     let first = lexer.next_token()?.ok_or(Decline::MalformedToUnicodeCMap)?;
-                    if matches!(&first, CMapToken::Word(w) if w == b"endcidchar") {
+                    if matches!(first, CMapToken::Word(b"endcidchar")) {
                         break;
                     }
                     let CMapToken::Bytes(src_bytes) = first else {
@@ -706,12 +934,12 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                     let Some(CMapToken::Word(cp_word)) = lexer.next_token()? else {
                         return Err(Decline::MalformedToUnicodeCMap);
                     };
-                    let cp = parse_u32_word(&cp_word).ok_or(Decline::MalformedToUnicodeCMap)?;
+                    let cp = parse_u32_word(cp_word).ok_or(Decline::MalformedToUnicodeCMap)?;
                     entry_count += 1;
                     if entry_count > max_entries {
                         return Err(Decline::BudgetExceeded);
                     }
-                    let src = cmap_code_from_bytes(&src_bytes)?;
+                    let src = cmap_code_from_bytes(src_bytes.as_slice())?;
                     let text = char::from_u32(cp).map(|ch| ch.to_string());
                     seq = seq.saturating_add(1);
                     singles.insert(src, (seq, text));
@@ -721,7 +949,7 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                 saw_cmap_structure = true;
                 loop {
                     let first = lexer.next_token()?.ok_or(Decline::MalformedToUnicodeCMap)?;
-                    if matches!(&first, CMapToken::Word(w) if w == b"endbfrange") {
+                    if matches!(first, CMapToken::Word(b"endbfrange")) {
                         break;
                     }
                     let CMapToken::Bytes(lo_bytes) = first else {
@@ -730,8 +958,8 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                     let Some(CMapToken::Bytes(hi_bytes)) = lexer.next_token()? else {
                         return Err(Decline::MalformedToUnicodeCMap);
                     };
-                    let lo_u32 = cmap_code_from_bytes(&lo_bytes)?;
-                    let hi_u32 = cmap_code_from_bytes(&hi_bytes)?;
+                    let lo_u32 = cmap_code_from_bytes(lo_bytes.as_slice())?;
+                    let hi_u32 = cmap_code_from_bytes(hi_bytes.as_slice())?;
                     match lexer.next_token()? {
                         Some(CMapToken::Bytes(dst_bytes)) => {
                             entry_count += 1;
@@ -746,14 +974,14 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                                     seq,
                                     lo_u32,
                                     hi_u32,
-                                    &dst_bytes,
+                                    dst_bytes.as_slice(),
                                     max_segments,
                                 )?;
                             }
                         }
                         Some(CMapToken::Word(cp_word)) => {
                             let cp =
-                                parse_u32_word(&cp_word).ok_or(Decline::MalformedToUnicodeCMap)?;
+                                parse_u32_word(cp_word).ok_or(Decline::MalformedToUnicodeCMap)?;
                             entry_count += 1;
                             range_count += 1;
                             if entry_count > max_entries || range_count > max_ranges {
@@ -786,7 +1014,9 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                                         if lo_u32 <= hi_u32 {
                                             if let Some(code_u32) = lo_u32.checked_add(index) {
                                                 if code_u32 <= hi_u32 {
-                                                    let text = decode_cmap_dst_string(&dst_bytes);
+                                                    let text = decode_cmap_dst_string(
+                                                        dst_bytes.as_slice(),
+                                                    );
                                                     seq = seq.saturating_add(1);
                                                     singles.insert(code_u32, (seq, text));
                                                 }
@@ -795,7 +1025,7 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                                         index = index.saturating_add(1);
                                     }
                                     CMapToken::Word(cp_word) => {
-                                        let cp = parse_u32_word(&cp_word)
+                                        let cp = parse_u32_word(cp_word)
                                             .ok_or(Decline::MalformedToUnicodeCMap)?;
                                         entry_count += 1;
                                         if entry_count > max_entries {
@@ -825,7 +1055,7 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                 saw_cmap_structure = true;
                 loop {
                     let first = lexer.next_token()?.ok_or(Decline::MalformedToUnicodeCMap)?;
-                    if matches!(&first, CMapToken::Word(w) if w == b"endcidrange") {
+                    if matches!(first, CMapToken::Word(b"endcidrange")) {
                         break;
                     }
                     let CMapToken::Bytes(lo_bytes) = first else {
@@ -837,9 +1067,9 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                     let Some(CMapToken::Word(cp_word)) = lexer.next_token()? else {
                         return Err(Decline::MalformedToUnicodeCMap);
                     };
-                    let lo_u32 = cmap_code_from_bytes(&lo_bytes)?;
-                    let hi_u32 = cmap_code_from_bytes(&hi_bytes)?;
-                    let cp = parse_u32_word(&cp_word).ok_or(Decline::MalformedToUnicodeCMap)?;
+                    let lo_u32 = cmap_code_from_bytes(lo_bytes.as_slice())?;
+                    let hi_u32 = cmap_code_from_bytes(hi_bytes.as_slice())?;
+                    let cp = parse_u32_word(cp_word).ok_or(Decline::MalformedToUnicodeCMap)?;
                     entry_count += 1;
                     range_count += 1;
                     if entry_count > max_entries || range_count > max_ranges {
@@ -862,9 +1092,11 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
         return Err(Decline::MalformedToUnicodeCMap);
     }
 
+    let fast_bytes = ToUnicodeCMap::build_fast_bytes(&singles, &ranges, identity_fallback);
     Ok(ToUnicodeCMap {
         singles,
         ranges,
         identity_fallback,
+        fast_bytes,
     })
 }

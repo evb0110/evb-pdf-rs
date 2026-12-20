@@ -50,12 +50,18 @@ impl Glyph<'_> {
 pub struct PositionedGlyph<'a> {
     pub(crate) glyph: Glyph<'a>,
     pub(crate) transform: Affine,
+    pub(crate) outline_key: Option<u128>,
 }
 
 impl PositionedGlyph<'_> {
     /// Return the transform that places this glyph in text space.
     pub fn transform(&self) -> Affine {
         self.transform
+    }
+
+    /// Return the precomputed [`GlyphIdentifier::glyph_key`] when this is an outline glyph.
+    pub fn outline_glyph_key(&self) -> Option<u128> {
+        self.outline_key
     }
 }
 

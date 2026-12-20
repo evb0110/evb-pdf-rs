@@ -33,6 +33,7 @@ use crate::types::Result;
 use annotations::collect_visible_annotation_appearances;
 pub use annotations::has_visible_rect;
 pub use builtin_encoding::font_needs_builtin_ps_encoding_skeleton;
+pub(crate) use fonts::SharedTextFontCache;
 use interpreter::{extract_text, ExtractionContext};
 use intersector::LinkTextIntersector;
 pub use intersector::{LinkTextTarget, MAX_LINK_TARGETS};
@@ -265,6 +266,15 @@ pub fn read_page_text<S: ByteSource>(
     read_page_text_with_limits(pdf, page_id, options, Limits::PRODUCTION)
 }
 
+pub(crate) fn read_page_text_with_cache<S: ByteSource>(
+    pdf: &SourcePdf<S>,
+    page_id: ObjectId,
+    options: &TextOptions,
+    session_fonts: Option<SharedTextFontCache>,
+) -> Result<Vec<u8>> {
+    read_page_text_with_limits_and_cache(pdf, page_id, options, Limits::PRODUCTION, session_fonts)
+}
+
 /// Extracts bounded overlaid text captions for link annotation targets on
 /// `page_id` by reusing the page text interpreter with `TextBox::View`
 /// (`CropBox ∩ MediaBox`) clipping and no annotation appearance evaluation.
@@ -299,18 +309,20 @@ pub fn extract_link_captions<S: ByteSource>(
         &options,
         Limits::PRODUCTION,
         Some(&mut intersector),
+        None,
     )
     .ok()?;
     Some(intersector.finish())
 }
 
+#[cfg(test)]
 fn extract_page_content<S: ByteSource>(
     pdf: &SourcePdf<S>,
     page_id: ObjectId,
     options: &TextOptions,
     limits: Limits,
 ) -> std::result::Result<PdfTextContent, Decline> {
-    extract_page_content_inner(pdf, page_id, options, limits, None)
+    extract_page_content_inner(pdf, page_id, options, limits, None, None)
 }
 
 fn read_page_text_with_limits<S: ByteSource>(
@@ -319,10 +331,21 @@ fn read_page_text_with_limits<S: ByteSource>(
     options: &TextOptions,
     limits: Limits,
 ) -> Result<Vec<u8>> {
-    let content = match extract_page_content(pdf, page_id, options, limits) {
-        Ok(content) => content,
-        Err(_) => return Ok(b"null".to_vec()),
-    };
+    read_page_text_with_limits_and_cache(pdf, page_id, options, limits, None)
+}
+
+fn read_page_text_with_limits_and_cache<S: ByteSource>(
+    pdf: &SourcePdf<S>,
+    page_id: ObjectId,
+    options: &TextOptions,
+    limits: Limits,
+    session_fonts: Option<SharedTextFontCache>,
+) -> Result<Vec<u8>> {
+    let content =
+        match extract_page_content_inner(pdf, page_id, options, limits, None, session_fonts) {
+            Ok(content) => content,
+            Err(_) => return Ok(b"null".to_vec()),
+        };
     let mut output = BoundedPdfWriter::new(limits.max_output_json_bytes);
     let result = serde_json::to_writer(&mut output, &content);
     if output.limit_exceeded {
@@ -338,6 +361,7 @@ fn extract_page_content_inner<S: ByteSource>(
     options: &TextOptions,
     limits: Limits,
     intersector: Option<&mut LinkTextIntersector>,
+    session_fonts: Option<SharedTextFontCache>,
 ) -> std::result::Result<PdfTextContent, Decline> {
     let document = &pdf.document;
     let page_dict = document
@@ -400,6 +424,7 @@ fn extract_page_content_inner<S: ByteSource>(
         page_id_prefix,
         limits,
         remaining_content_bytes,
+        session_fonts,
     };
     extract_text(
         pdf,

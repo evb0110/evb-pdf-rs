@@ -777,16 +777,142 @@ fn vert_simd_row<S: Simd>(
     let max_u8 = u32x4::splat(simd, 255);
 
     if w_slice.len() <= 16 {
-        let mut tap_rows: [&[[u8; 16]]; 16] = [&[]; 16];
-        let mut tap_ws: [u32x4<S>; 16] = [rnd; 16];
+        let mut tap_offs = [0usize; 16];
+        let mut tap_w_raw = [0i16; 16];
         let mut n = 0usize;
         for (j, &w) in w_slice.iter().enumerate() {
             if w != 0 {
-                let row_off = (start_row + j) * src_stride + byte_lo;
-                tap_rows[n] = src[row_off..row_off + simd_len].as_chunks::<16>().0;
-                tap_ws[n] = u32x4::splat(simd, w as u32);
+                tap_offs[n] = (start_row + j) * src_stride + byte_lo;
+                tap_w_raw[n] = w;
                 n += 1;
             }
+        }
+        match n {
+            0 => {
+                dst.fill(0);
+                return;
+            }
+            1 if tap_w_raw[0] == i16::MAX => {
+                let off = tap_offs[0];
+                dst.copy_from_slice(&src[off..off + simd_len]);
+                return;
+            }
+            2 => {
+                let r0 = src[tap_offs[0]..tap_offs[0] + simd_len].as_chunks::<16>().0;
+                let r1 = src[tap_offs[1]..tap_offs[1] + simd_len].as_chunks::<16>().0;
+                let w0 = u32x4::splat(simd, tap_w_raw[0] as u32);
+                let w1 = u32x4::splat(simd, tap_w_raw[1] as u32);
+                for ((c0, c1), dst_chunk) in r0
+                    .iter()
+                    .zip(r1)
+                    .zip(dst.as_chunks_mut::<16>().0.iter_mut())
+                {
+                    let (lo0, hi0) = simd.widen_u8x16(u8x16::from_slice(simd, c0));
+                    let (v00, v01) = simd.widen_u16x8(lo0);
+                    let (v02, v03) = simd.widen_u16x8(hi0);
+                    let (lo1, hi1) = simd.widen_u8x16(u8x16::from_slice(simd, c1));
+                    let (v10, v11) = simd.widen_u16x8(lo1);
+                    let (v12, v13) = simd.widen_u16x8(hi1);
+                    let a0 = rnd + v00 * w0 + v10 * w1;
+                    let a1 = rnd + v01 * w0 + v11 * w1;
+                    let a2 = rnd + v02 * w0 + v12 * w1;
+                    let a3 = rnd + v03 * w0 + v13 * w1;
+                    let q0 = (a0 >> (PRECISION as u32)).min(max_u8);
+                    let q1 = (a1 >> (PRECISION as u32)).min(max_u8);
+                    let q2 = (a2 >> (PRECISION as u32)).min(max_u8);
+                    let q3 = (a3 >> (PRECISION as u32)).min(max_u8);
+                    let lo16 = simd.narrow_u32x4(q0, q1);
+                    let hi16 = simd.narrow_u32x4(q2, q3);
+                    simd.narrow_u16x8(lo16, hi16).store_slice(dst_chunk);
+                }
+                return;
+            }
+            3 => {
+                let r0 = src[tap_offs[0]..tap_offs[0] + simd_len].as_chunks::<16>().0;
+                let r1 = src[tap_offs[1]..tap_offs[1] + simd_len].as_chunks::<16>().0;
+                let r2 = src[tap_offs[2]..tap_offs[2] + simd_len].as_chunks::<16>().0;
+                let w0 = u32x4::splat(simd, tap_w_raw[0] as u32);
+                let w1 = u32x4::splat(simd, tap_w_raw[1] as u32);
+                let w2 = u32x4::splat(simd, tap_w_raw[2] as u32);
+                for (((c0, c1), c2), dst_chunk) in r0
+                    .iter()
+                    .zip(r1)
+                    .zip(r2)
+                    .zip(dst.as_chunks_mut::<16>().0.iter_mut())
+                {
+                    let (lo0, hi0) = simd.widen_u8x16(u8x16::from_slice(simd, c0));
+                    let (v00, v01) = simd.widen_u16x8(lo0);
+                    let (v02, v03) = simd.widen_u16x8(hi0);
+                    let (lo1, hi1) = simd.widen_u8x16(u8x16::from_slice(simd, c1));
+                    let (v10, v11) = simd.widen_u16x8(lo1);
+                    let (v12, v13) = simd.widen_u16x8(hi1);
+                    let (lo2, hi2) = simd.widen_u8x16(u8x16::from_slice(simd, c2));
+                    let (v20, v21) = simd.widen_u16x8(lo2);
+                    let (v22, v23) = simd.widen_u16x8(hi2);
+                    let a0 = rnd + v00 * w0 + v10 * w1 + v20 * w2;
+                    let a1 = rnd + v01 * w0 + v11 * w1 + v21 * w2;
+                    let a2 = rnd + v02 * w0 + v12 * w1 + v22 * w2;
+                    let a3 = rnd + v03 * w0 + v13 * w1 + v23 * w2;
+                    let q0 = (a0 >> (PRECISION as u32)).min(max_u8);
+                    let q1 = (a1 >> (PRECISION as u32)).min(max_u8);
+                    let q2 = (a2 >> (PRECISION as u32)).min(max_u8);
+                    let q3 = (a3 >> (PRECISION as u32)).min(max_u8);
+                    let lo16 = simd.narrow_u32x4(q0, q1);
+                    let hi16 = simd.narrow_u32x4(q2, q3);
+                    simd.narrow_u16x8(lo16, hi16).store_slice(dst_chunk);
+                }
+                return;
+            }
+            4 => {
+                let r0 = src[tap_offs[0]..tap_offs[0] + simd_len].as_chunks::<16>().0;
+                let r1 = src[tap_offs[1]..tap_offs[1] + simd_len].as_chunks::<16>().0;
+                let r2 = src[tap_offs[2]..tap_offs[2] + simd_len].as_chunks::<16>().0;
+                let r3 = src[tap_offs[3]..tap_offs[3] + simd_len].as_chunks::<16>().0;
+                let w0 = u32x4::splat(simd, tap_w_raw[0] as u32);
+                let w1 = u32x4::splat(simd, tap_w_raw[1] as u32);
+                let w2 = u32x4::splat(simd, tap_w_raw[2] as u32);
+                let w3 = u32x4::splat(simd, tap_w_raw[3] as u32);
+                for ((((c0, c1), c2), c3), dst_chunk) in r0
+                    .iter()
+                    .zip(r1)
+                    .zip(r2)
+                    .zip(r3)
+                    .zip(dst.as_chunks_mut::<16>().0.iter_mut())
+                {
+                    let (lo0, hi0) = simd.widen_u8x16(u8x16::from_slice(simd, c0));
+                    let (v00, v01) = simd.widen_u16x8(lo0);
+                    let (v02, v03) = simd.widen_u16x8(hi0);
+                    let (lo1, hi1) = simd.widen_u8x16(u8x16::from_slice(simd, c1));
+                    let (v10, v11) = simd.widen_u16x8(lo1);
+                    let (v12, v13) = simd.widen_u16x8(hi1);
+                    let (lo2, hi2) = simd.widen_u8x16(u8x16::from_slice(simd, c2));
+                    let (v20, v21) = simd.widen_u16x8(lo2);
+                    let (v22, v23) = simd.widen_u16x8(hi2);
+                    let (lo3, hi3) = simd.widen_u8x16(u8x16::from_slice(simd, c3));
+                    let (v30, v31) = simd.widen_u16x8(lo3);
+                    let (v32, v33) = simd.widen_u16x8(hi3);
+                    let a0 = rnd + v00 * w0 + v10 * w1 + v20 * w2 + v30 * w3;
+                    let a1 = rnd + v01 * w0 + v11 * w1 + v21 * w2 + v31 * w3;
+                    let a2 = rnd + v02 * w0 + v12 * w1 + v22 * w2 + v32 * w3;
+                    let a3 = rnd + v03 * w0 + v13 * w1 + v23 * w2 + v33 * w3;
+                    let q0 = (a0 >> (PRECISION as u32)).min(max_u8);
+                    let q1 = (a1 >> (PRECISION as u32)).min(max_u8);
+                    let q2 = (a2 >> (PRECISION as u32)).min(max_u8);
+                    let q3 = (a3 >> (PRECISION as u32)).min(max_u8);
+                    let lo16 = simd.narrow_u32x4(q0, q1);
+                    let hi16 = simd.narrow_u32x4(q2, q3);
+                    simd.narrow_u16x8(lo16, hi16).store_slice(dst_chunk);
+                }
+                return;
+            }
+            _ => {}
+        }
+        let mut tap_rows: [&[[u8; 16]]; 16] = [&[]; 16];
+        let mut tap_ws: [u32x4<S>; 16] = [rnd; 16];
+        for i in 0..n {
+            let row_off = tap_offs[i];
+            tap_rows[i] = src[row_off..row_off + simd_len].as_chunks::<16>().0;
+            tap_ws[i] = u32x4::splat(simd, tap_w_raw[i] as u32);
         }
         let rows = &tap_rows[..n];
         let ws = &tap_ws[..n];
@@ -1002,7 +1128,7 @@ fn compute_vert_span_scalar(
 
 /// 4-row-simultaneous horizontal Hermite pass on `x0..x1`: amortizes
 /// bound/weight loads 4x across four adjacent L1-resident vertical rows in
-/// integer GPR accumulators (avoiding GPR-to-SIMD lane-insert overhead).
+/// integer GPR accumulators with unrolled narrow-kernel fast paths (`ks <= 4`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn convolve_horiz_u8_4rows_range(
@@ -1022,8 +1148,132 @@ fn convolve_horiz_u8_4rows_range(
     let ks = h.kernel_size;
     let weights = &h.weights[x0 * ks..x1 * ks];
     let bounds = &h.bounds[x0..x1];
+    let row_len = src0.len().min(src1.len()).min(src2.len()).min(src3.len());
 
-    for (x, (bound, w_row)) in bounds.iter().zip(weights.chunks_exact(ks)).enumerate() {
+    let tail_start = match ks {
+        2 => {
+            let safe_end = bounds.partition_point(|b| (b.start - sx_lo) + 2 <= row_len);
+            for (x, (bound, w_row)) in bounds[..safe_end]
+                .iter()
+                .zip(weights.chunks_exact(2))
+                .enumerate()
+            {
+                let s = bound.start - sx_lo;
+                let w0 = i32::from(w_row[0]);
+                let w1 = i32::from(w_row[1]);
+                let p0 = &src0[s..s + 2];
+                let p1 = &src1[s..s + 2];
+                let p2 = &src2[s..s + 2];
+                let p3 = &src3[s..s + 2];
+                let a0 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p0[0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p0[1]).wrapping_mul(w1));
+                let a1 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p1[0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p1[1]).wrapping_mul(w1));
+                let a2 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p2[0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p2[1]).wrapping_mul(w1));
+                let a3 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p3[0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p3[1]).wrapping_mul(w1));
+                dst0[x] = (a0 >> PRECISION).clamp(0, 255) as u8;
+                dst1[x] = (a1 >> PRECISION).clamp(0, 255) as u8;
+                dst2[x] = (a2 >> PRECISION).clamp(0, 255) as u8;
+                dst3[x] = (a3 >> PRECISION).clamp(0, 255) as u8;
+            }
+            safe_end
+        }
+        3 => {
+            let safe_end = bounds.partition_point(|b| (b.start - sx_lo) + 3 <= row_len);
+            for (x, (bound, w_row)) in bounds[..safe_end]
+                .iter()
+                .zip(weights.chunks_exact(3))
+                .enumerate()
+            {
+                let s = bound.start - sx_lo;
+                let w0 = i32::from(w_row[0]);
+                let w1 = i32::from(w_row[1]);
+                let w2 = i32::from(w_row[2]);
+                let p0 = &src0[s..s + 3];
+                let p1 = &src1[s..s + 3];
+                let p2 = &src2[s..s + 3];
+                let p3 = &src3[s..s + 3];
+                let a0 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p0[0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p0[1]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p0[2]).wrapping_mul(w2));
+                let a1 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p1[0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p1[1]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p1[2]).wrapping_mul(w2));
+                let a2 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p2[0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p2[1]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p2[2]).wrapping_mul(w2));
+                let a3 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p3[0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p3[1]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p3[2]).wrapping_mul(w2));
+                dst0[x] = (a0 >> PRECISION).clamp(0, 255) as u8;
+                dst1[x] = (a1 >> PRECISION).clamp(0, 255) as u8;
+                dst2[x] = (a2 >> PRECISION).clamp(0, 255) as u8;
+                dst3[x] = (a3 >> PRECISION).clamp(0, 255) as u8;
+            }
+            safe_end
+        }
+        4 => {
+            let safe_end = bounds.partition_point(|b| (b.start - sx_lo) + 4 <= row_len);
+            for (x, (bound, w_row)) in bounds[..safe_end]
+                .iter()
+                .zip(weights.chunks_exact(4))
+                .enumerate()
+            {
+                let s = bound.start - sx_lo;
+                let w0 = i32::from(w_row[0]);
+                let w1 = i32::from(w_row[1]);
+                let w2 = i32::from(w_row[2]);
+                let w3 = i32::from(w_row[3]);
+                let p0 = &src0[s..s + 4];
+                let p1 = &src1[s..s + 4];
+                let p2 = &src2[s..s + 4];
+                let p3 = &src3[s..s + 4];
+                let a0 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p0[0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p0[1]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p0[2]).wrapping_mul(w2))
+                    .wrapping_add(i32::from(p0[3]).wrapping_mul(w3));
+                let a1 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p1[0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p1[1]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p1[2]).wrapping_mul(w2))
+                    .wrapping_add(i32::from(p1[3]).wrapping_mul(w3));
+                let a2 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p2[0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p2[1]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p2[2]).wrapping_mul(w2))
+                    .wrapping_add(i32::from(p2[3]).wrapping_mul(w3));
+                let a3 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p3[0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p3[1]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p3[2]).wrapping_mul(w2))
+                    .wrapping_add(i32::from(p3[3]).wrapping_mul(w3));
+                dst0[x] = (a0 >> PRECISION).clamp(0, 255) as u8;
+                dst1[x] = (a1 >> PRECISION).clamp(0, 255) as u8;
+                dst2[x] = (a2 >> PRECISION).clamp(0, 255) as u8;
+                dst3[x] = (a3 >> PRECISION).clamp(0, 255) as u8;
+            }
+            safe_end
+        }
+        _ => 0,
+    };
+
+    for (offset, (bound, w_row)) in bounds[tail_start..]
+        .iter()
+        .zip(weights[tail_start * ks..].chunks_exact(ks))
+        .enumerate()
+    {
+        let x = tail_start + offset;
         let start = bound.start - sx_lo;
         let end = start + bound.size;
         let w_slice = &w_row[..bound.size];
@@ -1938,6 +2188,223 @@ pub(crate) fn resample_luma_hermite_region(
     Some(out)
 }
 
+/// 2-row-simultaneous horizontal Hermite pass on `x0..x1` of interleaved `Rgb8`
+/// rows with unrolled narrow-kernel fast paths (`ks <= 4`) that avoid GPR spills.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn convolve_horiz_rgb_2rows_range(
+    src0: &[u8],
+    src1: &[u8],
+    dst0: &mut [u8],
+    dst1: &mut [u8],
+    h: &HermiteWeights,
+    x0: usize,
+    x1: usize,
+    sx_lo: usize,
+) {
+    let ks = h.kernel_size;
+    let weights = &h.weights[x0 * ks..x1 * ks];
+    let bounds = &h.bounds[x0..x1];
+    let d0 = dst0.as_chunks_mut::<3>().0;
+    let d1 = dst1.as_chunks_mut::<3>().0;
+    let s0 = src0.as_chunks::<3>().0;
+    let s1 = src1.as_chunks::<3>().0;
+    let row_len = s0.len().min(s1.len());
+
+    let tail_start = match ks {
+        2 => {
+            let safe_end = bounds.partition_point(|b| (b.start - sx_lo) + 2 <= row_len);
+            for (ox, (bound, w_row)) in bounds[..safe_end]
+                .iter()
+                .zip(weights.chunks_exact(2))
+                .enumerate()
+            {
+                let s = bound.start - sx_lo;
+                let w0 = i32::from(w_row[0]);
+                let w1 = i32::from(w_row[1]);
+                let p0 = &s0[s..s + 2];
+                let p1 = &s1[s..s + 2];
+                let r0 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p0[0][0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p0[1][0]).wrapping_mul(w1));
+                let g0 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p0[0][1]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p0[1][1]).wrapping_mul(w1));
+                let b0 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p0[0][2]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p0[1][2]).wrapping_mul(w1));
+                let r1 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p1[0][0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p1[1][0]).wrapping_mul(w1));
+                let g1 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p1[0][1]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p1[1][1]).wrapping_mul(w1));
+                let b1 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p1[0][2]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p1[1][2]).wrapping_mul(w1));
+                d0[ox] = [
+                    (r0 >> PRECISION).clamp(0, 255) as u8,
+                    (g0 >> PRECISION).clamp(0, 255) as u8,
+                    (b0 >> PRECISION).clamp(0, 255) as u8,
+                ];
+                d1[ox] = [
+                    (r1 >> PRECISION).clamp(0, 255) as u8,
+                    (g1 >> PRECISION).clamp(0, 255) as u8,
+                    (b1 >> PRECISION).clamp(0, 255) as u8,
+                ];
+            }
+            safe_end
+        }
+        3 => {
+            let safe_end = bounds.partition_point(|b| (b.start - sx_lo) + 3 <= row_len);
+            for (ox, (bound, w_row)) in bounds[..safe_end]
+                .iter()
+                .zip(weights.chunks_exact(3))
+                .enumerate()
+            {
+                let s = bound.start - sx_lo;
+                let w0 = i32::from(w_row[0]);
+                let w1 = i32::from(w_row[1]);
+                let w2 = i32::from(w_row[2]);
+                let p0 = &s0[s..s + 3];
+                let p1 = &s1[s..s + 3];
+                let r0 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p0[0][0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p0[1][0]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p0[2][0]).wrapping_mul(w2));
+                let g0 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p0[0][1]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p0[1][1]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p0[2][1]).wrapping_mul(w2));
+                let b0 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p0[0][2]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p0[1][2]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p0[2][2]).wrapping_mul(w2));
+                let r1 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p1[0][0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p1[1][0]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p1[2][0]).wrapping_mul(w2));
+                let g1 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p1[0][1]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p1[1][1]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p1[2][1]).wrapping_mul(w2));
+                let b1 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p1[0][2]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p1[1][2]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p1[2][2]).wrapping_mul(w2));
+                d0[ox] = [
+                    (r0 >> PRECISION).clamp(0, 255) as u8,
+                    (g0 >> PRECISION).clamp(0, 255) as u8,
+                    (b0 >> PRECISION).clamp(0, 255) as u8,
+                ];
+                d1[ox] = [
+                    (r1 >> PRECISION).clamp(0, 255) as u8,
+                    (g1 >> PRECISION).clamp(0, 255) as u8,
+                    (b1 >> PRECISION).clamp(0, 255) as u8,
+                ];
+            }
+            safe_end
+        }
+        4 => {
+            let safe_end = bounds.partition_point(|b| (b.start - sx_lo) + 4 <= row_len);
+            for (ox, (bound, w_row)) in bounds[..safe_end]
+                .iter()
+                .zip(weights.chunks_exact(4))
+                .enumerate()
+            {
+                let s = bound.start - sx_lo;
+                let w0 = i32::from(w_row[0]);
+                let w1 = i32::from(w_row[1]);
+                let w2 = i32::from(w_row[2]);
+                let w3 = i32::from(w_row[3]);
+                let p0 = &s0[s..s + 4];
+                let p1 = &s1[s..s + 4];
+                let r0 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p0[0][0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p0[1][0]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p0[2][0]).wrapping_mul(w2))
+                    .wrapping_add(i32::from(p0[3][0]).wrapping_mul(w3));
+                let g0 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p0[0][1]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p0[1][1]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p0[2][1]).wrapping_mul(w2))
+                    .wrapping_add(i32::from(p0[3][1]).wrapping_mul(w3));
+                let b0 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p0[0][2]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p0[1][2]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p0[2][2]).wrapping_mul(w2))
+                    .wrapping_add(i32::from(p0[3][2]).wrapping_mul(w3));
+                let r1 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p1[0][0]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p1[1][0]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p1[2][0]).wrapping_mul(w2))
+                    .wrapping_add(i32::from(p1[3][0]).wrapping_mul(w3));
+                let g1 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p1[0][1]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p1[1][1]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p1[2][1]).wrapping_mul(w2))
+                    .wrapping_add(i32::from(p1[3][1]).wrapping_mul(w3));
+                let b1 = ROUNDING_CONST
+                    .wrapping_add(i32::from(p1[0][2]).wrapping_mul(w0))
+                    .wrapping_add(i32::from(p1[1][2]).wrapping_mul(w1))
+                    .wrapping_add(i32::from(p1[2][2]).wrapping_mul(w2))
+                    .wrapping_add(i32::from(p1[3][2]).wrapping_mul(w3));
+                d0[ox] = [
+                    (r0 >> PRECISION).clamp(0, 255) as u8,
+                    (g0 >> PRECISION).clamp(0, 255) as u8,
+                    (b0 >> PRECISION).clamp(0, 255) as u8,
+                ];
+                d1[ox] = [
+                    (r1 >> PRECISION).clamp(0, 255) as u8,
+                    (g1 >> PRECISION).clamp(0, 255) as u8,
+                    (b1 >> PRECISION).clamp(0, 255) as u8,
+                ];
+            }
+            safe_end
+        }
+        _ => 0,
+    };
+
+    for (offset, (bound, w_row)) in bounds[tail_start..]
+        .iter()
+        .zip(weights[tail_start * ks..].chunks_exact(ks))
+        .enumerate()
+    {
+        let ox = tail_start + offset;
+        let start = bound.start - sx_lo;
+        let end = start + bound.size;
+        let mut r0 = ROUNDING_CONST;
+        let mut g0 = ROUNDING_CONST;
+        let mut b0 = ROUNDING_CONST;
+        let mut r1 = ROUNDING_CONST;
+        let mut g1 = ROUNDING_CONST;
+        let mut b1 = ROUNDING_CONST;
+        for ((p0, p1), &w) in s0[start..end]
+            .iter()
+            .zip(&s1[start..end])
+            .zip(&w_row[..bound.size])
+        {
+            let wi = i32::from(w);
+            r0 = r0.wrapping_add(i32::from(p0[0]).wrapping_mul(wi));
+            g0 = g0.wrapping_add(i32::from(p0[1]).wrapping_mul(wi));
+            b0 = b0.wrapping_add(i32::from(p0[2]).wrapping_mul(wi));
+            r1 = r1.wrapping_add(i32::from(p1[0]).wrapping_mul(wi));
+            g1 = g1.wrapping_add(i32::from(p1[1]).wrapping_mul(wi));
+            b1 = b1.wrapping_add(i32::from(p1[2]).wrapping_mul(wi));
+        }
+        d0[ox] = [
+            (r0 >> PRECISION).clamp(0, 255) as u8,
+            (g0 >> PRECISION).clamp(0, 255) as u8,
+            (b0 >> PRECISION).clamp(0, 255) as u8,
+        ];
+        d1[ox] = [
+            (r1 >> PRECISION).clamp(0, 255) as u8,
+            (g1 >> PRECISION).clamp(0, 255) as u8,
+            (b1 >> PRECISION).clamp(0, 255) as u8,
+        ];
+    }
+}
+
 /// 4-row-simultaneous horizontal Hermite pass on `x0..x1` of interleaved `Rgb8`
 /// rows whose pixel 0 corresponds to source column `sx_lo`.
 #[inline]
@@ -1956,74 +2423,8 @@ fn convolve_horiz_rgb_4rows_range(
     x1: usize,
     sx_lo: usize,
 ) {
-    let ks = h.kernel_size;
-    let weights = &h.weights[x0 * ks..x1 * ks];
-    let bounds = &h.bounds[x0..x1];
-    let d0 = dst0.as_chunks_mut::<3>().0;
-    let d1 = dst1.as_chunks_mut::<3>().0;
-    let d2 = dst2.as_chunks_mut::<3>().0;
-    let d3 = dst3.as_chunks_mut::<3>().0;
-    let s0 = src0.as_chunks::<3>().0;
-    let s1 = src1.as_chunks::<3>().0;
-    let s2 = src2.as_chunks::<3>().0;
-    let s3 = src3.as_chunks::<3>().0;
-
-    for (ox, (bound, w_row)) in bounds.iter().zip(weights.chunks_exact(ks)).enumerate() {
-        let start = bound.start - sx_lo;
-        let end = start + bound.size;
-        let mut r0 = ROUNDING_CONST;
-        let mut g0 = ROUNDING_CONST;
-        let mut b0 = ROUNDING_CONST;
-        let mut r1 = ROUNDING_CONST;
-        let mut g1 = ROUNDING_CONST;
-        let mut b1 = ROUNDING_CONST;
-        let mut r2 = ROUNDING_CONST;
-        let mut g2 = ROUNDING_CONST;
-        let mut b2 = ROUNDING_CONST;
-        let mut r3 = ROUNDING_CONST;
-        let mut g3 = ROUNDING_CONST;
-        let mut b3 = ROUNDING_CONST;
-        for (((p0, p1), (p2, p3)), &w) in s0[start..end]
-            .iter()
-            .zip(&s1[start..end])
-            .zip(s2[start..end].iter().zip(&s3[start..end]))
-            .zip(&w_row[..bound.size])
-        {
-            let wi = i32::from(w);
-            r0 = r0.wrapping_add(i32::from(p0[0]).wrapping_mul(wi));
-            g0 = g0.wrapping_add(i32::from(p0[1]).wrapping_mul(wi));
-            b0 = b0.wrapping_add(i32::from(p0[2]).wrapping_mul(wi));
-            r1 = r1.wrapping_add(i32::from(p1[0]).wrapping_mul(wi));
-            g1 = g1.wrapping_add(i32::from(p1[1]).wrapping_mul(wi));
-            b1 = b1.wrapping_add(i32::from(p1[2]).wrapping_mul(wi));
-            r2 = r2.wrapping_add(i32::from(p2[0]).wrapping_mul(wi));
-            g2 = g2.wrapping_add(i32::from(p2[1]).wrapping_mul(wi));
-            b2 = b2.wrapping_add(i32::from(p2[2]).wrapping_mul(wi));
-            r3 = r3.wrapping_add(i32::from(p3[0]).wrapping_mul(wi));
-            g3 = g3.wrapping_add(i32::from(p3[1]).wrapping_mul(wi));
-            b3 = b3.wrapping_add(i32::from(p3[2]).wrapping_mul(wi));
-        }
-        d0[ox] = [
-            (r0 >> PRECISION).clamp(0, 255) as u8,
-            (g0 >> PRECISION).clamp(0, 255) as u8,
-            (b0 >> PRECISION).clamp(0, 255) as u8,
-        ];
-        d1[ox] = [
-            (r1 >> PRECISION).clamp(0, 255) as u8,
-            (g1 >> PRECISION).clamp(0, 255) as u8,
-            (b1 >> PRECISION).clamp(0, 255) as u8,
-        ];
-        d2[ox] = [
-            (r2 >> PRECISION).clamp(0, 255) as u8,
-            (g2 >> PRECISION).clamp(0, 255) as u8,
-            (b2 >> PRECISION).clamp(0, 255) as u8,
-        ];
-        d3[ox] = [
-            (r3 >> PRECISION).clamp(0, 255) as u8,
-            (g3 >> PRECISION).clamp(0, 255) as u8,
-            (b3 >> PRECISION).clamp(0, 255) as u8,
-        ];
-    }
+    convolve_horiz_rgb_2rows_range(src0, src1, dst0, dst1, h, x0, x1, sx_lo);
+    convolve_horiz_rgb_2rows_range(src2, src3, dst2, dst3, h, x0, x1, sx_lo);
 }
 
 /// Horizontal Hermite pass on a sub-range `x0..x1` of an interleaved `Rgb8` row
