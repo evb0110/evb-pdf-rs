@@ -10,13 +10,19 @@
 //! than `Luma8`), and evaluating horizontal Hermite taps directly from packed
 //! bits with zero multiplications.
 
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use fearless_simd::{u32x4, u8x16, Level, Simd, SimdBase};
 use hayro_ccitt::{DecodeSettings, Decoder, EncodingMode};
 use hayro_interpret::hayro_syntax::object::dict::keys::{
     BITS_PER_COMPONENT, BLACK_IS_1, BPC, COLORSPACE, COLUMNS, CS, D, DECODE, DECODE_PARMS, DP,
-    ENCODED_BYTE_ALIGN, END_OF_BLOCK, END_OF_LINE, JBIG2_GLOBALS, K, MASK, ROWS, SMASK,
+    ENCODED_BYTE_ALIGN, END_OF_BLOCK, END_OF_LINE, JBIG2_GLOBALS, K, MASK, PREDICTOR, ROWS, SMASK,
 };
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Object, Stream};
 use hayro_interpret::hayro_syntax::Filter;
+use hayro_interpret::{ImageData, LumaData, RgbData};
+use zlib_rs::{Inflate, InflateFlush, Status};
 
 const PRECISION: i32 = 15;
 const ROUNDING_CONST: i32 = 1 << (PRECISION - 1);
@@ -407,6 +413,53 @@ pub(crate) struct HermiteWeights {
     weights_255: Vec<i32>,
     bounds: Vec<TapBounds>,
     kernel_size: usize,
+    all_non_negative: bool,
+}
+
+const MAX_HERMITE_CACHE_ENTRIES: usize = 8;
+
+/// Small bounded LRU cache of 1D Hermite filter tables shared across pan tiles
+/// at the same zoom within one `SinglePageSlice`.
+#[derive(Default)]
+pub(crate) struct HermiteWeightsCache {
+    entries: Vec<((usize, usize, bool), Arc<HermiteWeights>)>,
+}
+
+impl HermiteWeightsCache {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn get_or_build(
+        &mut self,
+        in_size: usize,
+        out_size: usize,
+        with_255: bool,
+    ) -> Option<Arc<HermiteWeights>> {
+        let key = (in_size, out_size, with_255);
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            let entry = self.entries.remove(pos);
+            let value = entry.1.clone();
+            self.entries.push(entry);
+            return Some(value);
+        }
+        // A table built with `with_255 = true` also satisfies `with_255 = false`.
+        if !with_255 {
+            let alt = (in_size, out_size, true);
+            if let Some(pos) = self.entries.iter().position(|(k, _)| *k == alt) {
+                let entry = self.entries.remove(pos);
+                let value = entry.1.clone();
+                self.entries.push(entry);
+                return Some(value);
+            }
+        }
+        let built = Arc::new(HermiteWeights::new(in_size, out_size, with_255)?);
+        if self.entries.len() >= MAX_HERMITE_CACHE_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, built.clone()));
+        Some(built)
+    }
 }
 
 impl HermiteWeights {
@@ -581,11 +634,14 @@ impl HermiteWeights {
             Vec::new()
         };
 
+        let all_non_negative = weights.iter().all(|&w| w >= 0);
+
         Some(Self {
             weights,
             weights_255,
             bounds,
             kernel_size,
+            all_non_negative,
         })
     }
 }
@@ -706,8 +762,247 @@ fn convolve_horiz_u8_row_range(
     }
 }
 
+#[inline(always)]
+fn vert_simd_row<S: Simd>(
+    simd: S,
+    src: &[u8],
+    src_stride: usize,
+    byte_lo: usize,
+    start_row: usize,
+    w_slice: &[i16],
+    dst: &mut [u8],
+) {
+    let simd_len = dst.len();
+    let rnd = u32x4::splat(simd, ROUNDING_CONST as u32);
+    let max_u8 = u32x4::splat(simd, 255);
+
+    if w_slice.len() <= 16 {
+        let mut tap_rows: [&[[u8; 16]]; 16] = [&[]; 16];
+        let mut tap_ws: [u32x4<S>; 16] = [rnd; 16];
+        let mut n = 0usize;
+        for (j, &w) in w_slice.iter().enumerate() {
+            if w != 0 {
+                let row_off = (start_row + j) * src_stride + byte_lo;
+                tap_rows[n] = src[row_off..row_off + simd_len].as_chunks::<16>().0;
+                tap_ws[n] = u32x4::splat(simd, w as u32);
+                n += 1;
+            }
+        }
+        let rows = &tap_rows[..n];
+        let ws = &tap_ws[..n];
+        for (chunk_idx, dst_chunk) in dst.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+            let mut a0 = rnd;
+            let mut a1 = rnd;
+            let mut a2 = rnd;
+            let mut a3 = rnd;
+            for (&row, &wv) in rows.iter().zip(ws) {
+                let bytes = u8x16::from_slice(simd, &row[chunk_idx]);
+                let (lo16, hi16) = simd.widen_u8x16(bytes);
+                let (v0, v1) = simd.widen_u16x8(lo16);
+                let (v2, v3) = simd.widen_u16x8(hi16);
+                a0 += v0 * wv;
+                a1 += v1 * wv;
+                a2 += v2 * wv;
+                a3 += v3 * wv;
+            }
+            let q0 = (a0 >> (PRECISION as u32)).min(max_u8);
+            let q1 = (a1 >> (PRECISION as u32)).min(max_u8);
+            let q2 = (a2 >> (PRECISION as u32)).min(max_u8);
+            let q3 = (a3 >> (PRECISION as u32)).min(max_u8);
+            let lo16 = simd.narrow_u32x4(q0, q1);
+            let hi16 = simd.narrow_u32x4(q2, q3);
+            simd.narrow_u16x8(lo16, hi16).store_slice(dst_chunk);
+        }
+        return;
+    }
+
+    for (chunk_idx, dst_chunk) in dst.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let col_off = byte_lo + chunk_idx * 16;
+        let mut a0 = rnd;
+        let mut a1 = rnd;
+        let mut a2 = rnd;
+        let mut a3 = rnd;
+        for (j, &w) in w_slice.iter().enumerate() {
+            if w == 0 {
+                continue;
+            }
+            let wv = u32x4::splat(simd, w as u32);
+            let row_off = (start_row + j) * src_stride + col_off;
+            let bytes = u8x16::from_slice(simd, &src[row_off..row_off + 16]);
+            let (lo16, hi16) = simd.widen_u8x16(bytes);
+            let (v0, v1) = simd.widen_u16x8(lo16);
+            let (v2, v3) = simd.widen_u16x8(hi16);
+            a0 += v0 * wv;
+            a1 += v1 * wv;
+            a2 += v2 * wv;
+            a3 += v3 * wv;
+        }
+        let q0 = (a0 >> (PRECISION as u32)).min(max_u8);
+        let q1 = (a1 >> (PRECISION as u32)).min(max_u8);
+        let q2 = (a2 >> (PRECISION as u32)).min(max_u8);
+        let q3 = (a3 >> (PRECISION as u32)).min(max_u8);
+        let lo16 = simd.narrow_u32x4(q0, q1);
+        let hi16 = simd.narrow_u32x4(q2, q3);
+        simd.narrow_u16x8(lo16, hi16).store_slice(dst_chunk);
+    }
+}
+
+/// Safe portable SIMD vertical Hermite pass over a contiguous byte span
+/// `byte_lo..byte_hi` of `src` (shared by both `Luma8` and interleaved `Rgb8`).
+///
+/// Accumulates all vertical taps in SIMD registers (`4 x u32x4` = 16 bytes)
+/// with zero heap allocation and bit-exact `i32` / `u32` fixed-point rounding.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn compute_vert_span_simd(
+    level: Level,
+    src: &[u8],
+    src_stride: usize,
+    byte_lo: usize,
+    byte_span: usize,
+    vw: &HermiteWeights,
+    dy: usize,
+    dst: &mut [u8],
+) {
+    let vb = vw.bounds[dy];
+    let w_slice = &vw.weights[dy * vw.kernel_size..dy * vw.kernel_size + vb.size];
+    if !vw.all_non_negative || byte_span < 16 {
+        compute_vert_span_scalar(src, src_stride, byte_lo, byte_span, vb.start, w_slice, dst);
+        return;
+    }
+
+    let simd_len = byte_span & !15;
+    fearless_simd::dispatch!(
+        level,
+        simd => vert_simd_row(simd, src, src_stride, byte_lo, vb.start, w_slice, &mut dst[..simd_len])
+    );
+    if simd_len < byte_span {
+        compute_vert_span_scalar(
+            src,
+            src_stride,
+            byte_lo + simd_len,
+            byte_span - simd_len,
+            vb.start,
+            w_slice,
+            &mut dst[simd_len..byte_span],
+        );
+    }
+}
+
+/// Batched 4-row vertical SIMD pass: dispatches once for four output rows.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn compute_vert_4rows_simd(
+    level: Level,
+    src: &[u8],
+    src_stride: usize,
+    byte_lo: usize,
+    byte_span: usize,
+    vw: &HermiteWeights,
+    dy0: usize,
+    v0: &mut [u8],
+    v1: &mut [u8],
+    v2: &mut [u8],
+    v3: &mut [u8],
+) {
+    if !vw.all_non_negative || byte_span < 16 {
+        let rows = [v0, v1, v2, v3];
+        for (r, dst) in rows.into_iter().enumerate() {
+            let dy = dy0 + r;
+            let vb = vw.bounds[dy];
+            let w_slice = &vw.weights[dy * vw.kernel_size..dy * vw.kernel_size + vb.size];
+            compute_vert_span_scalar(src, src_stride, byte_lo, byte_span, vb.start, w_slice, dst);
+        }
+        return;
+    }
+
+    let simd_len = byte_span & !15;
+    let ks = vw.kernel_size;
+    let b0 = vw.bounds[dy0];
+    let b1 = vw.bounds[dy0 + 1];
+    let b2 = vw.bounds[dy0 + 2];
+    let b3 = vw.bounds[dy0 + 3];
+    let w0 = &vw.weights[dy0 * ks..dy0 * ks + b0.size];
+    let w1 = &vw.weights[(dy0 + 1) * ks..(dy0 + 1) * ks + b1.size];
+    let w2 = &vw.weights[(dy0 + 2) * ks..(dy0 + 2) * ks + b2.size];
+    let w3 = &vw.weights[(dy0 + 3) * ks..(dy0 + 3) * ks + b3.size];
+
+    fearless_simd::dispatch!(
+        level,
+        simd => {
+            vert_simd_row(simd, src, src_stride, byte_lo, b0.start, w0, &mut v0[..simd_len]);
+            vert_simd_row(simd, src, src_stride, byte_lo, b1.start, w1, &mut v1[..simd_len]);
+            vert_simd_row(simd, src, src_stride, byte_lo, b2.start, w2, &mut v2[..simd_len]);
+            vert_simd_row(simd, src, src_stride, byte_lo, b3.start, w3, &mut v3[..simd_len]);
+        }
+    );
+
+    if simd_len < byte_span {
+        let tail_lo = byte_lo + simd_len;
+        let tail_span = byte_span - simd_len;
+        compute_vert_span_scalar(
+            src,
+            src_stride,
+            tail_lo,
+            tail_span,
+            b0.start,
+            w0,
+            &mut v0[simd_len..byte_span],
+        );
+        compute_vert_span_scalar(
+            src,
+            src_stride,
+            tail_lo,
+            tail_span,
+            b1.start,
+            w1,
+            &mut v1[simd_len..byte_span],
+        );
+        compute_vert_span_scalar(
+            src,
+            src_stride,
+            tail_lo,
+            tail_span,
+            b2.start,
+            w2,
+            &mut v2[simd_len..byte_span],
+        );
+        compute_vert_span_scalar(
+            src,
+            src_stride,
+            tail_lo,
+            tail_span,
+            b3.start,
+            w3,
+            &mut v3[simd_len..byte_span],
+        );
+    }
+}
+
+#[inline]
+fn compute_vert_span_scalar(
+    src: &[u8],
+    src_stride: usize,
+    byte_lo: usize,
+    byte_span: usize,
+    start_row: usize,
+    w_slice: &[i16],
+    dst: &mut [u8],
+) {
+    for (col, out) in dst[..byte_span].iter_mut().enumerate() {
+        let mut acc = ROUNDING_CONST;
+        let col_off = byte_lo + col;
+        for (j, &w) in w_slice.iter().enumerate() {
+            let p = src[(start_row + j) * src_stride + col_off];
+            acc = acc.wrapping_add(i32::from(p).wrapping_mul(i32::from(w)));
+        }
+        *out = (acc >> PRECISION).clamp(0, 255) as u8;
+    }
+}
+
 /// 4-row-simultaneous horizontal Hermite pass on `x0..x1`: amortizes
-/// bound/weight loads 4x across four adjacent L1-resident vertical rows.
+/// bound/weight loads 4x across four adjacent L1-resident vertical rows in
+/// integer GPR accumulators (avoiding GPR-to-SIMD lane-insert overhead).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn convolve_horiz_u8_4rows_range(
@@ -722,18 +1017,20 @@ fn convolve_horiz_u8_4rows_range(
     h: &HermiteWeights,
     x0: usize,
     x1: usize,
+    sx_lo: usize,
 ) {
     let ks = h.kernel_size;
     let weights = &h.weights[x0 * ks..x1 * ks];
-    for (x, (bound, w_row)) in h.bounds[x0..x1]
-        .iter()
-        .zip(weights.chunks_exact(ks))
-        .enumerate()
-    {
-        let start = bound.start;
+    let bounds = &h.bounds[x0..x1];
+
+    for (x, (bound, w_row)) in bounds.iter().zip(weights.chunks_exact(ks)).enumerate() {
+        let start = bound.start - sx_lo;
         let end = start + bound.size;
         let w_slice = &w_row[..bound.size];
-        let mut acc = [ROUNDING_CONST; 4];
+        let mut a0 = ROUNDING_CONST;
+        let mut a1 = ROUNDING_CONST;
+        let mut a2 = ROUNDING_CONST;
+        let mut a3 = ROUNDING_CONST;
         for (((&p0, &p1), (&p2, &p3)), &w) in src0[start..end]
             .iter()
             .zip(&src1[start..end])
@@ -741,15 +1038,15 @@ fn convolve_horiz_u8_4rows_range(
             .zip(w_slice)
         {
             let wi = i32::from(w);
-            acc[0] = acc[0].wrapping_add(i32::from(p0).wrapping_mul(wi));
-            acc[1] = acc[1].wrapping_add(i32::from(p1).wrapping_mul(wi));
-            acc[2] = acc[2].wrapping_add(i32::from(p2).wrapping_mul(wi));
-            acc[3] = acc[3].wrapping_add(i32::from(p3).wrapping_mul(wi));
+            a0 = a0.wrapping_add(i32::from(p0).wrapping_mul(wi));
+            a1 = a1.wrapping_add(i32::from(p1).wrapping_mul(wi));
+            a2 = a2.wrapping_add(i32::from(p2).wrapping_mul(wi));
+            a3 = a3.wrapping_add(i32::from(p3).wrapping_mul(wi));
         }
-        dst0[x] = (acc[0] >> PRECISION).clamp(0, 255) as u8;
-        dst1[x] = (acc[1] >> PRECISION).clamp(0, 255) as u8;
-        dst2[x] = (acc[2] >> PRECISION).clamp(0, 255) as u8;
-        dst3[x] = (acc[3] >> PRECISION).clamp(0, 255) as u8;
+        dst0[x] = (a0 >> PRECISION).clamp(0, 255) as u8;
+        dst1[x] = (a1 >> PRECISION).clamp(0, 255) as u8;
+        dst2[x] = (a2 >> PRECISION).clamp(0, 255) as u8;
+        dst3[x] = (a3 >> PRECISION).clamp(0, 255) as u8;
     }
 }
 
@@ -761,6 +1058,7 @@ fn convolve_horiz_u8_4rows_range(
 /// (`base += w`, `-w` on `0` bits) per source row so both black-on-white and
 /// white-on-black text scans only touch ~10–15% of pixels.
 pub(crate) fn resample_packed_bilevel_hermite_region(
+    weights_cache: &RefCell<HermiteWeightsCache>,
     packed: &PackedBilevel,
     dst_w: u32,
     dst_h: u32,
@@ -778,16 +1076,16 @@ pub(crate) fn resample_packed_bilevel_hermite_region(
     let out_h = y1 - y0;
 
     let h_weights = if src_w != dw {
-        Some(HermiteWeights::new(
-            src_w,
-            dw,
-            src_h == dh && crop.is_none(),
-        )?)
+        Some(
+            weights_cache
+                .borrow_mut()
+                .get_or_build(src_w, dw, src_h == dh && crop.is_none())?,
+        )
     } else {
         None
     };
     let v_weights = if src_h != dh {
-        Some(HermiteWeights::new(src_h, dh, true)?)
+        Some(weights_cache.borrow_mut().get_or_build(src_h, dh, true)?)
     } else {
         None
     };
@@ -1041,6 +1339,7 @@ pub(crate) fn resample_packed_bilevel_hermite_region(
                     hw,
                     x0,
                     x1,
+                    0,
                 );
                 pending_count = 0;
             }
@@ -1216,10 +1515,281 @@ fn try_decode_jbig2_bilevel_packed(
     })
 }
 
+fn flate_zlib_body(data: &[u8]) -> Option<&[u8]> {
+    let [cmf, flg, body @ ..] = data else {
+        return None;
+    };
+    let is_deflate = (cmf & 0x0f) == 0x08;
+    let check_ok = ((u16::from(*cmf) << 8) | u16::from(*flg)).is_multiple_of(31);
+    let no_dict = (flg & 0x20) == 0;
+    (is_deflate && check_ok && no_dict).then_some(body)
+}
+
+fn has_no_flate_predictor(dict: &Dict<'_>) -> bool {
+    let params = dict
+        .get::<Dict<'_>>(DECODE_PARMS)
+        .or_else(|| dict.get::<Dict<'_>>(DP))
+        .or_else(|| {
+            dict.get::<Array<'_>>(DECODE_PARMS)
+                .or_else(|| dict.get::<Array<'_>>(DP))
+                .and_then(|a| a.iter::<Dict<'_>>().next())
+        });
+    match params {
+        None => true,
+        Some(p) => p.get::<u32>(PREDICTOR).is_none_or(|pred| pred == 1),
+    }
+}
+
+fn inflate_exact_flate(raw: &[u8], expected_len: usize) -> Option<Vec<u8>> {
+    let mut input = flate_zlib_body(raw).unwrap_or(raw);
+    let mut out = vec![0u8; expected_len];
+    let mut inflater = Inflate::new(false, 15);
+    let mut written = 0usize;
+    loop {
+        let before_in = inflater.total_in();
+        let before_out = inflater.total_out();
+        let res = inflater.decompress(input, &mut out[written..], InflateFlush::NoFlush);
+        let consumed = (inflater.total_in() - before_in) as usize;
+        let produced = (inflater.total_out() - before_out) as usize;
+        written += produced;
+        input = input.get(consumed..).unwrap_or_default();
+        match res {
+            Ok(Status::StreamEnd) => {
+                if written < expected_len {
+                    return None;
+                }
+                return Some(out);
+            }
+            Ok(Status::Ok | Status::BufError) => {
+                if written == expected_len {
+                    // Exact image payload already decoded (some encoders trail extra bytes).
+                    return Some(out);
+                }
+                if consumed == 0 && produced == 0 {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Try to decode a single-filter `FlateDecode` 1-bit `ImageMask` stencil stream
+/// (without predictor) directly into a compact 1-bit `PackedBilevel` bitmap
+/// using SIMD `zlib-rs` (8x smaller than `Luma8`).
+pub(crate) fn try_decode_flate_stencil_packed(
+    stream: &Stream<'_>,
+    width: u32,
+    height: u32,
+    interpolate: bool,
+) -> Option<PackedBilevel> {
+    try_decode_flate_bilevel_packed(stream, width, height, interpolate, true)
+}
+
+/// Try to decode a single-filter `FlateDecode` 1-bit `DeviceGray` raster image
+/// (without predictor, `/Mask`, or `/SMask`) directly into a compact 1-bit
+/// `PackedBilevel` bitmap using SIMD `zlib-rs` (8x smaller than `Luma8`).
+pub(crate) fn try_decode_flate_raster_packed(
+    stream: &Stream<'_>,
+    width: u32,
+    height: u32,
+    interpolate: bool,
+) -> Option<PackedBilevel> {
+    let dict = stream.dict();
+    if dict.contains_key(SMASK) || dict.contains_key(MASK) {
+        return None;
+    }
+    let bpc = dict
+        .get::<u32>(BITS_PER_COMPONENT)
+        .or_else(|| dict.get::<u32>(BPC))?;
+    if bpc != 1 {
+        return None;
+    }
+    let cs = dict
+        .get::<Object<'_>>(CS)
+        .or_else(|| dict.get::<Object<'_>>(COLORSPACE))?;
+    match cs {
+        Object::Name(name) if matches!(name.as_ref(), b"DeviceGray" | b"G") => {}
+        _ => return None,
+    }
+    try_decode_flate_bilevel_packed(stream, width, height, interpolate, false)
+}
+
+fn try_decode_flate_bilevel_packed(
+    stream: &Stream<'_>,
+    width: u32,
+    height: u32,
+    interpolate: bool,
+    invert_mask: bool,
+) -> Option<PackedBilevel> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let filters = stream.filters();
+    if filters.len() != 1 || filters[0] != Filter::FlateDecode {
+        return None;
+    }
+    let dict = stream.dict();
+    if !has_no_flate_predictor(dict) {
+        return None;
+    }
+    let invert_decode = match dict
+        .get::<Array<'_>>(DECODE)
+        .or_else(|| dict.get::<Array<'_>>(D))
+    {
+        None => false,
+        Some(arr) => {
+            let mut vals = arr.iter::<f32>();
+            let d0 = vals.next()?;
+            let d1 = vals.next()?;
+            if vals.next().is_some() {
+                return None;
+            }
+            if d0 == 0.0 && d1 == 1.0 {
+                false
+            } else if d0 == 1.0 && d1 == 0.0 {
+                true
+            } else {
+                return None;
+            }
+        }
+    };
+
+    let stride = (width as usize).div_ceil(8);
+    let total_bytes = stride.checked_mul(height as usize)?;
+    let raw = stream.raw_data();
+    let mut data = inflate_exact_flate(&raw, total_bytes)?;
+
+    let xor_mask: u8 = if invert_decode ^ invert_mask {
+        0xFF
+    } else {
+        0x00
+    };
+    let tail_bits = width as usize % 8;
+    let padding_mask: u8 = if tail_bits == 0 {
+        0xFF
+    } else {
+        !0u8 << (8 - tail_bits)
+    };
+    if xor_mask != 0 {
+        for b in &mut data {
+            *b ^= xor_mask;
+        }
+    }
+    if padding_mask != 0xFF {
+        for row in data.chunks_exact_mut(stride) {
+            row[stride - 1] &= padding_mask;
+        }
+    }
+
+    Some(PackedBilevel {
+        data,
+        width,
+        height,
+        stride,
+        interpolate,
+        scale_factors: (1.0, 1.0),
+    })
+}
+
+/// Try to decode a single-filter 8-bit `FlateDecode` `DeviceGray` or `DeviceRGB`
+/// raster image (without predictor, `/Mask`, or `/SMask`) directly into an
+/// exact-sized buffer using SIMD `zlib-rs` without doubling reallocations.
+pub(crate) fn try_decode_flate_u8_raster(
+    stream: &Stream<'_>,
+    width: u32,
+    height: u32,
+    interpolate: bool,
+) -> Option<ImageData> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let filters = stream.filters();
+    if filters.len() != 1 || filters[0] != Filter::FlateDecode {
+        return None;
+    }
+    let dict = stream.dict();
+    if dict.contains_key(SMASK) || dict.contains_key(MASK) || !has_no_flate_predictor(dict) {
+        return None;
+    }
+    let bpc = dict
+        .get::<u32>(BITS_PER_COMPONENT)
+        .or_else(|| dict.get::<u32>(BPC))?;
+    if bpc != 8 {
+        return None;
+    }
+    let cs = dict
+        .get::<Object<'_>>(CS)
+        .or_else(|| dict.get::<Object<'_>>(COLORSPACE))?;
+    let channels = match cs {
+        Object::Name(name) if matches!(name.as_ref(), b"DeviceGray" | b"G") => 1usize,
+        Object::Name(name) if matches!(name.as_ref(), b"DeviceRGB" | b"RGB") => 3usize,
+        _ => return None,
+    };
+    let invert_decode = match dict
+        .get::<Array<'_>>(DECODE)
+        .or_else(|| dict.get::<Array<'_>>(D))
+    {
+        None => false,
+        Some(arr) => {
+            let mut vals = arr.iter::<f32>();
+            let mut first = None;
+            for _ in 0..channels {
+                let d0 = vals.next()?;
+                let d1 = vals.next()?;
+                let inv = if d0 == 0.0 && d1 == 1.0 {
+                    false
+                } else if d0 == 1.0 && d1 == 0.0 {
+                    true
+                } else {
+                    return None;
+                };
+                if *first.get_or_insert(inv) != inv {
+                    return None;
+                }
+            }
+            if vals.next().is_some() {
+                return None;
+            }
+            first.unwrap_or(false)
+        }
+    };
+
+    let total_bytes = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(channels)?;
+    let raw = stream.raw_data();
+    let mut data = inflate_exact_flate(&raw, total_bytes)?;
+    if invert_decode {
+        for b in &mut data {
+            *b = 255 - *b;
+        }
+    }
+    if channels == 1 {
+        Some(ImageData::Luma(LumaData {
+            data,
+            width,
+            height,
+            interpolate,
+            scale_factors: (1.0, 1.0),
+        }))
+    } else {
+        Some(ImageData::Rgb(RgbData {
+            data,
+            width,
+            height,
+            interpolate,
+            scale_factors: (1.0, 1.0),
+        }))
+    }
+}
+
 /// Resample a cropped destination rectangle `(x0, y0, x1, y1)` of an 8-bit `Luma`
 /// image using exact `pic-scale` 0.7.16 Hermite weights (vertical-first, then
 /// horizontal), touching only the source columns and rows that contribute to the crop.
 pub(crate) fn resample_luma_hermite_region(
+    level: Level,
+    weights_cache: &RefCell<HermiteWeightsCache>,
     src: &[u8],
     src_w: u32,
     src_h: u32,
@@ -1246,12 +1816,12 @@ pub(crate) fn resample_luma_hermite_region(
     let out_h = y1 - y0;
 
     let h_weights = if sw != dw {
-        Some(HermiteWeights::new(sw, dw, false)?)
+        Some(weights_cache.borrow_mut().get_or_build(sw, dw, false)?)
     } else {
         None
     };
     let v_weights = if sh != dh {
-        Some(HermiteWeights::new(sh, dh, false)?)
+        Some(weights_cache.borrow_mut().get_or_build(sh, dh, false)?)
     } else {
         None
     };
@@ -1265,8 +1835,31 @@ pub(crate) fn resample_luma_hermite_region(
             }
             return Some(out);
         };
-        for (oy, y) in (y0..y1).enumerate() {
-            let src_row = &src[y * sw..(y + 1) * sw];
+        let mut y_idx = y0;
+        let mut oy = 0usize;
+        while y_idx + 4 <= y1 {
+            let (d0, rest) = out[oy * out_w..(oy + 4) * out_w].split_at_mut(out_w);
+            let (d1, rest) = rest.split_at_mut(out_w);
+            let (d2, d3) = rest.split_at_mut(out_w);
+            convolve_horiz_u8_4rows_range(
+                &src[y_idx * sw..(y_idx + 1) * sw],
+                &src[(y_idx + 1) * sw..(y_idx + 2) * sw],
+                &src[(y_idx + 2) * sw..(y_idx + 3) * sw],
+                &src[(y_idx + 3) * sw..(y_idx + 4) * sw],
+                d0,
+                d1,
+                d2,
+                d3,
+                hw,
+                x0,
+                x1,
+                0,
+            );
+            y_idx += 4;
+            oy += 4;
+        }
+        while y_idx < y1 {
+            let src_row = &src[y_idx * sw..(y_idx + 1) * sw];
             convolve_horiz_u8_row_range(
                 src_row,
                 &mut out[oy * out_w..(oy + 1) * out_w],
@@ -1274,6 +1867,8 @@ pub(crate) fn resample_luma_hermite_region(
                 x0,
                 x1,
             );
+            y_idx += 1;
+            oy += 1;
         }
         return Some(out);
     };
@@ -1286,23 +1881,6 @@ pub(crate) fn resample_luma_hermite_region(
         (x0, x1)
     };
     let sx_span = sx_hi - sx_lo;
-    let mut acc = vec![0i32; sx_span];
-
-    let compute_vert_span = |dy: usize, acc: &mut [i32], dst: &mut [u8]| {
-        let vb = vw.bounds[dy];
-        let w_slice = &vw.weights[dy * vw.kernel_size..dy * vw.kernel_size + vb.size];
-        acc.fill(ROUNDING_CONST);
-        for (j, &w) in w_slice.iter().enumerate() {
-            let wi = i32::from(w);
-            let row = &src[(vb.start + j) * sw + sx_lo..(vb.start + j) * sw + sx_hi];
-            for (a, &p) in acc.iter_mut().zip(row) {
-                *a = a.wrapping_add(i32::from(p).wrapping_mul(wi));
-            }
-        }
-        for (d, &a) in dst.iter_mut().zip(acc.iter()) {
-            *d = (a >> PRECISION).clamp(0, 255) as u8;
-        }
-    };
 
     if let Some(ref hw) = h_weights {
         let ks = hw.kernel_size;
@@ -1311,51 +1889,20 @@ pub(crate) fn resample_luma_hermite_region(
         let mut y_idx = y0;
         let mut oy = 0usize;
         while y_idx + 4 <= y1 {
-            for r in 0..4 {
-                compute_vert_span(
-                    y_idx + r,
-                    &mut acc,
-                    &mut vert_batch[r * sx_span..(r + 1) * sx_span],
-                );
-            }
-            let (v0, rest) = vert_batch.split_at(sx_span);
-            let (v1, rest) = rest.split_at(sx_span);
-            let (v2, v3) = rest.split_at(sx_span);
+            let (v0, rest) = vert_batch.split_at_mut(sx_span);
+            let (v1, rest) = rest.split_at_mut(sx_span);
+            let (v2, v3) = rest.split_at_mut(sx_span);
+            compute_vert_4rows_simd(level, src, sw, sx_lo, sx_span, vw, y_idx, v0, v1, v2, v3);
             let (d0, rest) = out[oy * out_w..(oy + 4) * out_w].split_at_mut(out_w);
             let (d1, rest) = rest.split_at_mut(out_w);
             let (d2, d3) = rest.split_at_mut(out_w);
-            for (ox, (bound, w_row)) in hw.bounds[x0..x1]
-                .iter()
-                .zip(h_slice.chunks_exact(ks))
-                .enumerate()
-            {
-                let start = bound.start - sx_lo;
-                let end = start + bound.size;
-                let w_taps = &w_row[..bound.size];
-                let mut a4 = [ROUNDING_CONST; 4];
-                for (((&p0, &p1), (&p2, &p3)), &w) in v0[start..end]
-                    .iter()
-                    .zip(&v1[start..end])
-                    .zip(v2[start..end].iter().zip(&v3[start..end]))
-                    .zip(w_taps)
-                {
-                    let wi = i32::from(w);
-                    a4[0] = a4[0].wrapping_add(i32::from(p0).wrapping_mul(wi));
-                    a4[1] = a4[1].wrapping_add(i32::from(p1).wrapping_mul(wi));
-                    a4[2] = a4[2].wrapping_add(i32::from(p2).wrapping_mul(wi));
-                    a4[3] = a4[3].wrapping_add(i32::from(p3).wrapping_mul(wi));
-                }
-                d0[ox] = (a4[0] >> PRECISION).clamp(0, 255) as u8;
-                d1[ox] = (a4[1] >> PRECISION).clamp(0, 255) as u8;
-                d2[ox] = (a4[2] >> PRECISION).clamp(0, 255) as u8;
-                d3[ox] = (a4[3] >> PRECISION).clamp(0, 255) as u8;
-            }
+            convolve_horiz_u8_4rows_range(v0, v1, v2, v3, d0, d1, d2, d3, hw, x0, x1, sx_lo);
             y_idx += 4;
             oy += 4;
         }
         while y_idx < y1 {
             let v0 = &mut vert_batch[..sx_span];
-            compute_vert_span(y_idx, &mut acc, v0);
+            compute_vert_span_simd(level, src, sw, sx_lo, sx_span, vw, y_idx, v0);
             let dst_row = &mut out[oy * out_w..(oy + 1) * out_w];
             for ((dst, bound), w_row) in dst_row
                 .iter_mut()
@@ -1375,11 +1922,108 @@ pub(crate) fn resample_luma_hermite_region(
         }
     } else {
         for (oy, dy) in (y0..y1).enumerate() {
-            compute_vert_span(dy, &mut acc, &mut out[oy * out_w..(oy + 1) * out_w]);
+            compute_vert_span_simd(
+                level,
+                src,
+                sw,
+                sx_lo,
+                sx_span,
+                vw,
+                dy,
+                &mut out[oy * out_w..(oy + 1) * out_w],
+            );
         }
     }
 
     Some(out)
+}
+
+/// 4-row-simultaneous horizontal Hermite pass on `x0..x1` of interleaved `Rgb8`
+/// rows whose pixel 0 corresponds to source column `sx_lo`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn convolve_horiz_rgb_4rows_range(
+    src0: &[u8],
+    src1: &[u8],
+    src2: &[u8],
+    src3: &[u8],
+    dst0: &mut [u8],
+    dst1: &mut [u8],
+    dst2: &mut [u8],
+    dst3: &mut [u8],
+    h: &HermiteWeights,
+    x0: usize,
+    x1: usize,
+    sx_lo: usize,
+) {
+    let ks = h.kernel_size;
+    let weights = &h.weights[x0 * ks..x1 * ks];
+    let bounds = &h.bounds[x0..x1];
+    let d0 = dst0.as_chunks_mut::<3>().0;
+    let d1 = dst1.as_chunks_mut::<3>().0;
+    let d2 = dst2.as_chunks_mut::<3>().0;
+    let d3 = dst3.as_chunks_mut::<3>().0;
+    let s0 = src0.as_chunks::<3>().0;
+    let s1 = src1.as_chunks::<3>().0;
+    let s2 = src2.as_chunks::<3>().0;
+    let s3 = src3.as_chunks::<3>().0;
+
+    for (ox, (bound, w_row)) in bounds.iter().zip(weights.chunks_exact(ks)).enumerate() {
+        let start = bound.start - sx_lo;
+        let end = start + bound.size;
+        let mut r0 = ROUNDING_CONST;
+        let mut g0 = ROUNDING_CONST;
+        let mut b0 = ROUNDING_CONST;
+        let mut r1 = ROUNDING_CONST;
+        let mut g1 = ROUNDING_CONST;
+        let mut b1 = ROUNDING_CONST;
+        let mut r2 = ROUNDING_CONST;
+        let mut g2 = ROUNDING_CONST;
+        let mut b2 = ROUNDING_CONST;
+        let mut r3 = ROUNDING_CONST;
+        let mut g3 = ROUNDING_CONST;
+        let mut b3 = ROUNDING_CONST;
+        for (((p0, p1), (p2, p3)), &w) in s0[start..end]
+            .iter()
+            .zip(&s1[start..end])
+            .zip(s2[start..end].iter().zip(&s3[start..end]))
+            .zip(&w_row[..bound.size])
+        {
+            let wi = i32::from(w);
+            r0 = r0.wrapping_add(i32::from(p0[0]).wrapping_mul(wi));
+            g0 = g0.wrapping_add(i32::from(p0[1]).wrapping_mul(wi));
+            b0 = b0.wrapping_add(i32::from(p0[2]).wrapping_mul(wi));
+            r1 = r1.wrapping_add(i32::from(p1[0]).wrapping_mul(wi));
+            g1 = g1.wrapping_add(i32::from(p1[1]).wrapping_mul(wi));
+            b1 = b1.wrapping_add(i32::from(p1[2]).wrapping_mul(wi));
+            r2 = r2.wrapping_add(i32::from(p2[0]).wrapping_mul(wi));
+            g2 = g2.wrapping_add(i32::from(p2[1]).wrapping_mul(wi));
+            b2 = b2.wrapping_add(i32::from(p2[2]).wrapping_mul(wi));
+            r3 = r3.wrapping_add(i32::from(p3[0]).wrapping_mul(wi));
+            g3 = g3.wrapping_add(i32::from(p3[1]).wrapping_mul(wi));
+            b3 = b3.wrapping_add(i32::from(p3[2]).wrapping_mul(wi));
+        }
+        d0[ox] = [
+            (r0 >> PRECISION).clamp(0, 255) as u8,
+            (g0 >> PRECISION).clamp(0, 255) as u8,
+            (b0 >> PRECISION).clamp(0, 255) as u8,
+        ];
+        d1[ox] = [
+            (r1 >> PRECISION).clamp(0, 255) as u8,
+            (g1 >> PRECISION).clamp(0, 255) as u8,
+            (b1 >> PRECISION).clamp(0, 255) as u8,
+        ];
+        d2[ox] = [
+            (r2 >> PRECISION).clamp(0, 255) as u8,
+            (g2 >> PRECISION).clamp(0, 255) as u8,
+            (b2 >> PRECISION).clamp(0, 255) as u8,
+        ];
+        d3[ox] = [
+            (r3 >> PRECISION).clamp(0, 255) as u8,
+            (g3 >> PRECISION).clamp(0, 255) as u8,
+            (b3 >> PRECISION).clamp(0, 255) as u8,
+        ];
+    }
 }
 
 /// Horizontal Hermite pass on a sub-range `x0..x1` of an interleaved `Rgb8` row
@@ -1428,6 +2072,8 @@ fn convolve_horiz_rgb_row_range(
 /// image using exact `pic-scale` 0.7.16 Hermite weights (vertical-first, then
 /// horizontal), touching only the source columns and rows that contribute to the crop.
 pub(crate) fn resample_rgb_hermite_region(
+    level: Level,
+    weights_cache: &RefCell<HermiteWeightsCache>,
     src: &[u8],
     src_w: u32,
     src_h: u32,
@@ -1456,12 +2102,12 @@ pub(crate) fn resample_rgb_hermite_region(
     let out_stride = out_w * 3;
 
     let h_weights = if sw != dw {
-        Some(HermiteWeights::new(sw, dw, false)?)
+        Some(weights_cache.borrow_mut().get_or_build(sw, dw, false)?)
     } else {
         None
     };
     let v_weights = if sh != dh {
-        Some(HermiteWeights::new(sh, dh, false)?)
+        Some(weights_cache.borrow_mut().get_or_build(sh, dh, false)?)
     } else {
         None
     };
@@ -1476,8 +2122,31 @@ pub(crate) fn resample_rgb_hermite_region(
             }
             return Some(out);
         };
-        for (oy, y) in (y0..y1).enumerate() {
-            let src_row = &src[y * src_stride..(y + 1) * src_stride];
+        let mut y_idx = y0;
+        let mut oy = 0usize;
+        while y_idx + 4 <= y1 {
+            let (d0, rest) = out[oy * out_stride..(oy + 4) * out_stride].split_at_mut(out_stride);
+            let (d1, rest) = rest.split_at_mut(out_stride);
+            let (d2, d3) = rest.split_at_mut(out_stride);
+            convolve_horiz_rgb_4rows_range(
+                &src[y_idx * src_stride..(y_idx + 1) * src_stride],
+                &src[(y_idx + 1) * src_stride..(y_idx + 2) * src_stride],
+                &src[(y_idx + 2) * src_stride..(y_idx + 3) * src_stride],
+                &src[(y_idx + 3) * src_stride..(y_idx + 4) * src_stride],
+                d0,
+                d1,
+                d2,
+                d3,
+                hw,
+                x0,
+                x1,
+                0,
+            );
+            y_idx += 4;
+            oy += 4;
+        }
+        while y_idx < y1 {
+            let src_row = &src[y_idx * src_stride..(y_idx + 1) * src_stride];
             convolve_horiz_rgb_row_range(
                 src_row,
                 &mut out[oy * out_stride..(oy + 1) * out_stride],
@@ -1486,6 +2155,8 @@ pub(crate) fn resample_rgb_hermite_region(
                 x1,
                 0,
             );
+            y_idx += 1;
+            oy += 1;
         }
         return Some(out);
     };
@@ -1500,43 +2171,49 @@ pub(crate) fn resample_rgb_hermite_region(
     let byte_lo = sx_lo * 3;
     let byte_hi = sx_hi * 3;
     let byte_span = byte_hi - byte_lo;
-    let mut acc = vec![0i32; byte_span];
-
-    let compute_vert_span = |dy: usize, acc: &mut [i32], dst: &mut [u8]| {
-        let vb = vw.bounds[dy];
-        let w_slice = &vw.weights[dy * vw.kernel_size..dy * vw.kernel_size + vb.size];
-        acc.fill(ROUNDING_CONST);
-        for (j, &w) in w_slice.iter().enumerate() {
-            let wi = i32::from(w);
-            let row =
-                &src[(vb.start + j) * src_stride + byte_lo..(vb.start + j) * src_stride + byte_hi];
-            for (a, &p) in acc.iter_mut().zip(row) {
-                *a = a.wrapping_add(i32::from(p).wrapping_mul(wi));
-            }
-        }
-        for (d, &a) in dst.iter_mut().zip(acc.iter()) {
-            *d = (a >> PRECISION).clamp(0, 255) as u8;
-        }
-    };
 
     if let Some(ref hw) = h_weights {
-        let mut vert_row = vec![0u8; byte_span];
-        for (oy, dy) in (y0..y1).enumerate() {
-            compute_vert_span(dy, &mut acc, &mut vert_row);
+        let mut vert_batch = vec![0u8; byte_span * 4];
+        let mut y_idx = y0;
+        let mut oy = 0usize;
+        while y_idx + 4 <= y1 {
+            let (v0, rest) = vert_batch.split_at_mut(byte_span);
+            let (v1, rest) = rest.split_at_mut(byte_span);
+            let (v2, v3) = rest.split_at_mut(byte_span);
+            compute_vert_4rows_simd(
+                level, src, src_stride, byte_lo, byte_span, vw, y_idx, v0, v1, v2, v3,
+            );
+            let (d0, rest) = out[oy * out_stride..(oy + 4) * out_stride].split_at_mut(out_stride);
+            let (d1, rest) = rest.split_at_mut(out_stride);
+            let (d2, d3) = rest.split_at_mut(out_stride);
+            convolve_horiz_rgb_4rows_range(v0, v1, v2, v3, d0, d1, d2, d3, hw, x0, x1, sx_lo);
+            y_idx += 4;
+            oy += 4;
+        }
+        while y_idx < y1 {
+            let v0 = &mut vert_batch[..byte_span];
+            compute_vert_span_simd(level, src, src_stride, byte_lo, byte_span, vw, y_idx, v0);
             convolve_horiz_rgb_row_range(
-                &vert_row,
+                v0,
                 &mut out[oy * out_stride..(oy + 1) * out_stride],
                 hw,
                 x0,
                 x1,
                 sx_lo,
             );
+            y_idx += 1;
+            oy += 1;
         }
     } else {
         for (oy, dy) in (y0..y1).enumerate() {
-            compute_vert_span(
+            compute_vert_span_simd(
+                level,
+                src,
+                src_stride,
+                byte_lo,
+                byte_span,
+                vw,
                 dy,
-                &mut acc,
                 &mut out[oy * out_stride..(oy + 1) * out_stride],
             );
         }
@@ -1591,7 +2268,10 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-            let got_luma = resample_luma_hermite_region(&luma, sw, sh, dw, dh, crop).unwrap();
+            let level = Level::new();
+            let cache = RefCell::new(HermiteWeightsCache::default());
+            let got_luma =
+                resample_luma_hermite_region(level, &cache, &luma, sw, sh, dw, dh, crop).unwrap();
             let (x0, y0, x1, y1) = (
                 crop.0 as usize,
                 crop.1 as usize,
@@ -1625,7 +2305,8 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-            let got_rgb = resample_rgb_hermite_region(&rgb, sw, sh, dw, dh, crop).unwrap();
+            let got_rgb =
+                resample_rgb_hermite_region(level, &cache, &rgb, sw, sh, dw, dh, crop).unwrap();
             for (oy, y) in (y0..y1).enumerate() {
                 assert_eq!(
                     &got_rgb[oy * cw * 3..(oy + 1) * cw * 3],

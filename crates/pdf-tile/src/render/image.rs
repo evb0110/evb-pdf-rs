@@ -2,6 +2,7 @@ use super::image_cache::{DecodedRaster, DecodedStencil, DrawnImage, DrawnKey};
 use super::resample::{
     resample_luma_hermite_region, resample_packed_bilevel_hermite_region,
     resample_rgb_hermite_region, try_decode_ccitt_raster_packed, try_decode_ccitt_stencil_packed,
+    try_decode_flate_raster_packed, try_decode_flate_stencil_packed, try_decode_flate_u8_raster,
     try_decode_jbig2_raster_packed, try_decode_jbig2_stencil_packed, PackedBilevel,
 };
 use super::{GlobalState, Renderer};
@@ -348,6 +349,7 @@ impl Renderer<'_> {
                 }
                 if plan.whole {
                     let resized = resample_packed_bilevel_hermite_region(
+                        &self.global.hermite_cache,
                         packed,
                         plan.size.0,
                         plan.size.1,
@@ -376,6 +378,7 @@ impl Renderer<'_> {
                         return;
                     };
                     if let Some(cropped) = resample_packed_bilevel_hermite_region(
+                        &self.global.hermite_cache,
                         packed,
                         plan.size.0,
                         plan.size.1,
@@ -422,6 +425,8 @@ impl Renderer<'_> {
                         match image {
                             ImageData::Luma(luma) => {
                                 if let Some(cropped) = resample_luma_hermite_region(
+                                    self.global.level,
+                                    &self.global.hermite_cache,
                                     &luma.data,
                                     luma.width,
                                     luma.height,
@@ -442,6 +447,8 @@ impl Renderer<'_> {
                             }
                             ImageData::Rgb(rgb) => {
                                 if let Some(cropped) = resample_rgb_hermite_region(
+                                    self.global.level,
+                                    &self.global.hermite_cache,
                                     &rgb.data,
                                     rgb.width,
                                     rgb.height,
@@ -494,6 +501,7 @@ impl Renderer<'_> {
                 }
                 if plan.whole {
                     let resized = resample_packed_bilevel_hermite_region(
+                        &self.global.hermite_cache,
                         packed,
                         plan.size.0,
                         plan.size.1,
@@ -522,6 +530,7 @@ impl Renderer<'_> {
                         return;
                     };
                     if let Some(cropped) = resample_packed_bilevel_hermite_region(
+                        &self.global.hermite_cache,
                         packed,
                         plan.size.0,
                         plan.size.1,
@@ -822,28 +831,9 @@ impl Renderer<'_> {
                         let decoded = match cached {
                             Some(decoded) => decoded,
                             None => {
-                                let mut decoded = try_decode_ccitt_stencil_packed(
-                                    s.stream(),
-                                    s.width(),
-                                    s.height(),
-                                    s.interpolate(),
-                                )
-                                .or_else(|| {
-                                    try_decode_jbig2_stencil_packed(
-                                        s.stream(),
-                                        s.width(),
-                                        s.height(),
-                                        s.interpolate(),
-                                    )
-                                })
-                                .map(DecodedStencil::Packed);
-                                if decoded.is_none() {
-                                    s.with_stencil(
-                                        |luma, _| decoded = Some(DecodedStencil::Luma(luma)),
-                                        Some(target),
-                                    );
-                                }
-                                let Some(decoded) = decoded else {
+                                let Some(decoded) =
+                                    decode_stencil_for_cache(self.global, &s, target)
+                                else {
                                     self.ctx
                                         .set_aliasing_threshold(self.global.aliasing_threshold);
                                     return;
@@ -888,28 +878,9 @@ impl Renderer<'_> {
                         let decoded = match cached {
                             Some(decoded) => decoded,
                             None => {
-                                let mut decoded = try_decode_ccitt_stencil_packed(
-                                    s.stream(),
-                                    s.width(),
-                                    s.height(),
-                                    s.interpolate(),
-                                )
-                                .or_else(|| {
-                                    try_decode_jbig2_stencil_packed(
-                                        s.stream(),
-                                        s.width(),
-                                        s.height(),
-                                        s.interpolate(),
-                                    )
-                                })
-                                .map(DecodedStencil::Packed);
-                                if decoded.is_none() {
-                                    s.with_stencil(
-                                        |luma, _| decoded = Some(DecodedStencil::Luma(luma)),
-                                        Some(target),
-                                    );
-                                }
-                                let Some(decoded) = decoded else {
+                                let Some(decoded) =
+                                    decode_stencil_for_cache(self.global, &s, target)
+                                else {
                                     self.ctx
                                         .set_aliasing_threshold(self.global.aliasing_threshold);
                                     return;
@@ -1051,6 +1022,53 @@ impl Renderer<'_> {
         let transform = props.transform * scale;
         self.ctx.set_transform(transform);
         self.draw_decoded(decoded, drawn_key.map(|key| (key, scale)));
+        self.ctx
+            .set_aliasing_threshold(self.global.aliasing_threshold);
+    }
+
+    /// EVB: hand off a cached `DrawnImage` stencil to `vello_cpu` after `TileDevice`
+    /// already looked it up.
+    pub(super) fn draw_cached_drawn_stencil(
+        &mut self,
+        props: &ImageDrawProps<'_>,
+        drawn: &DrawnImage,
+    ) {
+        self.apply_image_props(props);
+        self.ctx.set_paint_transform(Affine::IDENTITY);
+        self.ctx.set_aliasing_threshold(Some(1));
+        let image_transform = props.transform * drawn.scale;
+        let old_rule = *self.ctx.fill_rule();
+        self.ctx.set_fill_rule(Fill::NonZero);
+        self.draw_pixmap(
+            drawn.pixmap.clone(),
+            drawn.quality,
+            image_transform * drawn.additional,
+        );
+        self.ctx.set_fill_rule(old_rule);
+        self.ctx
+            .set_aliasing_threshold(self.global.aliasing_threshold);
+    }
+
+    /// EVB: hand off an already-decoded stencil to `vello_cpu` after `TileDevice`
+    /// found it ineligible for the direct fast path.
+    pub(super) fn draw_already_decoded_stencil(
+        &mut self,
+        props: &ImageDrawProps<'_>,
+        decoded: Rc<DecodedStencil>,
+        rgb: [u8; 3],
+        drawn_key: Option<DrawnKey>,
+    ) {
+        self.apply_image_props(props);
+        self.ctx.set_paint_transform(Affine::IDENTITY);
+        self.ctx.set_aliasing_threshold(Some(1));
+        let (sx, sy) = decoded.scale_factors();
+        let scale = Affine::scale_non_uniform(sx as f64, sy as f64);
+        let transform = props.transform * scale;
+        self.ctx.set_transform(transform);
+        let old_rule = *self.ctx.fill_rule();
+        self.ctx.set_fill_rule(Fill::NonZero);
+        self.draw_decoded_stencil(decoded, rgb, drawn_key.map(|k| (k, scale)));
+        self.ctx.set_fill_rule(old_rule);
         self.ctx
             .set_aliasing_threshold(self.global.aliasing_threshold);
     }
@@ -1307,7 +1325,34 @@ pub(super) fn resize_planes_with(
     }
 }
 
-/// EVB: decode a raster XObject using the packed bilevel fast paths or hayro.
+/// EVB: decode a stencil XObject using the packed 1-bit fast paths or hayro.
+pub(super) fn decode_stencil_for_cache(
+    global: &GlobalState,
+    s: &hayro_interpret::StencilImage<'_, '_>,
+    target: (u32, u32),
+) -> Option<DecodedStencil> {
+    let mut decoded = if global.image_cache.borrow().is_enabled() {
+        try_decode_ccitt_stencil_packed(s.stream(), s.width(), s.height(), s.interpolate())
+            .or_else(|| {
+                try_decode_jbig2_stencil_packed(s.stream(), s.width(), s.height(), s.interpolate())
+            })
+            .or_else(|| {
+                try_decode_flate_stencil_packed(s.stream(), s.width(), s.height(), s.interpolate())
+            })
+            .map(DecodedStencil::Packed)
+    } else {
+        None
+    };
+    if decoded.is_none() {
+        s.with_stencil(
+            |luma, _| decoded = Some(DecodedStencil::Luma(luma)),
+            Some(target),
+        );
+    }
+    decoded
+}
+
+/// EVB: decode a raster XObject using the packed bilevel / SIMD Flate fast paths or hayro.
 pub(super) fn decode_raster_for_cache(
     global: &GlobalState,
     r: &hayro_interpret::RasterImage<'_>,
@@ -1318,7 +1363,14 @@ pub(super) fn decode_raster_for_cache(
             .or_else(|| {
                 try_decode_jbig2_raster_packed(r.stream(), r.width(), r.height(), r.interpolate())
             })
+            .or_else(|| {
+                try_decode_flate_raster_packed(r.stream(), r.width(), r.height(), r.interpolate())
+            })
             .map(DecodedRaster::PackedGray)
+            .or_else(|| {
+                try_decode_flate_u8_raster(r.stream(), r.width(), r.height(), r.interpolate())
+                    .map(|image| DecodedRaster::Standard { image, alpha: None })
+            })
     } else {
         None
     };

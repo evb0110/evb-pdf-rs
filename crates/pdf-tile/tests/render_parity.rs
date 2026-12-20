@@ -212,3 +212,33 @@ parity! {
     text_syriac_embedded_fonts => "tests/fixtures/semtext/syriac-reference.pdf", OpaqueWhite;
     text_and_vector_semitic => "tests/fixtures/electron/interop/print-semitic/semitic.pdf", OpaqueWhite;
 }
+
+/// Guards strip-segment re-anchoring (`emit_culled_background` at `[0..4)`) on
+/// wide zoomed-in scan tiles where `img_rect.x0 < 0`.
+#[test]
+fn jpeg_rgb_scan_wide_zoomed_tile_matches_stock() {
+    let bytes = std::fs::read(
+        repo_root().join("tests/fixtures/electron/scans/reckendorf-1895-scan-1-page.pdf"),
+    )
+    .unwrap();
+    let pdf = Pdf::new(bytes.clone()).unwrap();
+    let page = &pdf.pages()[0];
+    let (pw, ph) = page.render_dimensions();
+    let base = page.initial_transform(true).to_kurbo();
+    let mut slice = SinglePageSlice::open(bytes).unwrap();
+
+    for mult in [2.5f64, 5.0f64] {
+        let scale = (1400.0 / f64::from(ph)) * mult;
+        let cx = ((f64::from(pw) * scale - 1024.0) * 0.5).max(0.0).floor();
+        let cy = ((f64::from(ph) * scale - 1024.0) * 0.5).max(0.0).floor();
+        let matrix = Affine::translate((-cx, -cy)) * Affine::scale(scale) * base;
+        let ours = slice
+            .render_tile(1024, 1024, TileBackground::OpaqueWhite, matrix.as_coeffs())
+            .unwrap();
+        let stock = stock_render(&pdf, 1024, 1024, TileBackground::OpaqueWhite, matrix);
+        assert_eq!(
+            ours, stock,
+            "wide zoomed tile at mult={mult} diverged from stock"
+        );
+    }
+}
