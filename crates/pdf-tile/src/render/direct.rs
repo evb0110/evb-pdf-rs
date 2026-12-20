@@ -344,6 +344,19 @@ struct CapturedImage {
     group_depth: u32,
     /// Optional cache entry to populate if materialized into `vello_cpu`.
     pending_drawn_cache: Option<(DrawnKey, Affine, Affine)>,
+    /// Optional fallback decoded source when `source` was lazily ROI-resampled
+    /// for a multi-tile `PackedBilevel` scan while `plan.whole` was true; used
+    /// only if a subsequent visible draw forces `materialize_vello()` so
+    /// `vello_cpu` receives the exact uncropped transform with zero ULP drift.
+    vello_whole_fallback: Option<VelloWholeFallback>,
+}
+
+enum VelloWholeFallback {
+    PackedRaster(Rc<DecodedRaster>),
+    PackedStencil {
+        decoded: Rc<DecodedStencil>,
+        color: [u8; 3],
+    },
 }
 
 enum DirectState {
@@ -491,22 +504,159 @@ impl<'a> TileDevice<'a> {
                     );
                 }
                 let is_stencil = image.source.is_stencil();
-                let vello_transform = if image.crop_offset == (0, 0) {
-                    image.transform
+                let materialized = if let Some(fallback) = image.vello_whole_fallback {
+                    let (w, h) = image.full_size;
+                    match fallback {
+                        VelloWholeFallback::PackedRaster(decoded) => {
+                            let DecodedRaster::PackedGray(packed) = &*decoded else {
+                                unreachable!("only PackedGray uses PackedRaster fallback");
+                            };
+                            let resized = resample_packed_bilevel_hermite_region(
+                                self.global.level,
+                                &self.global.hermite_cache,
+                                packed,
+                                w,
+                                h,
+                                None,
+                            )
+                            .unwrap_or_else(|| {
+                                let full = expand_packed_to_luma(packed);
+                                let full_luma = hayro_interpret::LumaData {
+                                    data: full,
+                                    width: packed.width,
+                                    height: packed.height,
+                                    interpolate: packed.interpolate,
+                                    scale_factors: packed.scale_factors,
+                                };
+                                let plan = plan_packed_at(
+                                    self.global,
+                                    image.transform,
+                                    false,
+                                    packed,
+                                    false,
+                                );
+                                match resize_planes_with(
+                                    self.global,
+                                    &RenderImageData::Luma(&full_luma),
+                                    None,
+                                    &ImagePlan {
+                                        size: (w, h),
+                                        ..plan
+                                    },
+                                ) {
+                                    Planes::Luma(data) => data,
+                                    _ => unreachable!(),
+                                }
+                            });
+                            let rgba = ImagePlanes::Luma(&resized).expand(
+                                self.global.level,
+                                w,
+                                0,
+                                0,
+                                w,
+                                h,
+                            );
+                            Some((
+                                Arc::new(Pixmap::from_parts(
+                                    rgba,
+                                    w as u16,
+                                    h as u16,
+                                    PixelMetadata {
+                                        may_have_transparency: false,
+                                        ..Default::default()
+                                    },
+                                )),
+                                image.transform,
+                            ))
+                        }
+                        VelloWholeFallback::PackedStencil { decoded, color } => {
+                            let DecodedStencil::Packed(packed) = &*decoded else {
+                                unreachable!("only Packed uses PackedStencil fallback");
+                            };
+                            let resized = resample_packed_bilevel_hermite_region(
+                                self.global.level,
+                                &self.global.hermite_cache,
+                                packed,
+                                w,
+                                h,
+                                None,
+                            )
+                            .unwrap_or_else(|| {
+                                let full = expand_packed_to_luma(packed);
+                                let full_luma = hayro_interpret::LumaData {
+                                    data: full,
+                                    width: packed.width,
+                                    height: packed.height,
+                                    interpolate: packed.interpolate,
+                                    scale_factors: packed.scale_factors,
+                                };
+                                let solid = SolidColorImage {
+                                    color,
+                                    width: packed.width,
+                                    height: packed.height,
+                                    interpolate: packed.interpolate,
+                                };
+                                let plan = plan_packed_at(
+                                    self.global,
+                                    image.transform,
+                                    false,
+                                    packed,
+                                    true,
+                                );
+                                match resize_planes_with(
+                                    self.global,
+                                    &RenderImageData::Solid(solid),
+                                    Some(&full_luma),
+                                    &ImagePlan {
+                                        size: (w, h),
+                                        ..plan
+                                    },
+                                ) {
+                                    Planes::SolidAlpha(_, data) => data,
+                                    _ => unreachable!(),
+                                }
+                            });
+                            let rgba = ImagePlanes::SolidAlpha(color, &resized).expand(
+                                self.global.level,
+                                w,
+                                0,
+                                0,
+                                w,
+                                h,
+                            );
+                            Some((
+                                Arc::new(Pixmap::from_parts(
+                                    rgba,
+                                    w as u16,
+                                    h as u16,
+                                    PixelMetadata {
+                                        may_have_transparency: true,
+                                        ..Default::default()
+                                    },
+                                )),
+                                image.transform,
+                            ))
+                        }
+                    }
                 } else {
-                    image.transform
-                        * Affine::translate((
-                            f64::from(image.crop_offset.0),
-                            f64::from(image.crop_offset.1),
-                        ))
+                    let vello_transform = if image.crop_offset == (0, 0) {
+                        image.transform
+                    } else {
+                        image.transform
+                            * Affine::translate((
+                                f64::from(image.crop_offset.0),
+                                f64::from(image.crop_offset.1),
+                            ))
+                    };
+                    image.source.into_pixmap_for_vello(
+                        self.global,
+                        self.width,
+                        self.height,
+                        vello_transform,
+                    )
                 };
-                if let Some((pixmap, draw_transform)) = image.source.into_pixmap_for_vello(
-                    self.global,
-                    self.width,
-                    self.height,
-                    vello_transform,
-                ) {
-                    if image.crop_offset == (0, 0) && draw_transform == image.transform {
+                if let Some((pixmap, draw_transform)) = materialized {
+                    if draw_transform == image.transform {
                         if let Some((key, scale, additional)) = image.pending_drawn_cache {
                             self.global.image_cache.borrow_mut().insert_drawn(
                                 key,
@@ -729,6 +879,7 @@ impl<'a> TileDevice<'a> {
                             rot90,
                             group_depth: noop_groups,
                             pending_drawn_cache: None,
+                            vello_whole_fallback: None,
                         }),
                     };
                     return;
@@ -839,18 +990,32 @@ impl<'a> TileDevice<'a> {
                     rot90,
                     group_depth: noop_groups,
                     pending_drawn_cache,
+                    vello_whole_fallback: None,
                 }),
             };
             return;
         }
 
+        // For large multi-tile packed bilevel scans, resample only the visible
+        // tile ROI directly from the compact 1-bit `PackedBilevel` cached in
+        // `decoded` rather than eagerly resampling and RGBA-expanding the whole
+        // page on the first tile. If a subsequent visible draw forces
+        // `materialize_vello()`, `vello_whole_fallback` still produces the exact
+        // uncropped pixmap with zero ULP drift.
+        let tile_pixels = usize::from(self.width) * usize::from(self.height);
+        let dst_pixels = plan.size.0 as usize * plan.size.1 as usize;
+        let use_packed_roi = matches!(&*decoded, DecodedRaster::PackedGray(_))
+            && dst_pixels > 512 * 512
+            && dst_pixels > tile_pixels.saturating_mul(2);
+
         // Branch 2: Downscaled & whole -> resample, optionally cache drawn Pixmap
         // for fast subsequent pan tiles at this zoom, and capture.
-        if plan.whole {
+        if plan.whole && !use_packed_roi {
             let (w, h) = plan.size;
             let resized = match &*decoded {
                 DecodedRaster::PackedGray(packed) => {
                     let luma = resample_packed_bilevel_hermite_region(
+                        self.global.level,
                         &self.global.hermite_cache,
                         packed,
                         w,
@@ -1005,6 +1170,7 @@ impl<'a> TileDevice<'a> {
                     rot90,
                     group_depth: noop_groups,
                     pending_drawn_cache: None,
+                    vello_whole_fallback: None,
                 }),
             };
             return;
@@ -1025,6 +1191,7 @@ impl<'a> TileDevice<'a> {
 
         let source_opt = match &*decoded {
             DecodedRaster::PackedGray(packed) => resample_packed_bilevel_hermite_region(
+                self.global.level,
                 &self.global.hermite_cache,
                 packed,
                 plan.size.0,
@@ -1077,6 +1244,13 @@ impl<'a> TileDevice<'a> {
             return;
         };
 
+        let vello_whole_fallback =
+            (use_packed_roi && plan.whole).then_some(VelloWholeFallback::PackedRaster(decoded));
+        let pending_drawn_cache = if use_packed_roi && plan.whole {
+            drawn_key.map(|k| (k, scale, plan.additional_transform))
+        } else {
+            None
+        };
         self.state = DirectState::Captured {
             noop_groups,
             min_groups_since_capture: noop_groups,
@@ -1090,7 +1264,8 @@ impl<'a> TileDevice<'a> {
                 covers_clip,
                 rot90,
                 group_depth: noop_groups,
-                pending_drawn_cache: None,
+                pending_drawn_cache,
+                vello_whole_fallback,
             }),
         };
     }
@@ -1171,6 +1346,7 @@ impl<'a> TileDevice<'a> {
                             rot90,
                             group_depth: noop_groups,
                             pending_drawn_cache: None,
+                            vello_whole_fallback: None,
                         }),
                     };
                     return;
@@ -1275,15 +1451,23 @@ impl<'a> TileDevice<'a> {
                     rot90,
                     group_depth: noop_groups,
                     pending_drawn_cache,
+                    vello_whole_fallback: None,
                 }),
             };
             return;
         }
 
-        if plan.whole {
+        let tile_pixels = usize::from(self.width) * usize::from(self.height);
+        let dst_pixels = plan.size.0 as usize * plan.size.1 as usize;
+        let use_packed_roi = matches!(&*decoded, DecodedStencil::Packed(_))
+            && dst_pixels > 512 * 512
+            && dst_pixels > tile_pixels.saturating_mul(2);
+
+        if plan.whole && !use_packed_roi {
             let (w, h) = plan.size;
             let resized_alpha = match &*decoded {
                 DecodedStencil::Packed(packed) => resample_packed_bilevel_hermite_region(
+                    self.global.level,
                     &self.global.hermite_cache,
                     packed,
                     w,
@@ -1372,6 +1556,7 @@ impl<'a> TileDevice<'a> {
                     rot90,
                     group_depth: noop_groups,
                     pending_drawn_cache: None,
+                    vello_whole_fallback: None,
                 }),
             };
             return;
@@ -1391,6 +1576,7 @@ impl<'a> TileDevice<'a> {
         let crop_h = y1 - y0;
         let alpha_opt = match &*decoded {
             DecodedStencil::Packed(packed) => resample_packed_bilevel_hermite_region(
+                self.global.level,
                 &self.global.hermite_cache,
                 packed,
                 plan.size.0,
@@ -1414,6 +1600,16 @@ impl<'a> TileDevice<'a> {
             });
             return;
         };
+        let vello_whole_fallback =
+            (use_packed_roi && plan.whole).then_some(VelloWholeFallback::PackedStencil {
+                decoded,
+                color: rgb,
+            });
+        let pending_drawn_cache = if use_packed_roi && plan.whole {
+            drawn_key.map(|k| (k, scale, plan.additional_transform))
+        } else {
+            None
+        };
         self.state = DirectState::Captured {
             noop_groups,
             min_groups_since_capture: noop_groups,
@@ -1432,7 +1628,8 @@ impl<'a> TileDevice<'a> {
                 covers_clip,
                 rot90,
                 group_depth: noop_groups,
-                pending_drawn_cache: None,
+                pending_drawn_cache,
+                vello_whole_fallback,
             }),
         };
     }

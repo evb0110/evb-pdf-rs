@@ -27,12 +27,14 @@ use std::rc::Rc;
 use vello_cpu::peniko::{Compose, Fill, Mix};
 use vello_cpu::{peniko, Mask, RenderContext};
 
+mod ccitt_fast;
 mod clip;
 mod direct;
 mod glyph;
 mod glyph_cache;
 mod image;
 mod image_cache;
+mod jbig2_fast;
 mod mask;
 mod paint;
 mod path;
