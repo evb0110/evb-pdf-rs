@@ -352,6 +352,7 @@ impl Renderer<'_> {
                 }
                 if plan.whole {
                     let resized = resample_packed_bilevel_hermite_region(
+                        self.global.level,
                         &self.global.hermite_cache,
                         packed,
                         plan.size.0,
@@ -403,6 +404,7 @@ impl Renderer<'_> {
                         return;
                     };
                     if let Some(cropped) = resample_packed_bilevel_hermite_region(
+                        self.global.level,
                         &self.global.hermite_cache,
                         packed,
                         plan.size.0,
@@ -579,6 +581,7 @@ impl Renderer<'_> {
                 }
                 if plan.whole {
                     let resized = resample_packed_bilevel_hermite_region(
+                        self.global.level,
                         &self.global.hermite_cache,
                         packed,
                         plan.size.0,
@@ -608,6 +611,7 @@ impl Renderer<'_> {
                         return;
                     };
                     if let Some(cropped) = resample_packed_bilevel_hermite_region(
+                        self.global.level,
                         &self.global.hermite_cache,
                         packed,
                         plan.size.0,

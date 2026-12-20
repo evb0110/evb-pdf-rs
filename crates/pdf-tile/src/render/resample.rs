@@ -11,9 +11,22 @@
 //! bits with zero multiplications.
 
 use std::cell::RefCell;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use fearless_simd::{u32x4, u8x16, Level, Simd, SimdBase};
+#[cfg(test)]
+pub(crate) static FAST_CCITT_HITS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static FAST_CCITT_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static FAST_JBIG2_HITS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static FAST_JBIG2_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
+
+use super::ccitt_fast::try_decode_group4_packed;
+use super::jbig2_fast::try_decode_jbig2_generic_packed;
+use fearless_simd::{u16x8, u32x4, u8x16, Bytes, Level, Simd, SimdBase};
 use hayro_ccitt::{DecodeSettings, Decoder, EncodingMode};
 use hayro_interpret::hayro_syntax::object::dict::keys::{
     BITS_PER_COMPONENT, BLACK_IS_1, BPC, COLORSPACE, COLUMNS, CS, D, DECODE, DECODE_PARMS, DP,
@@ -39,14 +52,32 @@ pub(crate) struct PackedBilevel {
     pub(crate) scale_factors: (f32, f32),
 }
 
-/// Classification of a packed 1-bit row computed in one cheap pass.
+/// Classification of a packed 1-bit row computed in one `u64` pass.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowKind {
     AllZero,
     AllOne,
-    SparseOnes,
-    SparseZeros,
+    Mixed,
 }
+
+/// 4 KiB L1-resident bit-to-`u16x8` mask table (MSB first: bit `7 - k` -> lane `k`).
+const BYTE_TO_U16X8_MASK: [[u16; 8]; 256] = {
+    let mut table = [[0u16; 8]; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let mut k = 0usize;
+        while k < 8 {
+            table[b][k] = if ((b >> (7 - k)) & 1) != 0 {
+                0xFFFF
+            } else {
+                0x0000
+            };
+            k += 1;
+        }
+        b += 1;
+    }
+    table
+};
 
 impl PackedBilevel {
     pub(crate) fn byte_len(&self) -> usize {
@@ -54,39 +85,55 @@ impl PackedBilevel {
     }
 
     #[inline]
-    fn classify_row(&self, y: usize) -> RowKind {
-        let row = &self.data[y * self.stride..(y + 1) * self.stride];
+    fn classify_span(&self, y: usize, byte_lo: usize, byte_hi: usize) -> RowKind {
+        let row =
+            &self.data[y.wrapping_mul(self.stride)..y.wrapping_add(1).wrapping_mul(self.stride)];
         let w = self.width as usize;
-        let full_bytes = w / 8;
-        if full_bytes == 0 {
-            return RowKind::SparseOnes;
+        let full_bytes = w >> 3;
+        let tail_bits = w & 7;
+        let full_end = byte_hi.min(full_bytes);
+        let mut or_acc = 0u64;
+        let mut and_acc = u64::MAX;
+        if byte_lo < full_end {
+            let (chunks, rem) = row[byte_lo..full_end].as_chunks::<8>();
+            for c in chunks {
+                let word = u64::from_ne_bytes(*c);
+                or_acc |= word;
+                and_acc &= word;
+            }
+            let mut or_tail = 0u8;
+            let mut and_tail = 0xFFu8;
+            for &b in rem {
+                or_tail |= b;
+                and_tail &= b;
+            }
+            if or_tail != 0 {
+                or_acc |= 1;
+            }
+            if and_tail != 0xFF {
+                and_acc &= !1u64;
+            }
         }
-        let tail_bits = w % 8;
+        let check_tail = tail_bits != 0 && byte_hi > full_bytes;
         let tail_mask = if tail_bits == 0 {
             0xFFu8
         } else {
-            0xFFu8 << (8 - tail_bits)
+            0xFFu8.wrapping_shl(8u32.wrapping_sub(tail_bits as u32))
         };
-        let mut zeros = 0usize;
-        let mut ones = 0usize;
-        for &b in &row[..full_bytes] {
-            if b == 0x00 {
-                zeros += 1;
-            } else if b == 0xFF {
-                ones += 1;
-            }
-        }
-        if zeros == full_bytes && (tail_bits == 0 || (row[full_bytes] & tail_mask) == 0) {
-            return RowKind::AllZero;
-        }
-        if ones == full_bytes && (tail_bits == 0 || (row[full_bytes] & tail_mask) == tail_mask) {
-            return RowKind::AllOne;
-        }
-        if ones > zeros {
-            RowKind::SparseZeros
+        let tail_ok_zero = !check_tail || (row[full_bytes] & tail_mask) == 0;
+        let tail_ok_one = !check_tail || (row[full_bytes] & tail_mask) == tail_mask;
+        if or_acc == 0 && tail_ok_zero {
+            RowKind::AllZero
+        } else if and_acc == u64::MAX && tail_ok_one {
+            RowKind::AllOne
         } else {
-            RowKind::SparseOnes
+            RowKind::Mixed
         }
+    }
+
+    #[inline]
+    fn classify_row(&self, y: usize) -> RowKind {
+        self.classify_span(y, 0, self.stride)
     }
 
     /// Returns `Some(0)` if the whole row is all-zero bits, `Some(255)` if all-one bits.
@@ -95,7 +142,7 @@ impl PackedBilevel {
         match self.classify_row(y) {
             RowKind::AllZero => Some(0),
             RowKind::AllOne => Some(255),
-            RowKind::SparseOnes | RowKind::SparseZeros => None,
+            RowKind::Mixed => None,
         }
     }
 
@@ -328,6 +375,32 @@ fn try_decode_ccitt_bilevel_packed(
     let stride = (columns as usize).div_ceil(8);
     let total_bytes = stride.checked_mul(rows as usize)?;
 
+    if settings.encoding == EncodingMode::Group4 {
+        if let Some(output) = try_decode_group4_packed(
+            &raw,
+            columns,
+            rows,
+            settings.rows_are_byte_aligned,
+            white_byte,
+        ) {
+            #[cfg(test)]
+            FAST_CCITT_HITS.fetch_add(1, Ordering::Relaxed);
+            return Some(PackedBilevel {
+                data: output,
+                width,
+                height,
+                stride,
+                interpolate,
+                scale_factors: (1.0, 1.0),
+            });
+        }
+        #[cfg(test)]
+        FAST_CCITT_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        #[cfg(test)]
+        FAST_CCITT_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    }
+
     struct BitPackDecoder {
         output: Vec<u8>,
         columns: u32,
@@ -414,6 +487,9 @@ pub(crate) struct HermiteWeights {
     bounds: Vec<TapBounds>,
     kernel_size: usize,
     all_non_negative: bool,
+    /// True when every filter row sums to `1 << PRECISION` and `bounds.start` is
+    /// monotonically non-decreasing, enabling bit-exact uniform-span shortcuts.
+    uniform_span_exact: bool,
 }
 
 const MAX_HERMITE_CACHE_ENTRIES: usize = 8;
@@ -635,6 +711,11 @@ impl HermiteWeights {
         };
 
         let all_non_negative = weights.iter().all(|&w| w >= 0);
+        let uniform_span_exact = all_non_negative
+            && bounds.windows(2).all(|w| w[0].start <= w[1].start)
+            && weights
+                .chunks_exact(kernel_size)
+                .all(|row| row.iter().map(|&w| i32::from(w)).sum::<i32>() == (1 << PRECISION));
 
         Some(Self {
             weights,
@@ -642,6 +723,7 @@ impl HermiteWeights {
             bounds,
             kernel_size,
             all_non_negative,
+            uniform_span_exact,
         })
     }
 }
@@ -1126,12 +1208,336 @@ fn compute_vert_span_scalar(
     }
 }
 
-/// 4-row-simultaneous horizontal Hermite pass on `x0..x1`: amortizes
-/// bound/weight loads 4x across four adjacent L1-resident vertical rows in
-/// integer GPR accumulators with unrolled narrow-kernel fast paths (`ks <= 4`).
+/// Transpose 4 L1-resident horizontal rows `src0..src3` (`len == span`) into
+/// `[span + pad][4]` byte-interleaved layout (`interleaved[x * 4 + r] = src_r[x]`),
+/// zeroing the trailing `pad * 4` bytes so fixed-width SIMD multi-tap loads never
+/// cross bounds or read uninitialized lanes.
+#[inline]
+fn interleave_4rows_simd<S: Simd>(
+    simd: S,
+    src0: &[u8],
+    src1: &[u8],
+    src2: &[u8],
+    src3: &[u8],
+    span: usize,
+    pad: usize,
+    interleaved: &mut Vec<u8>,
+) {
+    let total = (span + pad) * 4;
+    if interleaved.len() < total {
+        interleaved.resize(total, 0);
+    }
+    let dst = &mut interleaved[..total];
+    let simd_cols = span & !15;
+    let c0 = src0[..simd_cols].as_chunks::<16>().0;
+    let c1 = src1[..simd_cols].as_chunks::<16>().0;
+    let c2 = src2[..simd_cols].as_chunks::<16>().0;
+    let c3 = src3[..simd_cols].as_chunks::<16>().0;
+    let dst_blocks = dst[..simd_cols * 4].as_chunks_mut::<64>().0;
+    for ((((b0, b1), b2), b3), out64) in
+        c0.iter().zip(c1).zip(c2).zip(c3).zip(dst_blocks.iter_mut())
+    {
+        let r0 = u8x16::from_slice(simd, b0);
+        let r1 = u8x16::from_slice(simd, b1);
+        let r2 = u8x16::from_slice(simd, b2);
+        let r3 = u8x16::from_slice(simd, b3);
+        let z01_lo = simd.zip_low_u8x16(r0, r1).bitcast::<u16x8<S>>();
+        let z01_hi = simd.zip_high_u8x16(r0, r1).bitcast::<u16x8<S>>();
+        let z23_lo = simd.zip_low_u8x16(r2, r3).bitcast::<u16x8<S>>();
+        let z23_hi = simd.zip_high_u8x16(r2, r3).bitcast::<u16x8<S>>();
+        simd.zip_low_u16x8(z01_lo, z23_lo)
+            .to_bytes()
+            .store_slice(&mut out64[0..16]);
+        simd.zip_high_u16x8(z01_lo, z23_lo)
+            .to_bytes()
+            .store_slice(&mut out64[16..32]);
+        simd.zip_low_u16x8(z01_hi, z23_hi)
+            .to_bytes()
+            .store_slice(&mut out64[32..48]);
+        simd.zip_high_u16x8(z01_hi, z23_hi)
+            .to_bytes()
+            .store_slice(&mut out64[48..64]);
+    }
+    for col in simd_cols..span {
+        let base = col * 4;
+        dst[base] = src0[col];
+        dst[base + 1] = src1[col];
+        dst[base + 2] = src2[col];
+        dst[base + 3] = src3[col];
+    }
+    dst[span * 4..].fill(0);
+}
+
+#[inline(always)]
+fn store_4x4_transposed<S: Simd>(
+    simd: S,
+    q0: u32x4<S>,
+    q1: u32x4<S>,
+    q2: u32x4<S>,
+    q3: u32x4<S>,
+    dst0: &mut [u8],
+    dst1: &mut [u8],
+    dst2: &mut [u8],
+    dst3: &mut [u8],
+) {
+    let p01 = simd.narrow_u32x4(q0, q1);
+    let p23 = simd.narrow_u32x4(q2, q3);
+    let packed = simd.narrow_u16x8(p01, p23);
+    let u0 = simd.unzip_low_u8x16(packed, packed);
+    let u1 = simd.unzip_high_u8x16(packed, packed);
+    let mut tmp01 = [0u8; 16];
+    let mut tmp23 = [0u8; 16];
+    simd.unzip_low_u8x16(u0, u1).store_slice(&mut tmp01);
+    simd.unzip_high_u8x16(u0, u1).store_slice(&mut tmp23);
+    dst0.copy_from_slice(&tmp01[0..4]);
+    dst1.copy_from_slice(&tmp01[8..12]);
+    dst2.copy_from_slice(&tmp23[0..4]);
+    dst3.copy_from_slice(&tmp23[8..12]);
+}
+
+#[inline(always)]
+fn eval_horiz_4rows_ks<const KS: usize, S: Simd>(
+    simd: S,
+    interleaved: &[u8],
+    s: usize,
+    w_row: &[i16],
+    rnd: u32x4<S>,
+    max_u8: u32x4<S>,
+) -> u32x4<S> {
+    let base = s << 2;
+    let acc = match KS {
+        2 => {
+            let v = u8x16::from_slice(simd, &interleaved[base..base.wrapping_add(16)]);
+            let (t01, _) = simd.widen_u8x16(v);
+            let (t0, t1) = simd.widen_u16x8(t01);
+            rnd + t0 * u32x4::splat(simd, w_row[0] as u32)
+                + t1 * u32x4::splat(simd, w_row[1] as u32)
+        }
+        3 => {
+            let v = u8x16::from_slice(simd, &interleaved[base..base.wrapping_add(16)]);
+            let (t01, t23) = simd.widen_u8x16(v);
+            let (t0, t1) = simd.widen_u16x8(t01);
+            let (t2, _) = simd.widen_u16x8(t23);
+            rnd + t0 * u32x4::splat(simd, w_row[0] as u32)
+                + t1 * u32x4::splat(simd, w_row[1] as u32)
+                + t2 * u32x4::splat(simd, w_row[2] as u32)
+        }
+        4 => {
+            let v = u8x16::from_slice(simd, &interleaved[base..base.wrapping_add(16)]);
+            let (t01, t23) = simd.widen_u8x16(v);
+            let (t0, t1) = simd.widen_u16x8(t01);
+            let (t2, t3) = simd.widen_u16x8(t23);
+            rnd + t0 * u32x4::splat(simd, w_row[0] as u32)
+                + t1 * u32x4::splat(simd, w_row[1] as u32)
+                + t2 * u32x4::splat(simd, w_row[2] as u32)
+                + t3 * u32x4::splat(simd, w_row[3] as u32)
+        }
+        5 => {
+            let v0 = u8x16::from_slice(simd, &interleaved[base..base.wrapping_add(16)]);
+            let v1 = u8x16::from_slice(
+                simd,
+                &interleaved[base.wrapping_add(16)..base.wrapping_add(32)],
+            );
+            let (t01, t23) = simd.widen_u8x16(v0);
+            let (t0, t1) = simd.widen_u16x8(t01);
+            let (t2, t3) = simd.widen_u16x8(t23);
+            let (t45, _) = simd.widen_u8x16(v1);
+            let (t4, _) = simd.widen_u16x8(t45);
+            rnd + t0 * u32x4::splat(simd, w_row[0] as u32)
+                + t1 * u32x4::splat(simd, w_row[1] as u32)
+                + t2 * u32x4::splat(simd, w_row[2] as u32)
+                + t3 * u32x4::splat(simd, w_row[3] as u32)
+                + t4 * u32x4::splat(simd, w_row[4] as u32)
+        }
+        _ => {
+            // KS == 6
+            let v0 = u8x16::from_slice(simd, &interleaved[base..base.wrapping_add(16)]);
+            let v1 = u8x16::from_slice(
+                simd,
+                &interleaved[base.wrapping_add(16)..base.wrapping_add(32)],
+            );
+            let (t01, t23) = simd.widen_u8x16(v0);
+            let (t0, t1) = simd.widen_u16x8(t01);
+            let (t2, t3) = simd.widen_u16x8(t23);
+            let (t45, _) = simd.widen_u8x16(v1);
+            let (t4, t5) = simd.widen_u16x8(t45);
+            rnd + t0 * u32x4::splat(simd, w_row[0] as u32)
+                + t1 * u32x4::splat(simd, w_row[1] as u32)
+                + t2 * u32x4::splat(simd, w_row[2] as u32)
+                + t3 * u32x4::splat(simd, w_row[3] as u32)
+                + t4 * u32x4::splat(simd, w_row[4] as u32)
+                + t5 * u32x4::splat(simd, w_row[5] as u32)
+        }
+    };
+    (acc >> (PRECISION as u32)).min(max_u8)
+}
+
+#[inline(always)]
+fn eval_horiz_4rows_general<S: Simd>(
+    simd: S,
+    interleaved: &[u8],
+    s: usize,
+    w_row: &[i16],
+    ks: usize,
+    rnd: u32x4<S>,
+    max_u8: u32x4<S>,
+) -> u32x4<S> {
+    let base = s << 2;
+    let mut acc = rnd;
+    let mut k = 0usize;
+    while k.wrapping_add(4) <= ks {
+        let off = base.wrapping_add(k << 2);
+        let v = u8x16::from_slice(simd, &interleaved[off..off.wrapping_add(16)]);
+        let (t01, t23) = simd.widen_u8x16(v);
+        let (t0, t1) = simd.widen_u16x8(t01);
+        let (t2, t3) = simd.widen_u16x8(t23);
+        acc += t0 * u32x4::splat(simd, w_row[k] as u32)
+            + t1 * u32x4::splat(simd, w_row[k.wrapping_add(1)] as u32)
+            + t2 * u32x4::splat(simd, w_row[k.wrapping_add(2)] as u32)
+            + t3 * u32x4::splat(simd, w_row[k.wrapping_add(3)] as u32);
+        k = k.wrapping_add(4);
+    }
+    if k < ks {
+        let off = base.wrapping_add(k << 2);
+        let v = u8x16::from_slice(simd, &interleaved[off..off.wrapping_add(16)]);
+        let (t01, t23) = simd.widen_u8x16(v);
+        let (t0, t1) = simd.widen_u16x8(t01);
+        acc += t0 * u32x4::splat(simd, w_row[k] as u32);
+        if k.wrapping_add(1) < ks {
+            acc += t1 * u32x4::splat(simd, w_row[k.wrapping_add(1)] as u32);
+        }
+        if k.wrapping_add(2) < ks {
+            let (t2, _) = simd.widen_u16x8(t23);
+            acc += t2 * u32x4::splat(simd, w_row[k.wrapping_add(2)] as u32);
+        }
+    }
+    (acc >> (PRECISION as u32)).min(max_u8)
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn convolve_horiz_u8_4rows_range(
+fn run_horiz_4rows_ks<const KS: usize, S: Simd>(
+    simd: S,
+    src_i: &[u8],
+    dst0: &mut [u8],
+    dst1: &mut [u8],
+    dst2: &mut [u8],
+    dst3: &mut [u8],
+    bounds: &[TapBounds],
+    weights: &[i16],
+    sx_lo: usize,
+    uniform_span_exact: bool,
+) {
+    let out_w = bounds.len();
+    let rnd = u32x4::splat(simd, ROUNDING_CONST as u32);
+    let max_u8 = u32x4::splat(simd, 255);
+    let src_quads = src_i.as_chunks::<4>().0;
+    let quads = out_w >> 2;
+    let mut w_off = 0usize;
+    let w_step = KS << 2;
+
+    for q in 0..quads {
+        let x = q << 2;
+        let s0 = bounds[x].start.wrapping_sub(sx_lo);
+        let s3 = bounds[x.wrapping_add(3)].start.wrapping_sub(sx_lo);
+        if uniform_span_exact {
+            let s_end = s3.wrapping_add(KS);
+            let span = s_end.wrapping_sub(s0);
+            if span <= 16 {
+                let first = u32::from_ne_bytes(src_quads[s0]);
+                let last_idx = s_end.wrapping_sub(1);
+                if first == u32::from_ne_bytes(src_quads[s0.wrapping_add(1)])
+                    && first == u32::from_ne_bytes(src_quads[last_idx])
+                {
+                    let mut diff = 0u32;
+                    for col in &src_quads[s0.wrapping_add(2)..last_idx] {
+                        diff |= u32::from_ne_bytes(*col) ^ first;
+                    }
+                    if diff == 0 {
+                        let [r0, r1, r2, r3] = first.to_ne_bytes();
+                        let x4 = x.wrapping_add(4);
+                        dst0[x..x4].fill(r0);
+                        dst1[x..x4].fill(r1);
+                        dst2[x..x4].fill(r2);
+                        dst3[x..x4].fill(r3);
+                        w_off = w_off.wrapping_add(w_step);
+                        continue;
+                    }
+                }
+            }
+        }
+        let s1 = bounds[x.wrapping_add(1)].start.wrapping_sub(sx_lo);
+        let s2 = bounds[x.wrapping_add(2)].start.wrapping_sub(sx_lo);
+        let q0 = eval_horiz_4rows_ks::<KS, S>(
+            simd,
+            src_i,
+            s0,
+            &weights[w_off..w_off.wrapping_add(KS)],
+            rnd,
+            max_u8,
+        );
+        let q1 = eval_horiz_4rows_ks::<KS, S>(
+            simd,
+            src_i,
+            s1,
+            &weights[w_off.wrapping_add(KS)..w_off.wrapping_add(KS.wrapping_mul(2))],
+            rnd,
+            max_u8,
+        );
+        let q2 = eval_horiz_4rows_ks::<KS, S>(
+            simd,
+            src_i,
+            s2,
+            &weights
+                [w_off.wrapping_add(KS.wrapping_mul(2))..w_off.wrapping_add(KS.wrapping_mul(3))],
+            rnd,
+            max_u8,
+        );
+        let q3 = eval_horiz_4rows_ks::<KS, S>(
+            simd,
+            src_i,
+            s3,
+            &weights[w_off.wrapping_add(KS.wrapping_mul(3))..w_off.wrapping_add(w_step)],
+            rnd,
+            max_u8,
+        );
+        let x4 = x.wrapping_add(4);
+        store_4x4_transposed(
+            simd,
+            q0,
+            q1,
+            q2,
+            q3,
+            &mut dst0[x..x4],
+            &mut dst1[x..x4],
+            &mut dst2[x..x4],
+            &mut dst3[x..x4],
+        );
+        w_off = w_off.wrapping_add(w_step);
+    }
+
+    for x in (quads << 2)..out_w {
+        let s = bounds[x].start.wrapping_sub(sx_lo);
+        let q = eval_horiz_4rows_ks::<KS, S>(
+            simd,
+            src_i,
+            s,
+            &weights[w_off..w_off.wrapping_add(KS)],
+            rnd,
+            max_u8,
+        );
+        let lanes: [u32; 4] = q.into();
+        dst0[x] = lanes[0] as u8;
+        dst1[x] = lanes[1] as u8;
+        dst2[x] = lanes[2] as u8;
+        dst3[x] = lanes[3] as u8;
+        w_off = w_off.wrapping_add(KS);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convolve_horiz_u8_4rows_simd<S: Simd>(
+    simd: S,
     src0: &[u8],
     src1: &[u8],
     src2: &[u8],
@@ -1144,136 +1550,234 @@ fn convolve_horiz_u8_4rows_range(
     x0: usize,
     x1: usize,
     sx_lo: usize,
+    interleaved: &mut Vec<u8>,
 ) {
+    let ks = h.kernel_size;
+    let out_w = x1 - x0;
+    let row_len = src0.len().min(src1.len()).min(src2.len()).min(src3.len());
+    let pad = ks.div_ceil(4) * 4 + 4;
+    interleave_4rows_simd(simd, src0, src1, src2, src3, row_len, pad, interleaved);
+    let src_i = &interleaved[..(row_len + pad) * 4];
+    let bounds = &h.bounds[x0..x1];
+    let weights = &h.weights[x0 * ks..x1 * ks];
+    let uniform_span_exact = h.uniform_span_exact;
+
+    match ks {
+        2 => run_horiz_4rows_ks::<2, S>(
+            simd,
+            src_i,
+            dst0,
+            dst1,
+            dst2,
+            dst3,
+            bounds,
+            weights,
+            sx_lo,
+            uniform_span_exact,
+        ),
+        3 => run_horiz_4rows_ks::<3, S>(
+            simd,
+            src_i,
+            dst0,
+            dst1,
+            dst2,
+            dst3,
+            bounds,
+            weights,
+            sx_lo,
+            uniform_span_exact,
+        ),
+        4 => run_horiz_4rows_ks::<4, S>(
+            simd,
+            src_i,
+            dst0,
+            dst1,
+            dst2,
+            dst3,
+            bounds,
+            weights,
+            sx_lo,
+            uniform_span_exact,
+        ),
+        5 => run_horiz_4rows_ks::<5, S>(
+            simd,
+            src_i,
+            dst0,
+            dst1,
+            dst2,
+            dst3,
+            bounds,
+            weights,
+            sx_lo,
+            uniform_span_exact,
+        ),
+        6 => run_horiz_4rows_ks::<6, S>(
+            simd,
+            src_i,
+            dst0,
+            dst1,
+            dst2,
+            dst3,
+            bounds,
+            weights,
+            sx_lo,
+            uniform_span_exact,
+        ),
+        _ => {
+            let rnd = u32x4::splat(simd, ROUNDING_CONST as u32);
+            let max_u8 = u32x4::splat(simd, 255);
+            let src_quads = src_i.as_chunks::<4>().0;
+            let quads = out_w >> 2;
+            let mut w_off = 0usize;
+            let w_step = ks.wrapping_mul(4);
+            for q in 0..quads {
+                let x = q << 2;
+                let s0 = bounds[x].start.wrapping_sub(sx_lo);
+                let s3 = bounds[x.wrapping_add(3)].start.wrapping_sub(sx_lo);
+                if uniform_span_exact {
+                    let s_end = s3.wrapping_add(ks);
+                    if s_end <= src_quads.len() && s0.wrapping_add(1) < s_end {
+                        let first = u32::from_ne_bytes(src_quads[s0]);
+                        let last_idx = s_end.wrapping_sub(1);
+                        if first == u32::from_ne_bytes(src_quads[s0.wrapping_add(1)])
+                            && first == u32::from_ne_bytes(src_quads[last_idx])
+                        {
+                            let mut diff = 0u32;
+                            for col in &src_quads[s0.wrapping_add(2)..last_idx] {
+                                diff |= u32::from_ne_bytes(*col) ^ first;
+                            }
+                            if diff == 0 {
+                                let [r0, r1, r2, r3] = first.to_ne_bytes();
+                                let x4 = x.wrapping_add(4);
+                                dst0[x..x4].fill(r0);
+                                dst1[x..x4].fill(r1);
+                                dst2[x..x4].fill(r2);
+                                dst3[x..x4].fill(r3);
+                                w_off = w_off.wrapping_add(w_step);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let q0 = eval_horiz_4rows_general(
+                    simd,
+                    src_i,
+                    s0,
+                    &weights[w_off..w_off.wrapping_add(ks)],
+                    ks,
+                    rnd,
+                    max_u8,
+                );
+                let q1 = eval_horiz_4rows_general(
+                    simd,
+                    src_i,
+                    bounds[x.wrapping_add(1)].start.wrapping_sub(sx_lo),
+                    &weights[w_off.wrapping_add(ks)..w_off.wrapping_add(ks.wrapping_mul(2))],
+                    ks,
+                    rnd,
+                    max_u8,
+                );
+                let q2 = eval_horiz_4rows_general(
+                    simd,
+                    src_i,
+                    bounds[x.wrapping_add(2)].start.wrapping_sub(sx_lo),
+                    &weights[w_off.wrapping_add(ks.wrapping_mul(2))
+                        ..w_off.wrapping_add(ks.wrapping_mul(3))],
+                    ks,
+                    rnd,
+                    max_u8,
+                );
+                let q3 = eval_horiz_4rows_general(
+                    simd,
+                    src_i,
+                    s3,
+                    &weights[w_off.wrapping_add(ks.wrapping_mul(3))..w_off.wrapping_add(w_step)],
+                    ks,
+                    rnd,
+                    max_u8,
+                );
+                let x4 = x.wrapping_add(4);
+                store_4x4_transposed(
+                    simd,
+                    q0,
+                    q1,
+                    q2,
+                    q3,
+                    &mut dst0[x..x4],
+                    &mut dst1[x..x4],
+                    &mut dst2[x..x4],
+                    &mut dst3[x..x4],
+                );
+                w_off = w_off.wrapping_add(w_step);
+            }
+            for x in (quads << 2)..out_w {
+                let q = eval_horiz_4rows_general(
+                    simd,
+                    src_i,
+                    bounds[x].start.wrapping_sub(sx_lo),
+                    &weights[w_off..w_off.wrapping_add(ks)],
+                    ks,
+                    rnd,
+                    max_u8,
+                );
+                let lanes: [u32; 4] = q.into();
+                dst0[x] = lanes[0] as u8;
+                dst1[x] = lanes[1] as u8;
+                dst2[x] = lanes[2] as u8;
+                dst3[x] = lanes[3] as u8;
+                w_off = w_off.wrapping_add(ks);
+            }
+        }
+    }
+}
+
+/// 4-row-simultaneous horizontal Hermite pass on `x0..x1`: transposes 4 L1-resident
+/// rows into `[span][4]` and evaluates up to 4 taps per `u8x16` SIMD load.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn convolve_horiz_u8_4rows_range(
+    level: Level,
+    src0: &[u8],
+    src1: &[u8],
+    src2: &[u8],
+    src3: &[u8],
+    dst0: &mut [u8],
+    dst1: &mut [u8],
+    dst2: &mut [u8],
+    dst3: &mut [u8],
+    h: &HermiteWeights,
+    x0: usize,
+    x1: usize,
+    sx_lo: usize,
+    interleaved: &mut Vec<u8>,
+) {
+    if h.all_non_negative && h.kernel_size >= 2 {
+        fearless_simd::dispatch!(
+            level,
+            simd => convolve_horiz_u8_4rows_simd(
+                simd,
+                src0,
+                src1,
+                src2,
+                src3,
+                dst0,
+                dst1,
+                dst2,
+                dst3,
+                h,
+                x0,
+                x1,
+                sx_lo,
+                interleaved,
+            )
+        );
+        return;
+    }
+
     let ks = h.kernel_size;
     let weights = &h.weights[x0 * ks..x1 * ks];
     let bounds = &h.bounds[x0..x1];
-    let row_len = src0.len().min(src1.len()).min(src2.len()).min(src3.len());
-
-    let tail_start = match ks {
-        2 => {
-            let safe_end = bounds.partition_point(|b| (b.start - sx_lo) + 2 <= row_len);
-            for (x, (bound, w_row)) in bounds[..safe_end]
-                .iter()
-                .zip(weights.chunks_exact(2))
-                .enumerate()
-            {
-                let s = bound.start - sx_lo;
-                let w0 = i32::from(w_row[0]);
-                let w1 = i32::from(w_row[1]);
-                let p0 = &src0[s..s + 2];
-                let p1 = &src1[s..s + 2];
-                let p2 = &src2[s..s + 2];
-                let p3 = &src3[s..s + 2];
-                let a0 = ROUNDING_CONST
-                    .wrapping_add(i32::from(p0[0]).wrapping_mul(w0))
-                    .wrapping_add(i32::from(p0[1]).wrapping_mul(w1));
-                let a1 = ROUNDING_CONST
-                    .wrapping_add(i32::from(p1[0]).wrapping_mul(w0))
-                    .wrapping_add(i32::from(p1[1]).wrapping_mul(w1));
-                let a2 = ROUNDING_CONST
-                    .wrapping_add(i32::from(p2[0]).wrapping_mul(w0))
-                    .wrapping_add(i32::from(p2[1]).wrapping_mul(w1));
-                let a3 = ROUNDING_CONST
-                    .wrapping_add(i32::from(p3[0]).wrapping_mul(w0))
-                    .wrapping_add(i32::from(p3[1]).wrapping_mul(w1));
-                dst0[x] = (a0 >> PRECISION).clamp(0, 255) as u8;
-                dst1[x] = (a1 >> PRECISION).clamp(0, 255) as u8;
-                dst2[x] = (a2 >> PRECISION).clamp(0, 255) as u8;
-                dst3[x] = (a3 >> PRECISION).clamp(0, 255) as u8;
-            }
-            safe_end
-        }
-        3 => {
-            let safe_end = bounds.partition_point(|b| (b.start - sx_lo) + 3 <= row_len);
-            for (x, (bound, w_row)) in bounds[..safe_end]
-                .iter()
-                .zip(weights.chunks_exact(3))
-                .enumerate()
-            {
-                let s = bound.start - sx_lo;
-                let w0 = i32::from(w_row[0]);
-                let w1 = i32::from(w_row[1]);
-                let w2 = i32::from(w_row[2]);
-                let p0 = &src0[s..s + 3];
-                let p1 = &src1[s..s + 3];
-                let p2 = &src2[s..s + 3];
-                let p3 = &src3[s..s + 3];
-                let a0 = ROUNDING_CONST
-                    .wrapping_add(i32::from(p0[0]).wrapping_mul(w0))
-                    .wrapping_add(i32::from(p0[1]).wrapping_mul(w1))
-                    .wrapping_add(i32::from(p0[2]).wrapping_mul(w2));
-                let a1 = ROUNDING_CONST
-                    .wrapping_add(i32::from(p1[0]).wrapping_mul(w0))
-                    .wrapping_add(i32::from(p1[1]).wrapping_mul(w1))
-                    .wrapping_add(i32::from(p1[2]).wrapping_mul(w2));
-                let a2 = ROUNDING_CONST
-                    .wrapping_add(i32::from(p2[0]).wrapping_mul(w0))
-                    .wrapping_add(i32::from(p2[1]).wrapping_mul(w1))
-                    .wrapping_add(i32::from(p2[2]).wrapping_mul(w2));
-                let a3 = ROUNDING_CONST
-                    .wrapping_add(i32::from(p3[0]).wrapping_mul(w0))
-                    .wrapping_add(i32::from(p3[1]).wrapping_mul(w1))
-                    .wrapping_add(i32::from(p3[2]).wrapping_mul(w2));
-                dst0[x] = (a0 >> PRECISION).clamp(0, 255) as u8;
-                dst1[x] = (a1 >> PRECISION).clamp(0, 255) as u8;
-                dst2[x] = (a2 >> PRECISION).clamp(0, 255) as u8;
-                dst3[x] = (a3 >> PRECISION).clamp(0, 255) as u8;
-            }
-            safe_end
-        }
-        4 => {
-            let safe_end = bounds.partition_point(|b| (b.start - sx_lo) + 4 <= row_len);
-            for (x, (bound, w_row)) in bounds[..safe_end]
-                .iter()
-                .zip(weights.chunks_exact(4))
-                .enumerate()
-            {
-                let s = bound.start - sx_lo;
-                let w0 = i32::from(w_row[0]);
-                let w1 = i32::from(w_row[1]);
-                let w2 = i32::from(w_row[2]);
-                let w3 = i32::from(w_row[3]);
-                let p0 = &src0[s..s + 4];
-                let p1 = &src1[s..s + 4];
-                let p2 = &src2[s..s + 4];
-                let p3 = &src3[s..s + 4];
-                let a0 = ROUNDING_CONST
-                    .wrapping_add(i32::from(p0[0]).wrapping_mul(w0))
-                    .wrapping_add(i32::from(p0[1]).wrapping_mul(w1))
-                    .wrapping_add(i32::from(p0[2]).wrapping_mul(w2))
-                    .wrapping_add(i32::from(p0[3]).wrapping_mul(w3));
-                let a1 = ROUNDING_CONST
-                    .wrapping_add(i32::from(p1[0]).wrapping_mul(w0))
-                    .wrapping_add(i32::from(p1[1]).wrapping_mul(w1))
-                    .wrapping_add(i32::from(p1[2]).wrapping_mul(w2))
-                    .wrapping_add(i32::from(p1[3]).wrapping_mul(w3));
-                let a2 = ROUNDING_CONST
-                    .wrapping_add(i32::from(p2[0]).wrapping_mul(w0))
-                    .wrapping_add(i32::from(p2[1]).wrapping_mul(w1))
-                    .wrapping_add(i32::from(p2[2]).wrapping_mul(w2))
-                    .wrapping_add(i32::from(p2[3]).wrapping_mul(w3));
-                let a3 = ROUNDING_CONST
-                    .wrapping_add(i32::from(p3[0]).wrapping_mul(w0))
-                    .wrapping_add(i32::from(p3[1]).wrapping_mul(w1))
-                    .wrapping_add(i32::from(p3[2]).wrapping_mul(w2))
-                    .wrapping_add(i32::from(p3[3]).wrapping_mul(w3));
-                dst0[x] = (a0 >> PRECISION).clamp(0, 255) as u8;
-                dst1[x] = (a1 >> PRECISION).clamp(0, 255) as u8;
-                dst2[x] = (a2 >> PRECISION).clamp(0, 255) as u8;
-                dst3[x] = (a3 >> PRECISION).clamp(0, 255) as u8;
-            }
-            safe_end
-        }
-        _ => 0,
-    };
-
-    for (offset, (bound, w_row)) in bounds[tail_start..]
-        .iter()
-        .zip(weights[tail_start * ks..].chunks_exact(ks))
-        .enumerate()
-    {
-        let x = tail_start + offset;
+    for (x, (bound, w_row)) in bounds.iter().zip(weights.chunks_exact(ks)).enumerate() {
         let start = bound.start - sx_lo;
         let end = start + bound.size;
         let w_slice = &w_row[..bound.size];
@@ -1300,14 +1804,268 @@ fn convolve_horiz_u8_4rows_range(
     }
 }
 
+#[inline]
+fn convolve_horiz_u8_row_range_offset(
+    src: &[u8],
+    dst: &mut [u8],
+    h: &HermiteWeights,
+    x0: usize,
+    x1: usize,
+    sx_lo: usize,
+) {
+    let ks = h.kernel_size;
+    let weights = &h.weights[x0 * ks..x1 * ks];
+    for ((out, bound), w_row) in dst
+        .iter_mut()
+        .zip(&h.bounds[x0..x1])
+        .zip(weights.chunks_exact(ks))
+    {
+        let start = bound.start - sx_lo;
+        let size = bound.size;
+        let s_slice = &src[start..start + size];
+        let w_slice = &w_row[..size];
+        let mut acc = ROUNDING_CONST;
+        for (&s, &w) in s_slice.iter().zip(w_slice) {
+            acc = acc.wrapping_add(i32::from(s).wrapping_mul(i32::from(w)));
+        }
+        *out = (acc >> PRECISION).clamp(0, 255) as u8;
+    }
+}
+
+/// Branchless SIMD vertical pass for 1-bit packed bilevel rows with non-negative
+/// Hermite weights (`sum w_j == 32768`, so `sum(bit_j * w_j) <= 32768` fits in
+/// `u16` and distributes identically across `* 255`).
+#[allow(clippy::too_many_arguments)]
+fn compute_bilevel_vert_row_simd<S: Simd>(
+    simd: S,
+    packed: &PackedBilevel,
+    byte_lo: usize,
+    active_bytes: usize,
+    vb_start: usize,
+    w_slice: &[i16],
+    row_kinds: &[RowKind],
+    sy_min: usize,
+    dst: &mut [u8],
+) -> Option<u8> {
+    let mut base_w: u16 = 0;
+    let mut active_rows: [&[u8]; 16] = [&[]; 16];
+    let mut active_ws: [u16; 16] = [0; 16];
+    let mut n = 0usize;
+    let mut overflow_taps = false;
+
+    for (j, &w) in w_slice.iter().enumerate() {
+        if w == 0 {
+            continue;
+        }
+        let sy = vb_start + j;
+        match row_kinds[sy - sy_min] {
+            RowKind::AllZero => continue,
+            RowKind::AllOne => {
+                base_w = base_w.wrapping_add(w as u16);
+                continue;
+            }
+            RowKind::Mixed => {
+                if n < 16 {
+                    let row_start = sy * packed.stride + byte_lo;
+                    active_rows[n] = &packed.data[row_start..row_start + active_bytes];
+                    active_ws[n] = w as u16;
+                    n += 1;
+                } else {
+                    overflow_taps = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if !overflow_taps && n == 0 {
+        return Some(
+            ((u32::from(base_w) * 255 + ROUNDING_CONST as u32) >> PRECISION).min(255) as u8,
+        );
+    }
+
+    let base = u16x8::splat(simd, base_w);
+    let c255 = u32x4::splat(simd, 255);
+    let rnd = u32x4::splat(simd, ROUNDING_CONST as u32);
+    let max_u8 = u32x4::splat(simd, 255);
+
+    #[inline(always)]
+    fn finalize_16<S: Simd>(
+        simd: S,
+        s0: u16x8<S>,
+        s1: u16x8<S>,
+        c255: u32x4<S>,
+        rnd: u32x4<S>,
+        max_u8: u32x4<S>,
+        dst_chunk: &mut [u8; 16],
+    ) {
+        let (a0, a1) = simd.widen_u16x8(s0);
+        let (a2, a3) = simd.widen_u16x8(s1);
+        let q0 = ((a0 * c255 + rnd) >> (PRECISION as u32)).min(max_u8);
+        let q1 = ((a1 * c255 + rnd) >> (PRECISION as u32)).min(max_u8);
+        let q2 = ((a2 * c255 + rnd) >> (PRECISION as u32)).min(max_u8);
+        let q3 = ((a3 * c255 + rnd) >> (PRECISION as u32)).min(max_u8);
+        let lo16 = simd.narrow_u32x4(q0, q1);
+        let hi16 = simd.narrow_u32x4(q2, q3);
+        simd.narrow_u16x8(lo16, hi16).store_slice(dst_chunk);
+    }
+
+    #[inline(always)]
+    fn finalize_8<S: Simd>(
+        simd: S,
+        s0: u16x8<S>,
+        c255: u32x4<S>,
+        rnd: u32x4<S>,
+        max_u8: u32x4<S>,
+        dst8: &mut [u8],
+    ) {
+        let (a0, a1) = simd.widen_u16x8(s0);
+        let q0 = ((a0 * c255 + rnd) >> (PRECISION as u32)).min(max_u8);
+        let q1 = ((a1 * c255 + rnd) >> (PRECISION as u32)).min(max_u8);
+        let lo16 = simd.narrow_u32x4(q0, q1);
+        let mut tmp = [0u8; 16];
+        simd.narrow_u16x8(lo16, lo16).store_slice(&mut tmp);
+        dst8[..8].copy_from_slice(&tmp[..8]);
+    }
+
+    let pairs = active_bytes / 2;
+    let dst_pairs = dst[..pairs * 16].as_chunks_mut::<16>().0;
+
+    if !overflow_taps {
+        macro_rules! run_unrolled {
+            ($($idx:tt),+) => {{
+                let w_vecs = [$(u16x8::splat(simd, active_ws[$idx])),+];
+                let rows = [$(active_rows[$idx]),+];
+                for (pair_idx, dst_chunk) in dst_pairs.iter_mut().enumerate() {
+                    let b = pair_idx << 1;
+                    let b1 = b.wrapping_add(1);
+                    let mut s0 = base;
+                    let mut s1 = base;
+                    $(
+                        let wv = w_vecs[$idx];
+                        let row = rows[$idx];
+                        s0 += u16x8::from_slice(simd, &BYTE_TO_U16X8_MASK[usize::from(row[b])]) & wv;
+                        s1 += u16x8::from_slice(simd, &BYTE_TO_U16X8_MASK[usize::from(row[b1])]) & wv;
+                    )+
+                    finalize_16(simd, s0, s1, c255, rnd, max_u8, dst_chunk);
+                }
+                if (active_bytes & 1) != 0 {
+                    let b = active_bytes.wrapping_sub(1);
+                    let mut s0 = base;
+                    $(
+                        let wv = w_vecs[$idx];
+                        let row = rows[$idx];
+                        s0 += u16x8::from_slice(simd, &BYTE_TO_U16X8_MASK[usize::from(row[b])]) & wv;
+                    )+
+                    finalize_8(simd, s0, c255, rnd, max_u8, &mut dst[pairs << 4..]);
+                }
+                return None;
+            }};
+        }
+
+        match n {
+            1 => run_unrolled!(0),
+            2 => run_unrolled!(0, 1),
+            3 => run_unrolled!(0, 1, 2),
+            4 => run_unrolled!(0, 1, 2, 3),
+            5 => run_unrolled!(0, 1, 2, 3, 4),
+            6 => run_unrolled!(0, 1, 2, 3, 4, 5),
+            _ => {
+                let mut w_vecs = [base; 16];
+                for i in 0..n {
+                    w_vecs[i] = u16x8::splat(simd, active_ws[i]);
+                }
+                let rows = &active_rows[..n];
+                let ws = &w_vecs[..n];
+                for (pair_idx, dst_chunk) in dst_pairs.iter_mut().enumerate() {
+                    let b = pair_idx * 2;
+                    let mut s0 = base;
+                    let mut s1 = base;
+                    for (&row, &wv) in rows.iter().zip(ws) {
+                        s0 +=
+                            u16x8::from_slice(simd, &BYTE_TO_U16X8_MASK[usize::from(row[b])]) & wv;
+                        s1 += u16x8::from_slice(simd, &BYTE_TO_U16X8_MASK[usize::from(row[b + 1])])
+                            & wv;
+                    }
+                    finalize_16(simd, s0, s1, c255, rnd, max_u8, dst_chunk);
+                }
+                if (active_bytes & 1) != 0 {
+                    let b = active_bytes - 1;
+                    let mut s0 = base;
+                    for (&row, &wv) in rows.iter().zip(ws) {
+                        s0 +=
+                            u16x8::from_slice(simd, &BYTE_TO_U16X8_MASK[usize::from(row[b])]) & wv;
+                    }
+                    finalize_8(simd, s0, c255, rnd, max_u8, &mut dst[pairs * 16..]);
+                }
+                return None;
+            }
+        }
+    }
+
+    // Wide vertical kernel (> 16 mixed rows, e.g. tiny thumbnails).
+    for (pair_idx, dst_chunk) in dst_pairs.iter_mut().enumerate() {
+        let b = pair_idx * 2;
+        let mut s0 = u16x8::splat(simd, 0);
+        let mut s1 = u16x8::splat(simd, 0);
+        for (j, &w) in w_slice.iter().enumerate() {
+            if w == 0 {
+                continue;
+            }
+            let sy = vb_start + j;
+            let wv = u16x8::splat(simd, w as u16);
+            match row_kinds[sy - sy_min] {
+                RowKind::AllZero => {}
+                RowKind::AllOne => {
+                    s0 += wv;
+                    s1 += wv;
+                }
+                RowKind::Mixed => {
+                    let row_off = sy * packed.stride + byte_lo + b;
+                    s0 += u16x8::from_slice(
+                        simd,
+                        &BYTE_TO_U16X8_MASK[usize::from(packed.data[row_off])],
+                    ) & wv;
+                    s1 += u16x8::from_slice(
+                        simd,
+                        &BYTE_TO_U16X8_MASK[usize::from(packed.data[row_off + 1])],
+                    ) & wv;
+                }
+            }
+        }
+        finalize_16(simd, s0, s1, c255, rnd, max_u8, dst_chunk);
+    }
+    if (active_bytes & 1) != 0 {
+        let b = active_bytes - 1;
+        let mut s0 = u16x8::splat(simd, 0);
+        for (j, &w) in w_slice.iter().enumerate() {
+            if w == 0 {
+                continue;
+            }
+            let sy = vb_start + j;
+            let wv = u16x8::splat(simd, w as u16);
+            match row_kinds[sy - sy_min] {
+                RowKind::AllZero => {}
+                RowKind::AllOne => s0 += wv,
+                RowKind::Mixed => {
+                    let row_off = sy * packed.stride + byte_lo + b;
+                    s0 += u16x8::from_slice(
+                        simd,
+                        &BYTE_TO_U16X8_MASK[usize::from(packed.data[row_off])],
+                    ) & wv;
+                }
+            }
+        }
+        finalize_8(simd, s0, c255, rnd, max_u8, &mut dst[pairs * 16..]);
+    }
+    None
+}
+
 /// Resample a compact 1-bit packed bitmap (or a cropped destination rectangle
 /// `crop = Some((x0, y0, x1, y1))`) into an 8-bit `Luma` output, vertical-first
 /// then horizontal in L1 cache to match `pic-scale` 0.7.16 bit-for-bit.
-///
-/// Automatically chooses sparse-ones (`+w` on `1` bits) or sparse-zeros
-/// (`base += w`, `-w` on `0` bits) per source row so both black-on-white and
-/// white-on-black text scans only touch ~10–15% of pixels.
 pub(crate) fn resample_packed_bilevel_hermite_region(
+    level: Level,
     weights_cache: &RefCell<HermiteWeightsCache>,
     packed: &PackedBilevel,
     dst_w: u32,
@@ -1335,7 +2093,7 @@ pub(crate) fn resample_packed_bilevel_hermite_region(
         None
     };
     let v_weights = if src_h != dh {
-        Some(weights_cache.borrow_mut().get_or_build(src_h, dh, true)?)
+        Some(weights_cache.borrow_mut().get_or_build(src_h, dh, false)?)
     } else {
         None
     };
@@ -1400,16 +2158,13 @@ pub(crate) fn resample_packed_bilevel_hermite_region(
     }
 
     let vw_plan = v_weights.as_ref().expect("checked above");
-    // Only classify the source rows actually referenced by `y0..y1`.
-    let sy_min = vw_plan.bounds[y0].start;
-    let sy_max = (vw_plan.bounds[y1 - 1].start + vw_plan.bounds[y1 - 1].size).min(src_h);
-    let mut row_kinds = vec![RowKind::AllZero; sy_max - sy_min];
-    for (slot, sy) in row_kinds.iter_mut().zip(sy_min..sy_max) {
-        *slot = packed.classify_row(sy);
+    if !vw_plan.all_non_negative {
+        return None;
     }
 
     // Determine the exact source X byte range needed for `x0..x1` so cropped
-    // zoomed-in tiles skip untouched columns in the vertical pass too!
+    // zoomed-in tiles skip untouched columns in both row classification and
+    // vertical resampling (and white side-margin tiles become `RowKind::AllOne`).
     let (sx_lo, sx_hi) = if let Some(ref hw) = h_weights {
         let first = hw.bounds[x0];
         let last = hw.bounds[x1 - 1];
@@ -1419,149 +2174,48 @@ pub(crate) fn resample_packed_bilevel_hermite_region(
     };
     let byte_lo = sx_lo / 8;
     let byte_hi = sx_hi.div_ceil(8).min(packed.stride);
+    let active_bytes = byte_hi - byte_lo;
     let active_x_start = byte_lo * 8;
-    let active_x_end = (byte_hi * 8).min(src_w);
-    let active_full_bytes = (active_x_end - active_x_start) / 8;
-    let active_tail_start = active_x_start + active_full_bytes * 8;
-    let active_words = active_full_bytes / 8;
-    let active_word_bytes_end = byte_lo + active_words * 8;
+    let active_span = active_bytes * 8;
 
-    let mut acc = vec![0i32; src_w];
+    // Only classify the source rows and horizontal byte span referenced by this ROI.
+    let sy_min = vw_plan.bounds[y0].start;
+    let sy_max = (vw_plan.bounds[y1 - 1].start + vw_plan.bounds[y1 - 1].size).min(src_h);
+    let mut row_kinds = vec![RowKind::AllZero; sy_max - sy_min];
+    for (slot, sy) in row_kinds.iter_mut().zip(sy_min..sy_max) {
+        *slot = packed.classify_span(sy, byte_lo, byte_hi);
+    }
 
-    let compute_vert_row = |dy: usize, acc: &mut [i32], dst_luma: &mut [u8]| -> Option<u8> {
+    let compute_vert_row = |dy: usize, dst_luma: &mut [u8]| -> Option<u8> {
         let vb = vw_plan.bounds[dy];
-        let vw255 =
-            &vw_plan.weights_255[dy * vw_plan.kernel_size..dy * vw_plan.kernel_size + vb.size];
-
-        let first_kind = row_kinds[vb.start - sy_min];
-        if matches!(first_kind, RowKind::AllZero | RowKind::AllOne) {
-            let mut all_same = true;
-            for j in 1..vb.size {
-                if row_kinds[vb.start + j - sy_min] != first_kind {
-                    all_same = false;
-                    break;
-                }
-            }
-            if all_same {
-                return Some(if first_kind == RowKind::AllOne {
-                    255
-                } else {
-                    0
-                });
-            }
-        }
-
-        // Fold AllOne AND SparseZeros rows into the accumulator base value so
-        // white-on-black text pages (85–95% 1-bits) only touch the sparse 0-bits!
-        let mut base = ROUNDING_CONST;
-        for (j, &w) in vw255.iter().enumerate() {
-            match row_kinds[vb.start + j - sy_min] {
-                RowKind::AllOne | RowKind::SparseZeros => base = base.wrapping_add(w),
-                RowKind::AllZero | RowKind::SparseOnes => {}
-            }
-        }
-        acc[active_x_start..active_x_end].fill(base);
-
-        for (j, &w) in vw255.iter().enumerate() {
-            if w == 0 {
-                continue;
-            }
-            let sy = vb.start + j;
-            let kind = row_kinds[sy - sy_min];
-            let sparse_zeros = match kind {
-                RowKind::AllZero | RowKind::AllOne => continue,
-                RowKind::SparseOnes => false,
-                RowKind::SparseZeros => true,
-            };
-            let delta = if sparse_zeros { w.wrapping_neg() } else { w };
-            let invert_u64 = if sparse_zeros { u64::MAX } else { 0u64 };
-            let invert_u8 = if sparse_zeros { 0xFFu8 } else { 0u8 };
-            let packed_row = &packed.data[sy * packed.stride..(sy + 1) * packed.stride];
-
-            for (word_bytes, acc64) in packed_row[byte_lo..active_word_bytes_end]
-                .chunks_exact(8)
-                .zip(acc[active_x_start..].chunks_exact_mut(64))
-            {
-                let mut word = u64::from_be_bytes([
-                    word_bytes[0],
-                    word_bytes[1],
-                    word_bytes[2],
-                    word_bytes[3],
-                    word_bytes[4],
-                    word_bytes[5],
-                    word_bytes[6],
-                    word_bytes[7],
-                ]) ^ invert_u64;
-                if word == 0 {
-                    continue;
-                }
-                if word == u64::MAX {
-                    for slot in acc64.iter_mut() {
-                        *slot = slot.wrapping_add(delta);
-                    }
-                    continue;
-                }
-                while word != 0 {
-                    let bit = word.leading_zeros() as usize;
-                    acc64[bit] = acc64[bit].wrapping_add(delta);
-                    word ^= 0x8000_0000_0000_0000u64 >> bit;
-                }
-            }
-            let rem_x_start = active_x_start + active_words * 64;
-            for (&raw_byte, acc8) in packed_row[active_word_bytes_end..byte_lo + active_full_bytes]
-                .iter()
-                .zip(acc[rem_x_start..].chunks_exact_mut(8))
-            {
-                let byte = raw_byte ^ invert_u8;
-                if byte == 0xFF {
-                    for slot in acc8.iter_mut() {
-                        *slot = slot.wrapping_add(delta);
-                    }
-                } else if byte != 0x00 {
-                    let mut b = byte;
-                    while b != 0 {
-                        let bit = b.leading_zeros() as usize;
-                        acc8[bit] = acc8[bit].wrapping_add(delta);
-                        b ^= 0x80u8 >> bit;
-                    }
-                }
-            }
-            if active_tail_start < active_x_end {
-                let tail_byte = packed_row[byte_lo + active_full_bytes] ^ invert_u8;
-                if tail_byte != 0 {
-                    for (offset, slot) in
-                        acc[active_tail_start..active_x_end].iter_mut().enumerate()
-                    {
-                        if ((tail_byte >> (7 - offset)) & 1) != 0 {
-                            *slot = slot.wrapping_add(delta);
-                        }
-                    }
-                }
-            }
-        }
-        if h_weights.is_some() {
-            for (dst, &v) in dst_luma[active_x_start..active_x_end]
-                .iter_mut()
-                .zip(&acc[active_x_start..active_x_end])
-            {
-                *dst = (v >> PRECISION).clamp(0, 255) as u8;
-            }
-        } else {
-            for (dst, &v) in dst_luma.iter_mut().zip(&acc[x0..x1]) {
-                *dst = (v >> PRECISION).clamp(0, 255) as u8;
-            }
-        }
-        None
+        let w_slice =
+            &vw_plan.weights[dy * vw_plan.kernel_size..dy * vw_plan.kernel_size + vb.size];
+        fearless_simd::dispatch!(
+            level,
+            simd => compute_bilevel_vert_row_simd(
+                simd,
+                packed,
+                byte_lo,
+                active_bytes,
+                vb.start,
+                w_slice,
+                &row_kinds,
+                sy_min,
+                dst_luma,
+            )
+        )
     };
 
     if let Some(ref hw) = h_weights {
-        let mut vert_batch = vec![0u8; src_w * 4];
+        let mut vert_batch = vec![0u8; active_span * 4];
+        let mut horiz_interleaved = Vec::new();
         let mut pending_oy = [0usize; 4];
         let mut pending_count = 0usize;
 
         for (oy, dy) in (y0..y1).enumerate() {
-            let slot = &mut vert_batch[pending_count * src_w..(pending_count + 1) * src_w];
-            if let Some(solid) = compute_vert_row(dy, &mut acc, slot) {
+            let slot =
+                &mut vert_batch[pending_count * active_span..(pending_count + 1) * active_span];
+            if let Some(solid) = compute_vert_row(dy, slot) {
                 if solid != 0 {
                     out[oy * out_w..(oy + 1) * out_w].fill(solid);
                 }
@@ -1570,14 +2224,15 @@ pub(crate) fn resample_packed_bilevel_hermite_region(
             pending_oy[pending_count] = oy;
             pending_count += 1;
             if pending_count == 4 {
-                let (v0, rest) = vert_batch.split_at(src_w);
-                let (v1, rest) = rest.split_at(src_w);
-                let (v2, v3) = rest.split_at(src_w);
+                let (v0, rest) = vert_batch.split_at(active_span);
+                let (v1, rest) = rest.split_at(active_span);
+                let (v2, v3) = rest.split_at(active_span);
                 let (p0, p1, p2, p3) = (pending_oy[0], pending_oy[1], pending_oy[2], pending_oy[3]);
                 let (s0, rest) = out.split_at_mut(p1 * out_w);
                 let (s1, rest) = rest.split_at_mut((p2 - p1) * out_w);
                 let (s2, s3) = rest.split_at_mut((p3 - p2) * out_w);
                 convolve_horiz_u8_4rows_range(
+                    level,
                     v0,
                     v1,
                     v2,
@@ -1589,22 +2244,41 @@ pub(crate) fn resample_packed_bilevel_hermite_region(
                     hw,
                     x0,
                     x1,
-                    0,
+                    active_x_start,
+                    &mut horiz_interleaved,
                 );
                 pending_count = 0;
             }
         }
         for (idx, &oy) in pending_oy.iter().take(pending_count).enumerate() {
-            let v_row = &vert_batch[idx * src_w..(idx + 1) * src_w];
-            convolve_horiz_u8_row_range(v_row, &mut out[oy * out_w..(oy + 1) * out_w], hw, x0, x1);
+            let v_row = &vert_batch[idx * active_span..(idx + 1) * active_span];
+            convolve_horiz_u8_row_range_offset(
+                v_row,
+                &mut out[oy * out_w..(oy + 1) * out_w],
+                hw,
+                x0,
+                x1,
+                active_x_start,
+            );
         }
     } else {
+        let mut tmp_vert = vec![0u8; active_span];
+        let copy_lo = x0 - active_x_start;
+        let copy_hi = x1 - active_x_start;
         for (oy, dy) in (y0..y1).enumerate() {
             let dst_row = &mut out[oy * out_w..(oy + 1) * out_w];
-            if let Some(solid) = compute_vert_row(dy, &mut acc, dst_row) {
+            if copy_lo == 0 && copy_hi == active_span {
+                if let Some(solid) = compute_vert_row(dy, dst_row) {
+                    if solid != 0 {
+                        dst_row.fill(solid);
+                    }
+                }
+            } else if let Some(solid) = compute_vert_row(dy, &mut tmp_vert) {
                 if solid != 0 {
                     dst_row.fill(solid);
                 }
+            } else {
+                dst_row.copy_from_slice(&tmp_vert[copy_lo..copy_hi]);
             }
         }
     }
@@ -1707,23 +2381,7 @@ fn try_decode_jbig2_bilevel_packed(
         .as_ref()
         .and_then(|p| p.get::<Stream<'_>>(JBIG2_GLOBALS))
         .and_then(|g| g.decoded_data().ok());
-    let settings = hayro_jbig2::DecodeSettings::default();
-    let globals = globals_bytes
-        .as_deref()
-        .map(|g| hayro_jbig2::Globals::new(g, &settings))
-        .transpose()
-        .ok()?;
 
-    let raw = stream.raw_data();
-    let page = hayro_jbig2::Page::new_embedded(&raw, globals.as_ref(), &settings).ok()?;
-    let bitmap = page.decode().ok()?;
-    if bitmap.width() != width || bitmap.height() != height {
-        return None;
-    }
-
-    let stride = (width as usize).div_ceil(8);
-    let total_bytes = stride.checked_mul(height as usize)?;
-    let mut data = Vec::with_capacity(total_bytes);
     // JBIG2 uses bit 1 = black, bit 0 = white; PackedBilevel uses 1 = 255, 0 = 0.
     // Raster default Decode [0 1] maps black->0, white->255 (invert = 0xFF).
     // Stencil default Decode [0 1] paints black->255, white->0 (keep = 0x00).
@@ -1732,26 +2390,67 @@ fn try_decode_jbig2_bilevel_packed(
     } else {
         0xFF
     };
-    let padding_mask: u8 = !0u8 << ((8 - (width as usize % 8)) % 8);
+    let stride = (width as usize).div_ceil(8);
+    let total_bytes = stride.checked_mul(height as usize)?;
+    let raw = stream.raw_data();
 
-    for row in bitmap.rows() {
-        let mut rem = stride;
-        for &word in row {
-            let bytes = word.to_be_bytes();
-            let take = rem.min(4);
-            for &b in &bytes[..take] {
-                data.push(b ^ xor_mask);
-            }
-            rem -= take;
-            if rem == 0 {
-                break;
-            }
+    if globals_bytes.is_none() {
+        if let Some(data) = try_decode_jbig2_generic_packed(&raw, width, height, xor_mask) {
+            #[cfg(test)]
+            FAST_JBIG2_HITS.fetch_add(1, Ordering::Relaxed);
+            return Some(PackedBilevel {
+                data,
+                width,
+                height,
+                stride,
+                interpolate,
+                scale_factors: (1.0, 1.0),
+            });
         }
-        if let Some(last) = data.last_mut() {
-            *last &= padding_mask;
-        }
+        #[cfg(test)]
+        FAST_JBIG2_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        #[cfg(test)]
+        FAST_JBIG2_FALLBACKS.fetch_add(1, Ordering::Relaxed);
     }
-    if data.len() != total_bytes {
+
+    let settings = hayro_jbig2::DecodeSettings::default();
+    let globals = globals_bytes
+        .as_deref()
+        .map(|g| hayro_jbig2::Globals::new(g, &settings))
+        .transpose()
+        .ok()?;
+
+    let page = hayro_jbig2::Page::new_embedded(&raw, globals.as_ref(), &settings).ok()?;
+    let bitmap = page.decode().ok()?;
+    if bitmap.width() != width || bitmap.height() != height {
+        return None;
+    }
+
+    let mut data = vec![0u8; total_bytes];
+    let padding_mask: u8 = !0u8 << ((8 - (width as usize % 8)) % 8);
+    let xor_word: u32 = u32::from_ne_bytes([xor_mask; 4]);
+    let full_words = stride / 4;
+    let tail_bytes = stride % 4;
+    let mut row_count = 0usize;
+
+    for (dst_row, src_row) in data.chunks_exact_mut(stride).zip(bitmap.rows()) {
+        let (dst_words, dst_tail) = dst_row.split_at_mut(full_words * 4);
+        for (dst4, &word) in dst_words.as_chunks_mut::<4>().0.iter_mut().zip(src_row) {
+            *dst4 = (word ^ xor_word).to_be_bytes();
+        }
+        if tail_bytes > 0 {
+            if let Some(&word) = src_row.get(full_words) {
+                let bytes = (word ^ xor_word).to_be_bytes();
+                dst_tail.copy_from_slice(&bytes[..tail_bytes]);
+            }
+        }
+        if padding_mask != 0xFF {
+            dst_row[stride - 1] &= padding_mask;
+        }
+        row_count += 1;
+    }
+    if row_count != height as usize {
         return None;
     }
 
@@ -2085,6 +2784,7 @@ pub(crate) fn resample_luma_hermite_region(
             }
             return Some(out);
         };
+        let mut horiz_interleaved = Vec::new();
         let mut y_idx = y0;
         let mut oy = 0usize;
         while y_idx + 4 <= y1 {
@@ -2092,6 +2792,7 @@ pub(crate) fn resample_luma_hermite_region(
             let (d1, rest) = rest.split_at_mut(out_w);
             let (d2, d3) = rest.split_at_mut(out_w);
             convolve_horiz_u8_4rows_range(
+                level,
                 &src[y_idx * sw..(y_idx + 1) * sw],
                 &src[(y_idx + 1) * sw..(y_idx + 2) * sw],
                 &src[(y_idx + 2) * sw..(y_idx + 3) * sw],
@@ -2104,6 +2805,7 @@ pub(crate) fn resample_luma_hermite_region(
                 x0,
                 x1,
                 0,
+                &mut horiz_interleaved,
             );
             y_idx += 4;
             oy += 4;
@@ -2136,6 +2838,7 @@ pub(crate) fn resample_luma_hermite_region(
         let ks = hw.kernel_size;
         let h_slice = &hw.weights[x0 * ks..x1 * ks];
         let mut vert_batch = vec![0u8; sx_span * 4];
+        let mut horiz_interleaved = Vec::new();
         let mut y_idx = y0;
         let mut oy = 0usize;
         while y_idx + 4 <= y1 {
@@ -2146,7 +2849,22 @@ pub(crate) fn resample_luma_hermite_region(
             let (d0, rest) = out[oy * out_w..(oy + 4) * out_w].split_at_mut(out_w);
             let (d1, rest) = rest.split_at_mut(out_w);
             let (d2, d3) = rest.split_at_mut(out_w);
-            convolve_horiz_u8_4rows_range(v0, v1, v2, v3, d0, d1, d2, d3, hw, x0, x1, sx_lo);
+            convolve_horiz_u8_4rows_range(
+                level,
+                v0,
+                v1,
+                v2,
+                v3,
+                d0,
+                d1,
+                d2,
+                d3,
+                hw,
+                x0,
+                x1,
+                sx_lo,
+                &mut horiz_interleaved,
+            );
             y_idx += 4;
             oy += 4;
         }
@@ -2713,6 +3431,1294 @@ mod tests {
                     &got_rgb[oy * cw * 3..(oy + 1) * cw * 3],
                     &expected_rgb[(y * dw as usize + x0) * 3..(y * dw as usize + x1) * 3],
                     "rgb ROI mismatch ({sw}x{sh}->{dw}x{dh}) row {y}"
+                );
+            }
+        }
+    }
+
+    /// Reference `hayro_ccitt::decode` -> packed 1-bit rows, matching `BitPackDecoder`.
+    fn reference_ccitt_packed(
+        raw: &[u8],
+        columns: u32,
+        rows: u32,
+        encoding: EncodingMode,
+        rows_are_byte_aligned: bool,
+        end_of_block: bool,
+        white_byte: u8,
+    ) -> Option<Vec<u8>> {
+        let stride = (columns as usize).div_ceil(8);
+        let total_bytes = stride.checked_mul(rows as usize)?;
+        struct RefPack {
+            output: Vec<u8>,
+            columns: u32,
+            stride: usize,
+            white: u8,
+            last_byte_mask: u8,
+            decoded_rows: u32,
+        }
+        impl Decoder for RefPack {
+            fn push_row(&mut self, changes: &[u32]) {
+                let start = self.decoded_rows as usize * self.stride;
+                let end = start + self.stride;
+                if self.output.len() < end {
+                    self.output.resize(end, self.white);
+                }
+                let row = &mut self.output[start..end];
+                let mut idx = 0usize;
+                while idx < changes.len() {
+                    let run_start = (changes[idx] as usize).min(self.columns as usize);
+                    let run_end = changes.get(idx + 1).map_or(self.columns as usize, |&v| {
+                        (v as usize).min(self.columns as usize)
+                    });
+                    idx += 2;
+                    if run_start >= run_end {
+                        continue;
+                    }
+                    let first = run_start / 8;
+                    let last = (run_end - 1) / 8;
+                    let first_mask = 0xFFu8 >> (run_start % 8);
+                    let last_mask = 0xFFu8 << (7 - (run_end - 1) % 8);
+                    if first == last {
+                        row[first] ^= first_mask & last_mask;
+                    } else {
+                        row[first] ^= first_mask;
+                        let fill = !self.white;
+                        for b in &mut row[first + 1..last] {
+                            *b = fill;
+                        }
+                        row[last] ^= last_mask;
+                    }
+                }
+                if let Some(last) = row.last_mut() {
+                    *last &= self.last_byte_mask;
+                }
+                self.decoded_rows += 1;
+            }
+        }
+        let settings = DecodeSettings {
+            columns,
+            rows,
+            end_of_block,
+            end_of_line: false,
+            rows_are_byte_aligned,
+            encoding,
+            strict: false,
+            cancel: None,
+        };
+        let mut dec = RefPack {
+            output: vec![white_byte; total_bytes],
+            columns,
+            stride,
+            white: white_byte,
+            last_byte_mask: 0xFFu8 << ((8 - columns % 8) % 8),
+            decoded_rows: 0,
+        };
+        let res = hayro_ccitt::decode(raw, &mut dec, &settings);
+        if res.is_err() || dec.decoded_rows != rows {
+            return None;
+        }
+        Some(dec.output)
+    }
+
+    /// Minimal ITU-T T.6 Group 4 encoder for differential & fuzz test generation.
+    fn encode_group4_test(
+        rows_bits: &[Vec<u8>],
+        width: u32,
+        byte_align_rows: bool,
+        with_eofb: bool,
+    ) -> Vec<u8> {
+        struct BitWriter {
+            out: Vec<u8>,
+            cur: u8,
+            nbits: u8,
+        }
+        impl BitWriter {
+            fn push(&mut self, code: u16, len: u8) {
+                for i in (0..len).rev() {
+                    let bit = ((code >> i) & 1) as u8;
+                    self.cur = (self.cur << 1) | bit;
+                    self.nbits += 1;
+                    if self.nbits == 8 {
+                        self.out.push(self.cur);
+                        self.cur = 0;
+                        self.nbits = 0;
+                    }
+                }
+            }
+            fn align(&mut self) {
+                if self.nbits != 0 {
+                    self.out.push(self.cur << (8 - self.nbits));
+                    self.cur = 0;
+                    self.nbits = 0;
+                }
+            }
+            fn finish(mut self) -> Vec<u8> {
+                self.align();
+                self.out
+            }
+        }
+        fn row_changes(bits: &[u8], width: usize) -> Vec<usize> {
+            let mut changes = Vec::new();
+            let mut prev = 0u8;
+            for x in 0..width {
+                let b = (bits[x >> 3] >> (7 - (x & 7))) & 1;
+                if b != prev {
+                    changes.push(x);
+                    prev = b;
+                }
+            }
+            changes
+        }
+        fn emit_run(bw: &mut BitWriter, mut run: usize, is_black: bool) {
+            const WHITE_TERM: [(u8, u16); 64] = [
+                (8, 0b00110101),
+                (6, 0b000111),
+                (4, 0b0111),
+                (4, 0b1000),
+                (4, 0b1011),
+                (4, 0b1100),
+                (4, 0b1110),
+                (4, 0b1111),
+                (5, 0b10011),
+                (5, 0b10100),
+                (5, 0b00111),
+                (5, 0b01000),
+                (6, 0b001000),
+                (6, 0b000011),
+                (6, 0b110100),
+                (6, 0b110101),
+                (6, 0b101010),
+                (6, 0b101011),
+                (7, 0b0100111),
+                (7, 0b0001100),
+                (7, 0b0001000),
+                (7, 0b0010111),
+                (7, 0b0000011),
+                (7, 0b0000100),
+                (7, 0b0101000),
+                (7, 0b0101011),
+                (7, 0b0010011),
+                (7, 0b0100100),
+                (7, 0b0011000),
+                (8, 0b00000010),
+                (8, 0b00000011),
+                (8, 0b00011010),
+                (8, 0b00011011),
+                (8, 0b00010010),
+                (8, 0b00010011),
+                (8, 0b00010100),
+                (8, 0b00010101),
+                (8, 0b00010110),
+                (8, 0b00010111),
+                (8, 0b00101000),
+                (8, 0b00101001),
+                (8, 0b00101010),
+                (8, 0b00101011),
+                (8, 0b00101100),
+                (8, 0b00101101),
+                (8, 0b00000100),
+                (8, 0b00000101),
+                (8, 0b00001010),
+                (8, 0b00001011),
+                (8, 0b01010010),
+                (8, 0b01010011),
+                (8, 0b01010100),
+                (8, 0b01010101),
+                (8, 0b00100100),
+                (8, 0b00100101),
+                (8, 0b01011000),
+                (8, 0b01011001),
+                (8, 0b01011010),
+                (8, 0b01011011),
+                (8, 0b01001010),
+                (8, 0b01001011),
+                (8, 0b00110010),
+                (8, 0b00110011),
+                (8, 0b00110100),
+            ];
+            const WHITE_MK: [(u8, u16); 27] = [
+                (5, 0b11011),
+                (5, 0b10010),
+                (6, 0b010111),
+                (7, 0b0110111),
+                (8, 0b00110110),
+                (8, 0b00110111),
+                (8, 0b01100100),
+                (8, 0b01100101),
+                (8, 0b01101000),
+                (8, 0b01100111),
+                (9, 0b011001100),
+                (9, 0b011001101),
+                (9, 0b011010010),
+                (9, 0b011010011),
+                (9, 0b011010100),
+                (9, 0b011010101),
+                (9, 0b011010110),
+                (9, 0b011010111),
+                (9, 0b011011000),
+                (9, 0b011011001),
+                (9, 0b011011010),
+                (9, 0b011011011),
+                (9, 0b010011000),
+                (9, 0b010011001),
+                (9, 0b010011010),
+                (6, 0b011000),
+                (9, 0b010011011),
+            ];
+            const BLACK_TERM: [(u8, u16); 64] = [
+                (10, 0b0000110111),
+                (3, 0b010),
+                (2, 0b11),
+                (2, 0b10),
+                (3, 0b011),
+                (4, 0b0011),
+                (4, 0b0010),
+                (5, 0b00011),
+                (6, 0b000101),
+                (6, 0b000100),
+                (7, 0b0000100),
+                (7, 0b0000101),
+                (7, 0b0000111),
+                (8, 0b00000100),
+                (8, 0b00000111),
+                (9, 0b000011000),
+                (10, 0b0000010111),
+                (10, 0b0000011000),
+                (10, 0b0000001000),
+                (11, 0b00001100111),
+                (11, 0b00001101000),
+                (11, 0b00001101100),
+                (11, 0b00000110111),
+                (11, 0b00000101000),
+                (11, 0b00000010111),
+                (11, 0b00000011000),
+                (12, 0b000011001010),
+                (12, 0b000011001011),
+                (12, 0b000011001100),
+                (12, 0b000011001101),
+                (12, 0b000001101000),
+                (12, 0b000001101001),
+                (12, 0b000001101010),
+                (12, 0b000001101011),
+                (12, 0b000011010010),
+                (12, 0b000011010011),
+                (12, 0b000011010100),
+                (12, 0b000011010101),
+                (12, 0b000011010110),
+                (12, 0b000011010111),
+                (12, 0b000001101100),
+                (12, 0b000001101101),
+                (12, 0b000011011010),
+                (12, 0b000011011011),
+                (12, 0b000001010100),
+                (12, 0b000001010101),
+                (12, 0b000001010110),
+                (12, 0b000001010111),
+                (12, 0b000001100100),
+                (12, 0b000001100101),
+                (12, 0b000001010010),
+                (12, 0b000001010011),
+                (12, 0b000000100100),
+                (12, 0b000000110111),
+                (12, 0b000000111000),
+                (12, 0b000000100111),
+                (12, 0b000000101000),
+                (12, 0b000001011000),
+                (12, 0b000001011001),
+                (12, 0b000000101011),
+                (12, 0b000000101100),
+                (12, 0b000001011010),
+                (12, 0b000001100110),
+                (12, 0b000001100111),
+            ];
+            const BLACK_MK: [(u8, u16); 27] = [
+                (10, 0b0000001111),
+                (12, 0b000011001000),
+                (12, 0b000011001001),
+                (12, 0b000001011011),
+                (12, 0b000000110011),
+                (12, 0b000000110100),
+                (12, 0b000000110101),
+                (13, 0b0000001101100),
+                (13, 0b0000001101101),
+                (13, 0b0000001001010),
+                (13, 0b0000001001011),
+                (13, 0b0000001001100),
+                (13, 0b0000001001101),
+                (13, 0b0000001110010),
+                (13, 0b0000001110011),
+                (13, 0b0000001110100),
+                (13, 0b0000001110101),
+                (13, 0b0000001110110),
+                (13, 0b0000001110111),
+                (13, 0b0000001010010),
+                (13, 0b0000001010011),
+                (13, 0b0000001010100),
+                (13, 0b0000001010101),
+                (13, 0b0000001011010),
+                (13, 0b0000001011011),
+                (13, 0b0000001100100),
+                (13, 0b0000001100101),
+            ];
+            const COMMON_MK: [(u8, u16); 13] = [
+                (11, 0b00000001000),
+                (11, 0b00000001100),
+                (11, 0b00000001101),
+                (12, 0b000000010010),
+                (12, 0b000000010011),
+                (12, 0b000000010100),
+                (12, 0b000000010101),
+                (12, 0b000000010110),
+                (12, 0b000000010111),
+                (12, 0b000000011100),
+                (12, 0b000000011101),
+                (12, 0b000000011110),
+                (12, 0b000000011111),
+            ];
+            while run >= 2560 {
+                bw.push(COMMON_MK[12].1, COMMON_MK[12].0);
+                run -= 2560;
+            }
+            if run >= 64 {
+                let mult = run / 64;
+                if mult >= 28 {
+                    let (l, c) = COMMON_MK[mult - 28];
+                    bw.push(c, l);
+                } else if is_black {
+                    let (l, c) = BLACK_MK[mult - 1];
+                    bw.push(c, l);
+                } else {
+                    let (l, c) = WHITE_MK[mult - 1];
+                    bw.push(c, l);
+                }
+                run %= 64;
+            }
+            let (l, c) = if is_black {
+                BLACK_TERM[run]
+            } else {
+                WHITE_TERM[run]
+            };
+            bw.push(c, l);
+        }
+
+        let w = width as usize;
+        let mut bw = BitWriter {
+            out: Vec::new(),
+            cur: 0,
+            nbits: 0,
+        };
+        let mut ref_c: Vec<usize> = Vec::new();
+        for row in rows_bits {
+            let cur_c = row_changes(row, w);
+            let mut a0: isize = -1;
+            let mut is_black = false;
+            let mut ci = 0usize;
+            while (a0 as usize) < w || a0 < 0 {
+                let a0_pos = if a0 < 0 { 0 } else { a0 as usize };
+                if a0 >= 0 && a0_pos >= w {
+                    break;
+                }
+                while ci < cur_c.len() && (cur_c[ci] as isize) <= a0 {
+                    ci += 1;
+                }
+                let a1 = cur_c.get(ci).copied().unwrap_or(w);
+                let a2 = cur_c.get(ci + 1).copied().unwrap_or(w);
+                let mut ri = 0usize;
+                while ri < ref_c.len() && (ref_c[ri] as isize) <= a0 {
+                    ri += 1;
+                }
+                if (ri % 2 == 1) != is_black {
+                    ri += 1;
+                }
+                let b1 = ref_c.get(ri).copied().unwrap_or(w);
+                let b2 = ref_c.get(ri + 1).copied().unwrap_or(w);
+                if b2 < a1 {
+                    bw.push(0b0001, 4);
+                    a0 = b2 as isize;
+                } else {
+                    let diff = a1 as isize - b1 as isize;
+                    if (-3..=3).contains(&diff) {
+                        match diff {
+                            0 => bw.push(0b1, 1),
+                            1 => bw.push(0b011, 3),
+                            -1 => bw.push(0b010, 3),
+                            2 => bw.push(0b000011, 6),
+                            -2 => bw.push(0b000010, 6),
+                            3 => bw.push(0b0000011, 7),
+                            -3 => bw.push(0b0000010, 7),
+                            _ => unreachable!(),
+                        }
+                        a0 = a1 as isize;
+                        is_black = !is_black;
+                    } else {
+                        bw.push(0b001, 3);
+                        emit_run(&mut bw, a1 - a0_pos, is_black);
+                        emit_run(&mut bw, a2 - a1, !is_black);
+                        a0 = a2 as isize;
+                    }
+                }
+            }
+            if byte_align_rows {
+                bw.align();
+            }
+            ref_c = cur_c;
+        }
+        if with_eofb {
+            bw.push(0b0000_0000_0001, 12);
+            bw.push(0b0000_0000_0001, 12);
+        }
+        bw.finish()
+    }
+
+    #[test]
+    fn ccitt_fast_group4_differential_and_bounded_fuzz_match_hayro() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+
+        let mut fast_hits = 0usize;
+        let mut total_valid = 0usize;
+
+        // 1. Differential parity across widths (including non-byte-aligned & >2560px),
+        //    EncodedByteAlign, EndOfBlock, BlackIs1 / white_byte polarities, and edge patterns.
+        for &(w, h) in &[
+            (1u32, 4u32),
+            (7, 8),
+            (8, 8),
+            (9, 12),
+            (13, 15),
+            (63, 16),
+            (64, 16),
+            (65, 16),
+            (257, 32),
+            (3001, 10),
+        ] {
+            let stride = (w as usize).div_ceil(8);
+            let tail_mask = 0xFFu8 << ((8 - w % 8) % 8);
+            let mut rows_bits = Vec::with_capacity(h as usize);
+            for y in 0..h as usize {
+                let mut row = vec![0u8; stride];
+                match y % 6 {
+                    0 => {}              // all white
+                    1 => row.fill(0xFF), // all black (incl col 0!)
+                    2 => row.fill(0xAA), // alternating 1px checkerboard
+                    3 => {
+                        // leading black + shifted V(±1..3)
+                        for b in &mut row {
+                            *b = (next_u32() & 0xFF) as u8;
+                        }
+                        row[0] |= 0x80;
+                    }
+                    4 => {
+                        // identical copy -> consecutive V(0)
+                        if let Some(prev) = rows_bits.last() {
+                            row.clone_from(prev);
+                        }
+                    }
+                    _ => {
+                        // sparse impulse noise
+                        for b in &mut row {
+                            let r = next_u32();
+                            *b = if (r & 7) == 0 { (r >> 8) as u8 } else { 0 };
+                        }
+                    }
+                }
+                if let Some(last) = row.last_mut() {
+                    *last &= tail_mask;
+                }
+                rows_bits.push(row);
+            }
+
+            for &byte_align in &[false, true] {
+                for &with_eofb in &[false, true] {
+                    let encoded = encode_group4_test(&rows_bits, w, byte_align, with_eofb);
+                    for &white_byte in &[0xFFu8, 0x00u8] {
+                        let expected = reference_ccitt_packed(
+                            &encoded,
+                            w,
+                            h,
+                            EncodingMode::Group4,
+                            byte_align,
+                            with_eofb,
+                            white_byte,
+                        )
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "reference hayro_ccitt failed for {w}x{h} align={byte_align} eofb={with_eofb} white={white_byte:#x} len={}",
+                                encoded.len()
+                            )
+                        });
+                        let got = try_decode_group4_packed(&encoded, w, h, byte_align, white_byte);
+                        total_valid += 1;
+                        if let Some(fast) = got {
+                            fast_hits += 1;
+                            assert_eq!(
+                                fast, expected,
+                                "ccitt_fast mismatch for {w}x{h} align={byte_align} eofb={with_eofb} white={white_byte:#x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            fast_hits == total_valid && fast_hits > 0,
+            "expected all {total_valid} valid G4 cases to take fast path, got {fast_hits}"
+        );
+
+        // 2. Bounded fuzz / mutation pass: prefix truncations, bit flips, random garbage,
+        //    and oversized dimensions. Must never panic, never OOM, and whenever fast path
+        //    returns Some it must match hayro_ccitt byte-for-byte.
+        let sample_w = 131u32;
+        let sample_h = 24u32;
+        let stride = (sample_w as usize).div_ceil(8);
+        let tail_mask = 0xFFu8 << ((8 - sample_w % 8) % 8);
+        let sample_rows: Vec<Vec<u8>> = (0..sample_h)
+            .map(|_| {
+                let mut r: Vec<u8> = (0..stride).map(|_| (next_u32() & 0xFF) as u8).collect();
+                *r.last_mut().unwrap() &= tail_mask;
+                r
+            })
+            .collect();
+        let valid_g4 = encode_group4_test(&sample_rows, sample_w, false, true);
+
+        // Every truncation length
+        for cut in 0..=valid_g4.len() {
+            let slice = &valid_g4[..cut];
+            if let Some(fast) = try_decode_group4_packed(slice, sample_w, sample_h, false, 0xFF) {
+                let expected = reference_ccitt_packed(
+                    slice,
+                    sample_w,
+                    sample_h,
+                    EncodingMode::Group4,
+                    false,
+                    true,
+                    0xFF,
+                );
+                assert_eq!(Some(fast), expected, "truncation cut={cut} diverged");
+            }
+        }
+
+        // 400 bit-flip & corruption mutations
+        let mut mutated = valid_g4.clone();
+        for trial in 0..400usize {
+            mutated.clone_from(&valid_g4);
+            let flips = 1 + (trial % 4);
+            for _ in 0..flips {
+                let byte_idx = (next_u32() as usize) % mutated.len();
+                let bit = 1u8 << (next_u32() & 7);
+                mutated[byte_idx] ^= bit;
+            }
+            for &white in &[0xFFu8, 0x00u8] {
+                if let Some(fast) =
+                    try_decode_group4_packed(&mutated, sample_w, sample_h, false, white)
+                {
+                    let expected = reference_ccitt_packed(
+                        &mutated,
+                        sample_w,
+                        sample_h,
+                        EncodingMode::Group4,
+                        false,
+                        true,
+                        white,
+                    );
+                    assert_eq!(Some(fast), expected, "bit-flip trial={trial} diverged");
+                }
+            }
+        }
+
+        // 200 pure random garbage streams + oversized dimension guards
+        for trial in 0..200usize {
+            let len = 1 + ((next_u32() as usize) % 256);
+            let garbage: Vec<u8> = (0..len).map(|_| (next_u32() & 0xFF) as u8).collect();
+            if let Some(fast) = try_decode_group4_packed(&garbage, 65, 16, false, 0xFF) {
+                let expected = reference_ccitt_packed(
+                    &garbage,
+                    65,
+                    16,
+                    EncodingMode::Group4,
+                    false,
+                    true,
+                    0xFF,
+                );
+                assert_eq!(Some(fast), expected, "garbage trial={trial} diverged");
+            }
+        }
+        assert!(try_decode_group4_packed(&valid_g4, 0, 10, false, 0xFF).is_none());
+        assert!(try_decode_group4_packed(&valid_g4, 10, 0, false, 0xFF).is_none());
+        assert!(try_decode_group4_packed(&valid_g4, u32::MAX, 1, false, 0xFF).is_none());
+        assert!(try_decode_group4_packed(&valid_g4, 200_000, 1, false, 0xFF).is_none());
+        assert!(try_decode_group4_packed(&valid_g4, 65_536, 65_536, false, 0xFF).is_none());
+    }
+
+    #[test]
+    fn jbig2_fast_generic_differential_and_bounded_fuzz_match_hayro() {
+        let mut seed = 0x1357_9bdfu32;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+
+        // Build valid embedded JBIG2 MMR generic-region streams (page info + immediate generic region)
+        // and verify byte-exact parity against hayro_jbig2::Page::decode, plus bounded fuzzing.
+        let build_jbig2_mmr = |w: u32, h: u32, mmr: &[u8], with_trailing: bool| -> Vec<u8> {
+            let mut out = Vec::new();
+            // Segment 0: Page information (type 48), length 19
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.push(48);
+            out.push(0);
+            out.push(1);
+            out.extend_from_slice(&19u32.to_be_bytes());
+            out.extend_from_slice(&w.to_be_bytes());
+            out.extend_from_slice(&h.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.push(1); // lossless
+            out.extend_from_slice(&0u16.to_be_bytes());
+            // Segment 1: Immediate generic region (type 38), MMR flag = 1
+            let region_len = (18 + mmr.len()) as u32;
+            out.extend_from_slice(&1u32.to_be_bytes());
+            out.push(38);
+            out.push(0);
+            out.push(1);
+            out.extend_from_slice(&region_len.to_be_bytes());
+            out.extend_from_slice(&w.to_be_bytes());
+            out.extend_from_slice(&h.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.push(0); // OR
+            out.push(1); // MMR
+            out.extend_from_slice(mmr);
+            if with_trailing {
+                out.extend_from_slice(&2u32.to_be_bytes());
+                out.push(49); // End of page
+                out.push(0);
+                out.push(1);
+                out.extend_from_slice(&0u32.to_be_bytes());
+            }
+            out
+        };
+
+        let ref_jbig2_packed = |raw: &[u8], w: u32, h: u32, xor_mask: u8| -> Option<Vec<u8>> {
+            let settings = hayro_jbig2::DecodeSettings::default();
+            let page = hayro_jbig2::Page::new_embedded(raw, None, &settings).ok()?;
+            let bitmap = page.decode().ok()?;
+            if bitmap.width() != w || bitmap.height() != h {
+                return None;
+            }
+            let stride = (w as usize).div_ceil(8);
+            let padding_mask: u8 = !0u8 << ((8 - (w as usize % 8)) % 8);
+            let mut data = Vec::with_capacity(stride * h as usize);
+            for row in bitmap.rows() {
+                let mut rem = stride;
+                for &word in row {
+                    let bytes = word.to_be_bytes();
+                    let take = rem.min(4);
+                    for &b in &bytes[..take] {
+                        data.push(b ^ xor_mask);
+                    }
+                    rem -= take;
+                    if rem == 0 {
+                        break;
+                    }
+                }
+                if let Some(last) = data.last_mut() {
+                    *last &= padding_mask;
+                }
+            }
+            Some(data)
+        };
+
+        let mut fast_hits = 0usize;
+        for &(w, h) in &[(7u32, 9u32), (64, 16), (131, 23)] {
+            let stride = (w as usize).div_ceil(8);
+            let tail_mask = 0xFFu8 << ((8 - w % 8) % 8);
+            let rows_bits: Vec<Vec<u8>> = (0..h)
+                .map(|_| {
+                    let mut r: Vec<u8> = (0..stride).map(|_| (next_u32() & 0xFF) as u8).collect();
+                    *r.last_mut().unwrap() &= tail_mask;
+                    r
+                })
+                .collect();
+            let mmr = encode_group4_test(&rows_bits, w, false, true);
+            for &with_trailing in &[false, true] {
+                let stream = build_jbig2_mmr(w, h, &mmr, with_trailing);
+                for &xor_mask in &[0xFFu8, 0x00u8] {
+                    let expected = ref_jbig2_packed(&stream, w, h, xor_mask).unwrap();
+                    let got = try_decode_jbig2_generic_packed(&stream, w, h, xor_mask)
+                        .expect("valid MMR generic JBIG2 must hit fast path");
+                    fast_hits += 1;
+                    assert_eq!(got, expected);
+                }
+            }
+        }
+        assert_eq!(fast_hits, 12);
+
+        // Bounded fuzz / mutation pass on JBIG2 streams (truncations, bit flips, random garbage, oversized).
+        let mmr_sample = encode_group4_test(&vec![vec![0xAA; 9]; 12], 69, false, true);
+        let valid_stream = build_jbig2_mmr(69, 12, &mmr_sample, true);
+        for cut in 0..=valid_stream.len() {
+            let slice = &valid_stream[..cut];
+            if let Some(fast) = try_decode_jbig2_generic_packed(slice, 69, 12, 0xFF) {
+                let expected = ref_jbig2_packed(slice, 69, 12, 0xFF);
+                assert_eq!(Some(fast), expected, "jbig2 truncation cut={cut} diverged");
+            }
+        }
+        let mut mutated = valid_stream.clone();
+        for trial in 0..300usize {
+            mutated.clone_from(&valid_stream);
+            let idx = (next_u32() as usize) % mutated.len();
+            mutated[idx] ^= 1u8 << (next_u32() & 7);
+            if let Some(fast) = try_decode_jbig2_generic_packed(&mutated, 69, 12, 0xFF) {
+                let expected = ref_jbig2_packed(&mutated, 69, 12, 0xFF);
+                assert_eq!(
+                    Some(fast),
+                    expected,
+                    "jbig2 bit-flip trial={trial} diverged"
+                );
+            }
+        }
+        for _trial in 0..200usize {
+            let len = 1 + ((next_u32() as usize) % 256);
+            let garbage: Vec<u8> = (0..len).map(|_| (next_u32() & 0xFF) as u8).collect();
+            let _ = try_decode_jbig2_generic_packed(&garbage, 69, 12, 0xFF);
+        }
+        assert!(try_decode_jbig2_generic_packed(&valid_stream, 0, 12, 0xFF).is_none());
+        assert!(try_decode_jbig2_generic_packed(&valid_stream, 200_000, 1, 0xFF).is_none());
+        assert!(try_decode_jbig2_generic_packed(&valid_stream, 65_536, 65_536, 0xFF).is_none());
+
+        // Real arithmetic Template-0 generic JBIG2 streams (tpgdon=false and tpgdon=true),
+        // non-byte-aligned 65x24, plus full truncation & bit-flip fuzzing against hayro_jbig2.
+        const JBIG2_ARITH_65X24: &[u8] = &[
+            0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x01, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00,
+            0x41, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x26, 0x00, 0x01, 0x00, 0x00, 0x00, 0x61, 0x00,
+            0x00, 0x00, 0x41, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x03, 0xff, 0xfd, 0xff, 0x02, 0xfe, 0xfe, 0xfe, 0x9f, 0x9d, 0x5e,
+            0xdc, 0xaf, 0xc6, 0xd1, 0xca, 0xea, 0x42, 0x3a, 0xca, 0x47, 0xe6, 0xe3, 0x71, 0x33,
+            0x0b, 0x64, 0x3d, 0x9a, 0x1a, 0xc9, 0xb5, 0xd2, 0x53, 0x64, 0x31, 0x55, 0x5e, 0xe6,
+            0x94, 0x6a, 0x0e, 0x38, 0xf8, 0xf8, 0x86, 0xd0, 0x02, 0x62, 0x5b, 0x38, 0xad, 0xdb,
+            0xf5, 0x8f, 0x2a, 0xec, 0x1c, 0x57, 0x8e, 0xe0, 0x00, 0xfd, 0xa7, 0x46, 0x6f, 0x7c,
+            0x9d, 0xcf, 0x80, 0xd9, 0x7a, 0x60, 0xc4, 0xab, 0x45, 0x0b, 0xff, 0xac,
+        ];
+        const JBIG2_ARITH_TPGD_65X24: &[u8] = &[
+            0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x01, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00,
+            0x41, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x26, 0x00, 0x01, 0x00, 0x00, 0x00, 0x5d, 0x00,
+            0x00, 0x00, 0x41, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x08, 0x03, 0xff, 0xfd, 0xff, 0x02, 0xfe, 0xfe, 0xfe, 0xa7, 0x6f, 0xb8,
+            0x75, 0xd9, 0xee, 0x9d, 0xe9, 0xc5, 0x01, 0x21, 0x4b, 0xe4, 0x2e, 0x37, 0x13, 0x30,
+            0xb6, 0x6c, 0x61, 0x68, 0xd4, 0x4d, 0xae, 0x92, 0xb7, 0x18, 0x45, 0x55, 0x7b, 0x9a,
+            0x51, 0xa8, 0x38, 0xeb, 0xb8, 0xe2, 0x09, 0x73, 0xb9, 0x68, 0x33, 0xe9, 0x43, 0x17,
+            0x3c, 0xc1, 0xbf, 0x2b, 0xb8, 0xc0, 0xd1, 0x78, 0xa3, 0x94, 0xe7, 0x9f, 0xac, 0x1d,
+            0xf5, 0xa6, 0xbf, 0x2b, 0x60, 0x68, 0xff, 0xac,
+        ];
+
+        for (label, raw) in [
+            ("arith-t0", JBIG2_ARITH_65X24),
+            ("arith-t0-tpgd", JBIG2_ARITH_TPGD_65X24),
+        ] {
+            for &xor_mask in &[0xFFu8, 0x00u8] {
+                let expected = ref_jbig2_packed(raw, 65, 24, xor_mask).unwrap();
+                let got = try_decode_jbig2_generic_packed(raw, 65, 24, xor_mask)
+                    .unwrap_or_else(|| panic!("{label} must take fast path"));
+                assert_eq!(got, expected, "{label} xor={xor_mask:#x} diverged");
+            }
+            // Truncation pass
+            for cut in 0..=raw.len() {
+                let slice = &raw[..cut];
+                if let Some(fast) = try_decode_jbig2_generic_packed(slice, 65, 24, 0xFF) {
+                    let expected = ref_jbig2_packed(slice, 65, 24, 0xFF);
+                    assert_eq!(Some(fast), expected, "{label} cut={cut} diverged");
+                }
+            }
+            // 300 bit-flip mutations
+            let mut mut_buf = raw.to_vec();
+            for trial in 0..300usize {
+                mut_buf.copy_from_slice(raw);
+                let idx = (next_u32() as usize) % mut_buf.len();
+                mut_buf[idx] ^= 1u8 << (next_u32() & 7);
+                if let Some(fast) = try_decode_jbig2_generic_packed(&mut_buf, 65, 24, 0xFF) {
+                    let expected = ref_jbig2_packed(&mut_buf, 65, 24, 0xFF);
+                    assert_eq!(Some(fast), expected, "{label} bit-flip {trial} diverged");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_ccitt_and_jbig2_variants_match_hayro_with_observable_fast_paths() {
+        use crate::{SinglePageSlice, TileBackground};
+        use hayro::hayro_interpret::{InterpreterSettings, RenderContent};
+        use hayro::hayro_syntax::Pdf;
+        use hayro::kurbo::Affine;
+        use hayro::vello_cpu::color::palette::css::WHITE;
+        use hayro::vello_cpu::peniko::ImageAlphaType;
+        use hayro::vello_cpu::{
+            Pixmap, RasterizerSettings, RenderContext, RenderSettings as VelloRenderSettings,
+            Resources, TargetInit,
+        };
+
+        fn render_both(pdf_bytes: Vec<u8>, w: u32, h: u32) {
+            let matrix = [1.0, 0.0, 0.0, -1.0, 0.0, f64::from(h)];
+            let mut slice = SinglePageSlice::open(pdf_bytes.clone()).unwrap();
+            let got = slice
+                .render_tile(w, h, TileBackground::OpaqueWhite, matrix)
+                .unwrap();
+
+            let pdf = Pdf::new(std::sync::Arc::new(pdf_bytes)).unwrap();
+            let cache = hayro::RenderCache::new();
+            let interp = InterpreterSettings {
+                render_content: RenderContent::PAGE,
+                ..InterpreterSettings::default()
+            };
+            let settings = hayro::RenderSettings {
+                force_image_interpolation: false,
+                aliasing_threshold: None,
+                hinting: true,
+                glyph_caching: false,
+            };
+            let mut ctx = RenderContext::new_with(
+                w as u16,
+                h as u16,
+                VelloRenderSettings {
+                    num_threads: 0,
+                    ..VelloRenderSettings::default()
+                },
+            );
+            hayro::render_into(
+                &pdf.pages()[0],
+                &cache,
+                &interp,
+                &settings,
+                &mut ctx,
+                Affine::new(matrix),
+            );
+            ctx.flush();
+            let mut pixmap = Pixmap::new(w as u16, h as u16);
+            ctx.render_with(
+                &mut pixmap,
+                &mut Resources::new(),
+                RasterizerSettings {
+                    target_init: TargetInit::Clear(WHITE),
+                    ..RasterizerSettings::default()
+                },
+            );
+            let expected = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
+            assert_eq!(got, expected);
+        }
+
+        fn build_image_pdf(w: u32, h: u32, extra_dict: &str, stream: &[u8]) -> Vec<u8> {
+            let content = format!("q {w} 0 0 {h} 0 0 cm /Im0 Do Q\n");
+            let mut objs: Vec<Vec<u8>> = Vec::new();
+            objs.push(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec());
+            objs.push(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec());
+            objs.push(
+                format!(
+                    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+                )
+                .into_bytes(),
+            );
+            objs.push(
+                format!(
+                    "4 0 obj\n<< /Length {} >>\nstream\n{content}endstream\nendobj\n",
+                    content.len()
+                )
+                .into_bytes(),
+            );
+            let mut im = format!(
+                "5 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /BitsPerComponent 1 {extra_dict} /Length {} >>\nstream\n",
+                stream.len()
+            )
+            .into_bytes();
+            im.extend_from_slice(stream);
+            im.extend_from_slice(b"\nendstream\nendobj\n");
+            objs.push(im);
+
+            let mut buf = b"%PDF-1.4\n".to_vec();
+            let mut offs = vec![0usize];
+            for o in &objs {
+                offs.push(buf.len());
+                buf.extend_from_slice(o);
+            }
+            let xref = buf.len();
+            buf.extend_from_slice(
+                format!("xref\n0 {}\n0000000000 65535 f \n", offs.len()).as_bytes(),
+            );
+            for off in &offs[1..] {
+                buf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+            buf.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                    offs.len()
+                )
+                .as_bytes(),
+            );
+            buf
+        }
+
+        // 1. CCITT Group 4 (K < 0) parameter matrix: EncodedByteAlign, BlackIs1, EndOfBlock,
+        //    Rows-mismatch (< height, == height, > height, == 0), Decode [0 1] vs [1 0].
+        let w = 65u32;
+        let h = 16u32;
+        let rows_bits: Vec<Vec<u8>> = (0..h as usize)
+            .map(|y| {
+                let mut r = vec![if y % 3 == 0 { 0xA5 } else { 0x3C }; 9];
+                r[8] &= 0x80;
+                r
+            })
+            .collect();
+        for &align in &[false, true] {
+            for &eofb in &[false, true] {
+                let g4 = encode_group4_test(&rows_bits, w, align, eofb);
+                for &black_is_1 in &[false, true] {
+                    for &rows_param in &[0u32, h - 4, h, h + 6] {
+                        for decode_arr in ["", "/Decode [1 0]"] {
+                            let before_hits = FAST_CCITT_HITS.load(Ordering::Relaxed);
+                            let dict = format!(
+                                "/ColorSpace /DeviceGray /Filter /CCITTFaxDecode {decode_arr} /DecodeParms << /K -1 /Columns {w} /Rows {rows_param} /EncodedByteAlign {align} /BlackIs1 {black_is_1} /EndOfBlock {eofb} >>"
+                            );
+                            render_both(build_image_pdf(w, h, &dict, &g4), 47, 13);
+                            let after_hits = FAST_CCITT_HITS.load(Ordering::Relaxed);
+                            assert!(
+                                after_hits > before_hits,
+                                "G4 matrix case (align={align}, eofb={eofb}, b1={black_is_1}, rows={rows_param}) did not hit fast path"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1b. CCITT Group 4 ImageMask stencil (BlackIs1 false/true, Decode default & [1 0])
+        //     and EndOfLine true fallback.
+        let g4_stencil = encode_group4_test(&rows_bits, w, false, true);
+        for &black_is_1 in &[false, true] {
+            for decode_arr in ["", "/Decode [1 0]"] {
+                let before_hits = FAST_CCITT_HITS.load(Ordering::Relaxed);
+                let dict = format!(
+                    "/ImageMask true /Filter /CCITTFaxDecode {decode_arr} /DecodeParms << /K -1 /Columns {w} /Rows {h} /BlackIs1 {black_is_1} /EndOfBlock true >>"
+                );
+                render_both(build_image_pdf(w, h, &dict, &g4_stencil), 47, 13);
+                assert!(
+                    FAST_CCITT_HITS.load(Ordering::Relaxed) > before_hits,
+                    "G4 stencil (b1={black_is_1}, decode={decode_arr}) did not hit fast path"
+                );
+            }
+        }
+        // EndOfLine true with leading EOL prefix must fall back cleanly & match hayro.
+        let mut g4_with_eol = vec![0x00u8, 0x10]; // 12-bit EOL (000000000001) + 4 pad bits -> triggers fallback
+        g4_with_eol.extend_from_slice(&g4_stencil);
+        let before_eol_fb = FAST_CCITT_FALLBACKS.load(Ordering::Relaxed);
+        render_both(
+            build_image_pdf(
+                w,
+                h,
+                &format!(
+                    "/ColorSpace /DeviceGray /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns {w} /Rows {h} /EndOfLine true >>"
+                ),
+                &g4_with_eol,
+            ),
+            47,
+            13,
+        );
+        assert!(FAST_CCITT_FALLBACKS.load(Ordering::Relaxed) > before_eol_fb);
+
+        // 4. Multi-tile large packed bilevel scan (> 512x512 output) exercises both
+        //    per-tile ROI resampling (`use_packed_roi`) and zero-ULP `vello_cpu`
+        //    whole-image fallback when a visible vector overlay is drawn on top.
+        let (lw, lh) = (800u32, 600u32);
+        let lstride = (lw as usize).div_ceil(8);
+        let large_rows: Vec<Vec<u8>> = (0..lh as usize)
+            .map(|y| {
+                let mut r = vec![0u8; lstride];
+                if (80..520).contains(&y) && (y % 4 != 0) {
+                    for (x, b) in r.iter_mut().enumerate().skip(10).take(lstride - 20) {
+                        *b = ((x.wrapping_mul(37) ^ y.wrapping_mul(19)) & 0xFF) as u8;
+                    }
+                }
+                r
+            })
+            .collect();
+        let large_g4 = encode_group4_test(&large_rows, lw, false, true);
+        let build_large_pdf = |extra_ops: &str| {
+            let content = format!("q 600 0 0 450 0 0 cm /Im0 Do Q\n{extra_ops}");
+            let mut objs: Vec<Vec<u8>> = Vec::new();
+            objs.push(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec());
+            objs.push(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec());
+            objs.push(
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 450] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>\nendobj\n".to_vec(),
+            );
+            objs.push(
+                format!(
+                    "4 0 obj\n<< /Length {} >>\nstream\n{content}endstream\nendobj\n",
+                    content.len()
+                )
+                .into_bytes(),
+            );
+            let mut im = format!(
+                "5 0 obj\n<< /Type /XObject /Subtype /Image /Width {lw} /Height {lh} /BitsPerComponent 1 /ColorSpace /DeviceGray /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns {lw} /Rows {lh} >> /Length {} >>\nstream\n",
+                large_g4.len()
+            )
+            .into_bytes();
+            im.extend_from_slice(&large_g4);
+            im.extend_from_slice(b"\nendstream\nendobj\n");
+            objs.push(im);
+            let mut buf = b"%PDF-1.4\n".to_vec();
+            let mut offs = vec![0usize];
+            for o in &objs {
+                offs.push(buf.len());
+                buf.extend_from_slice(o);
+            }
+            let xref = buf.len();
+            buf.extend_from_slice(
+                format!("xref\n0 {}\n0000000000 65535 f \n", offs.len()).as_bytes(),
+            );
+            for off in &offs[1..] {
+                buf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+            buf.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                    offs.len()
+                )
+                .as_bytes(),
+            );
+            buf
+        };
+        for (label, extra_ops) in [
+            ("pure-scan-roi", ""),
+            (
+                "scan-with-vector-overlay",
+                "0.8 0.1 0.1 rg 200 150 180 120 re f\n",
+            ),
+        ] {
+            let pdf_bytes = build_large_pdf(extra_ops);
+            let mut slice = SinglePageSlice::open(pdf_bytes.clone()).unwrap();
+            let pdf = Pdf::new(std::sync::Arc::new(pdf_bytes)).unwrap();
+            let cache = hayro::RenderCache::new();
+            let interp = InterpreterSettings {
+                render_content: RenderContent::PAGE,
+                ..InterpreterSettings::default()
+            };
+            let settings = hayro::RenderSettings {
+                force_image_interpolation: false,
+                aliasing_threshold: None,
+                hinting: true,
+                glyph_caching: false,
+            };
+            // Render as 256x256 tiles (tile_pixels = 65536, dst_pixels = 600*450 = 270000 > 262144).
+            for ty in 0..2u32 {
+                for tx in 0..3u32 {
+                    let x0 = tx * 256;
+                    let y0 = ty * 256;
+                    let tw = 256.min(600 - x0);
+                    let th = 256.min(450 - y0);
+                    let m = [1.0, 0.0, 0.0, -1.0, -(x0 as f64), 450.0 - y0 as f64];
+                    let got = slice
+                        .render_tile(tw, th, TileBackground::OpaqueWhite, m)
+                        .unwrap();
+                    let mut ctx = RenderContext::new_with(
+                        tw as u16,
+                        th as u16,
+                        VelloRenderSettings {
+                            num_threads: 0,
+                            ..VelloRenderSettings::default()
+                        },
+                    );
+                    hayro::render_into(
+                        &pdf.pages()[0],
+                        &cache,
+                        &interp,
+                        &settings,
+                        &mut ctx,
+                        Affine::new(m),
+                    );
+                    ctx.flush();
+                    let mut pixmap = Pixmap::new(tw as u16, th as u16);
+                    ctx.render_with(
+                        &mut pixmap,
+                        &mut Resources::new(),
+                        RasterizerSettings {
+                            target_init: TargetInit::Clear(WHITE),
+                            ..RasterizerSettings::default()
+                        },
+                    );
+                    let expected = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
+                    assert_eq!(
+                        got, expected,
+                        "{label} tile ({tx},{ty}) diverged from stock hayro"
+                    );
+                }
+            }
+        }
+
+        // 2. CCITT Group 3 1D (K = 0) and Group 3 2D (K = 2) -> must fall back cleanly & match hayro!
+        // Group 3 1D: 8px wide, 2 rows: row0 = 8 white (10011), row1 = 0 white (00110101) + 8 black (000101).
+        // Group 3 2D (K = 2): EOL (000000000001) + tag 1 (1D) + row0 (8 white: 10011) + EOL + tag 0 (2D) + V(0) (1).
+        let g3_1d = [0b1001_1001u8, 0b1010_1000, 0b1010_0000];
+        let before_fb = FAST_CCITT_FALLBACKS.load(Ordering::Relaxed);
+        render_both(
+            build_image_pdf(
+                8,
+                2,
+                "/ColorSpace /DeviceGray /Filter /CCITTFaxDecode /DecodeParms << /K 0 /Columns 8 /Rows 2 /EndOfBlock false >>",
+                &g3_1d,
+            ),
+            8,
+            2,
+        );
+        assert!(FAST_CCITT_FALLBACKS.load(Ordering::Relaxed) > before_fb);
+
+        // G3 2D (K = 2): EOL(12) + 1(1) + 8W(10011) + EOL(12) + 0(1) + V0(1)
+        // Bits: 00000000 00011100 11000000 00000101
+        let g3_2d = [0x00u8, 0x1c, 0xc0, 0x05];
+        let before_fb2 = FAST_CCITT_FALLBACKS.load(Ordering::Relaxed);
+        render_both(
+            build_image_pdf(
+                8,
+                2,
+                "/ColorSpace /DeviceGray /Filter /CCITTFaxDecode /DecodeParms << /K 2 /Columns 8 /Rows 2 /EndOfLine true /EndOfBlock false >>",
+                &g3_2d,
+            ),
+            8,
+            2,
+        );
+        assert!(FAST_CCITT_FALLBACKS.load(Ordering::Relaxed) > before_fb2);
+
+        // 3. JBIG2 arithmetic Template 0 (tpgdon=false & true) through full PDF tile path.
+        const JBIG2_T0: &[u8] = &[
+            0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x01, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00,
+            0x41, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x26, 0x00, 0x01, 0x00, 0x00, 0x00, 0x61, 0x00,
+            0x00, 0x00, 0x41, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x03, 0xff, 0xfd, 0xff, 0x02, 0xfe, 0xfe, 0xfe, 0x9f, 0x9d, 0x5e,
+            0xdc, 0xaf, 0xc6, 0xd1, 0xca, 0xea, 0x42, 0x3a, 0xca, 0x47, 0xe6, 0xe3, 0x71, 0x33,
+            0x0b, 0x64, 0x3d, 0x9a, 0x1a, 0xc9, 0xb5, 0xd2, 0x53, 0x64, 0x31, 0x55, 0x5e, 0xe6,
+            0x94, 0x6a, 0x0e, 0x38, 0xf8, 0xf8, 0x86, 0xd0, 0x02, 0x62, 0x5b, 0x38, 0xad, 0xdb,
+            0xf5, 0x8f, 0x2a, 0xec, 0x1c, 0x57, 0x8e, 0xe0, 0x00, 0xfd, 0xa7, 0x46, 0x6f, 0x7c,
+            0x9d, 0xcf, 0x80, 0xd9, 0x7a, 0x60, 0xc4, 0xab, 0x45, 0x0b, 0xff, 0xac,
+        ];
+        const JBIG2_T0_TPGD: &[u8] = &[
+            0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x01, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00,
+            0x41, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x26, 0x00, 0x01, 0x00, 0x00, 0x00, 0x5d, 0x00,
+            0x00, 0x00, 0x41, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x08, 0x03, 0xff, 0xfd, 0xff, 0x02, 0xfe, 0xfe, 0xfe, 0xa7, 0x6f, 0xb8,
+            0x75, 0xd9, 0xee, 0x9d, 0xe9, 0xc5, 0x01, 0x21, 0x4b, 0xe4, 0x2e, 0x37, 0x13, 0x30,
+            0xb6, 0x6c, 0x61, 0x68, 0xd4, 0x4d, 0xae, 0x92, 0xb7, 0x18, 0x45, 0x55, 0x7b, 0x9a,
+            0x51, 0xa8, 0x38, 0xeb, 0xb8, 0xe2, 0x09, 0x73, 0xb9, 0x68, 0x33, 0xe9, 0x43, 0x17,
+            0x3c, 0xc1, 0xbf, 0x2b, 0xb8, 0xc0, 0xd1, 0x78, 0xa3, 0x94, 0xe7, 0x9f, 0xac, 0x1d,
+            0xf5, 0xa6, 0xbf, 0x2b, 0x60, 0x68, 0xff, 0xac,
+        ];
+        for stream in [JBIG2_T0, JBIG2_T0_TPGD] {
+            for dict in [
+                "/ColorSpace /DeviceGray /Filter /JBIG2Decode",
+                "/ColorSpace /DeviceGray /Filter /JBIG2Decode /Decode [1 0]",
+                "/ImageMask true /Filter /JBIG2Decode",
+                "/ImageMask true /Filter /JBIG2Decode /Decode [1 0]",
+            ] {
+                let before_j = FAST_JBIG2_HITS.load(Ordering::Relaxed);
+                render_both(build_image_pdf(65, 24, dict, stream), 51, 19);
+                assert!(
+                    FAST_JBIG2_HITS.load(Ordering::Relaxed) > before_j,
+                    "JBIG2 generic PDF ({dict}) did not hit fast path"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn packed_bilevel_simd_hermite_matches_pic_scale_bit_for_bit() {
+        let scaler = Scaler::new(ResamplingFunction::Hermite);
+        let level = Level::new();
+        let cache = RefCell::new(HermiteWeightsCache::default());
+        let mut seed = 0xfeed_faceu32;
+        let mut next_u8 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed & 0xFF) as u8
+        };
+
+        // Cover 200% (ks=3), fit-width (ks=6), narrow (ks=2), wide thumbnail (ks=16+),
+        // non-byte-aligned source widths, and non-byte-aligned ROI crops.
+        for &(sw, sh, dw, dh, crop) in &[
+            (257u32, 311u32, 204u32, 247u32, None),
+            (257, 311, 101, 123, None),
+            (257, 311, 204, 247, Some((13u32, 17u32, 119u32, 141u32))),
+            (257, 311, 101, 123, Some((7, 5, 79, 97))),
+            (300, 200, 300, 77, Some((11, 3, 211, 71))),
+            (300, 200, 19, 13, None),
+            (131, 97, 97, 73, Some((0, 0, 97, 73))),
+        ] {
+            let stride = (sw as usize).div_ceil(8);
+            let tail_mask = 0xFFu8 << ((8 - sw % 8) % 8);
+            let mut packed_data = vec![0u8; stride * sh as usize];
+            for y in 0..sh as usize {
+                let row = &mut packed_data[y * stride..(y + 1) * stride];
+                match y % 5 {
+                    0 => {}
+                    1 => row.fill(0xFF),
+                    _ => {
+                        for b in row.iter_mut() {
+                            *b = next_u8();
+                        }
+                    }
+                }
+                row[stride - 1] &= tail_mask;
+            }
+            let packed = PackedBilevel {
+                data: packed_data,
+                width: sw,
+                height: sh,
+                stride,
+                interpolate: false,
+                scale_factors: (1.0, 1.0),
+            };
+            // Reference 8-bit luma expansion + pic-scale Hermite
+            let mut luma = vec![0u8; (sw * sh) as usize];
+            for y in 0..sh as usize {
+                let row = &packed.data[y * stride..(y + 1) * stride];
+                for x in 0..sw as usize {
+                    if ((row[x >> 3] >> (7 - (x & 7))) & 1) != 0 {
+                        luma[y * sw as usize + x] = 255;
+                    }
+                }
+            }
+            let mut expected = vec![0u8; (dw * dh) as usize];
+            let plan = scaler
+                .plan_planar_resampling(
+                    ImageSize::new(sw as usize, sh as usize),
+                    ImageSize::new(dw as usize, dh as usize),
+                )
+                .unwrap();
+            plan.resample(
+                &ImageStore::<u8, 1>::from_slice(&luma, sw as usize, sh as usize).unwrap(),
+                &mut ImageStoreMut::<u8, 1>::from_slice(&mut expected, dw as usize, dh as usize)
+                    .unwrap(),
+            )
+            .unwrap();
+
+            let got = resample_packed_bilevel_hermite_region(level, &cache, &packed, dw, dh, crop)
+                .unwrap();
+            let (x0, y0, x1, y1) = match crop {
+                Some((a, b, c, d)) => (a as usize, b as usize, c as usize, d as usize),
+                None => (0, 0, dw as usize, dh as usize),
+            };
+            let cw = x1 - x0;
+            for (oy, y) in (y0..y1).enumerate() {
+                assert_eq!(
+                    &got[oy * cw..(oy + 1) * cw],
+                    &expected[y * dw as usize + x0..y * dw as usize + x1],
+                    "packed bilevel SIMD Hermite mismatch ({sw}x{sh}->{dw}x{dh}, crop={crop:?}) row {y}"
                 );
             }
         }
