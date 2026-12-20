@@ -6758,3 +6758,114 @@ q 2 0 0 2 0 0 cm BT /F2 10 Tf 36 320 Td [(A)-200(B)-500(C)] TJ ET Q";
         "standalone space width in page units under 2x CTM",
     );
 }
+
+#[test]
+fn session_text_font_cache_matches_uncached_and_enforces_per_page_budgets() {
+    use super::fonts::SessionTextFontCache;
+    use super::{read_page_text_with_cache, read_page_text_with_limits_and_cache};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut doc = Document::with_version("1.7");
+    let cmap_bytes = b"/CIDInit /ProcSet findresource begin\n\
+12 dict begin\n\
+begincmap\n\
+/CMapName /TestShared def\n\
+1 begincodespacerange\n\
+<00> <FF>\n\
+endcodespacerange\n\
+3 beginbfchar\n\
+<41> <0041>\n\
+<42> <0042>\n\
+<43> <0043>\n\
+endbfchar\n\
+1 beginbfrange\n\
+<61> <7A> <0061>\n\
+endbfrange\n\
+endcmap\n\
+CMapName currentdict /CMap defineresource pop\n\
+end\n\
+end";
+    let cmap_id = doc.add_object(Stream::new(dictionary! {}, cmap_bytes.to_vec()));
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "ToUnicode" => cmap_id,
+    });
+    let res = dictionary! { "Font" => dictionary! { "F1" => font_id } };
+    let pages_id = doc.new_object_id();
+    let mut kids = Vec::new();
+    let mut page_ids = Vec::new();
+    for label in [b"(ABC hello world)".as_slice(), b"(cab xyz)", b"(A B C)"] {
+        let mut content = b"BT /F1 12 Tf 72 720 Td ".to_vec();
+        content.extend_from_slice(label);
+        content.extend_from_slice(b" Tj ET");
+        let cs_id = doc.add_object(Stream::new(dictionary! {}, content));
+        let pid = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => res.clone(),
+            "Contents" => cs_id,
+        });
+        kids.push(Object::Reference(pid));
+        page_ids.push(pid);
+    }
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => kids,
+            "Count" => 3,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+
+    let source = SourcePdf::open_plaintext(&bytes[..], bytes.len() as u64).unwrap();
+    let opts = TextOptions::default();
+    let cache = Rc::new(RefCell::new(SessionTextFontCache::default()));
+    assert_eq!(page_ids.len(), 3);
+    for &pid in &page_ids {
+        let uncached = read_page_text(&source, pid, &opts).unwrap();
+        let cached =
+            read_page_text_with_cache(&source, pid, &opts, Some(Rc::clone(&cache))).unwrap();
+        assert_eq!(
+            cached, uncached,
+            "cached font JSON diverged on page {pid:?}"
+        );
+    }
+    // Tight CMap byte limit must still reject on a warm cache hit.
+    let mut tight = Limits::PRODUCTION;
+    tight.max_total_cmap_bytes = 16;
+    let tight_uncached = read_page_text_with_limits(&source, page_ids[1], &opts, tight).unwrap();
+    let tight_cached =
+        read_page_text_with_limits_and_cache(&source, page_ids[1], &opts, tight, Some(cache))
+            .unwrap();
+    assert_eq!(tight_uncached, b"null");
+    assert_eq!(tight_cached, b"null");
+}
+
+#[test]
+fn ascii_fast_path_matches_general_unicode_classification_and_bidi() {
+    let mut doc = Document::with_version("1.7");
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let res = dictionary! { "Font" => dictionary! { "F1" => font_id } };
+    // Printable ASCII punctuation, digits, letters, and spaces.
+    let stream = b"BT /F1 12 Tf 72 720 Td (Hello, World! 0123456789 +-*/= [ok]) Tj ET";
+    let (bytes, page_id) = build_text_page(&mut doc, res, stream, &[]);
+    let source = SourcePdf::open_plaintext(&bytes[..], bytes.len() as u64).unwrap();
+    let raw = read_page_text(&source, page_id, &TextOptions::default()).unwrap();
+    let parsed: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(joined_text(&parsed), "Hello, World! 0123456789 +-*/= [ok]");
+}

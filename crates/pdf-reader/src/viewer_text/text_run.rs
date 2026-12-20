@@ -25,6 +25,10 @@ impl TextRun {
         disable_normalization: bool,
         from_encoding: bool,
     ) {
+        if input.is_ascii() {
+            self.text.push_str(input);
+            return;
+        }
         let start = self.text.len();
         if disable_normalization || !input.chars().any(needs_pdfjs_normalization) {
             self.text.push_str(input);
@@ -112,6 +116,17 @@ pub(super) struct GlyphCategory {
 }
 
 pub(super) fn classify_glyph_text(text: &str) -> GlyphCategory {
+    let bytes = text.as_bytes();
+    if bytes.len() == 1 {
+        // Single-byte UTF-8 is guaranteed ASCII (< 0x80): never NSM or Cf.
+        let b = bytes[0];
+        let is_whitespace = b == b' ' || (0x09..=0x0D).contains(&b);
+        return GlyphCategory {
+            is_whitespace,
+            is_zero_width_diacritic: false,
+            is_invisible_format_mark: false,
+        };
+    }
     let mut chars = text.chars();
     let Some(first) = chars.next() else {
         return GlyphCategory {
@@ -128,10 +143,25 @@ pub(super) fn classify_glyph_text(text: &str) -> GlyphCategory {
         };
     }
     let is_whitespace = is_pdfjs_whitespace(first);
+    if is_whitespace {
+        return GlyphCategory {
+            is_whitespace: true,
+            is_zero_width_diacritic: false,
+            is_invisible_format_mark: false,
+        };
+    }
+    let u = first as u32;
+    if u < 0x0300 {
+        return GlyphCategory {
+            is_whitespace: false,
+            is_zero_width_diacritic: false,
+            is_invisible_format_mark: u == 0x00AD,
+        };
+    }
     GlyphCategory {
-        is_whitespace,
-        is_zero_width_diacritic: !is_whitespace && is_nonspacing_mark(first),
-        is_invisible_format_mark: !is_whitespace && is_invisible_format(first),
+        is_whitespace: false,
+        is_zero_width_diacritic: is_nonspacing_mark(first),
+        is_invisible_format_mark: is_invisible_format(first),
     }
 }
 
@@ -187,32 +217,33 @@ fn is_invisible_format(c: char) -> bool {
 /// For vertical chunks, preserves text order verbatim and emits `"ttb"`.
 /// For `is_actual_text == true`, preserves the logical string verbatim and computes `dir` only.
 pub(super) fn run_bidi_transform(
-    run: &TextRun,
+    run: TextRun,
     is_actual_text: bool,
     vertical: bool,
 ) -> (String, &'static str) {
-    let text = run.text.as_str();
     if vertical {
-        return (text.to_string(), "ttb");
+        return (run.text, "ttb");
     }
-    if text.is_empty() {
-        return (String::new(), "ltr");
+    if run.text.is_empty() || run.text.is_ascii() {
+        return (run.text, "ltr");
     }
+    let text = run.text.as_str();
     let mut char_count = 0usize;
     let mut num_bidi = 0usize;
     for ch in text.chars() {
         char_count += 1;
-        if matches!(bidi_class(ch), BidiClass::R | BidiClass::AL | BidiClass::AN) {
+        if !ch.is_ascii() && matches!(bidi_class(ch), BidiClass::R | BidiClass::AL | BidiClass::AN)
+        {
             num_bidi += 1;
         }
     }
     if num_bidi == 0 {
-        return (text.to_string(), "ltr");
+        return (run.text, "ltr");
     }
     let is_ltr = (num_bidi as f64 / char_count as f64) < 0.3 && char_count > 4;
     let dir = if is_ltr { "ltr" } else { "rtl" };
     if is_actual_text {
-        return (text.to_string(), dir);
+        return (run.text, dir);
     }
     let start_level = if is_ltr { Level::ltr() } else { Level::rtl() };
     let bidi = BidiInfo::new(text, Some(start_level));

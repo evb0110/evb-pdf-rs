@@ -185,6 +185,9 @@ pub(crate) struct RenderCache<'a> {
     pub(crate) hinting_cache: HintingCache,
     pub(crate) image_cache: Rc<RefCell<ImageCache>>,
     pub(crate) hermite_cache: Rc<RefCell<resample::HermiteWeightsCache>>,
+    /// EVB: lazily detected full-crop-box opaque cover image (skipping occluded
+    /// prior OCR text and content-stream parsing on every tile).
+    pub(crate) cover_image: RefCell<Option<Option<direct::CoverImage>>>,
 }
 
 impl<'a> RenderCache<'a> {
@@ -198,6 +201,7 @@ impl<'a> RenderCache<'a> {
             hinting_cache: HintingCache::new(),
             image_cache: Rc::new(RefCell::new(ImageCache::new(page_sets_transfer_functions))),
             hermite_cache: Rc::new(RefCell::new(resample::HermiteWeightsCache::default())),
+            cover_image: RefCell::new(None),
         }
     }
 

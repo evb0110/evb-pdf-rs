@@ -17,7 +17,7 @@ use crate::types::{
     domain_error, page_tree_node_kind, parse_json_sidecar_bytes, pdf_string_to_text,
     PageTreeNodeKind, PdfObjectSource, Result, PAGE_TREE_DEPTH_LIMIT,
 };
-use crate::viewer_text::{read_page_text, TextOptions, MAX_OUTPUT_JSON_BYTES};
+use crate::viewer_text::{read_page_text_with_cache, TextOptions, MAX_OUTPUT_JSON_BYTES};
 use evb_pdf_wasm_support::NativeErrorCode;
 use lopdf::{Object, ObjectId};
 use serde::Deserialize;
@@ -210,13 +210,9 @@ impl<S: ByteSource> ViewerSourceSession<S> {
                 options,
             } => {
                 self.prepare_backing(ObjectHeaders::Viewer, password)?;
-                let (pdf, id) = self.page(
-                    page_number,
-                    PageRead::Text {
-                        annotations: options.include_annotation_text,
-                    },
-                )?;
-                let content = read_page_text(&pdf, id, &options)?;
+                let (pdf, id, text_fonts) =
+                    self.page_for_text(page_number, options.include_annotation_text)?;
+                let content = read_page_text_with_cache(&pdf, id, &options, Some(text_fonts))?;
                 const HEAD: &[u8] = br#"{"kind":"text","content":"#;
                 return Ok(
                     if content == b"null" || HEAD.len() + content.len() + 1 > MAX_OUTPUT_JSON_BYTES

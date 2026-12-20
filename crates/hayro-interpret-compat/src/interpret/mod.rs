@@ -177,6 +177,35 @@ fn appearance_stream<'a>(annot: &Dict<'a>) -> Option<Stream<'a>> {
     }
 }
 
+/// Draw one unclipped image XObject directly under `image_ctm` (relative to the
+/// context's initial transform), without re-parsing the page content stream.
+/// Returns `false` if `stream` is not a valid image XObject.
+pub fn draw_single_image_xobject<'a>(
+    stream: &Stream<'a>,
+    resources: &Resources<'a>,
+    image_ctm: Affine,
+    context: &mut Context<'a>,
+    device: &mut impl Device<'a>,
+) -> bool {
+    let cache = context.interpreter_cache.object_cache.clone();
+    let warning_sink = context.settings.warning_sink.clone();
+    let transfer_function = context.compositing().transfer_function.clone();
+    let Some(x_object) = ImageXObject::new(
+        stream,
+        |name| context.get_color_space(resources, name),
+        &warning_sink,
+        &cache,
+        transfer_function,
+    ) else {
+        return false;
+    };
+    context.save_state();
+    context.pre_concat_affine(image_ctm);
+    x_object.draw(context, device);
+    context.restore_state(device);
+    true
+}
+
 /// Interpret the instructions from `ops` and render them into the device.
 pub fn interpret<'a>(
     ops: TypedIter<'_>,
@@ -542,24 +571,7 @@ pub fn interpret_with_continuation<'a, 'b, D: Device<'a>>(
                     context.text_state_mut().font = context.fallback_font();
                 }
 
-                text::begin_glyph_run(context);
-                for obj in s.0.iter::<Object<'_>>() {
-                    match obj {
-                        Object::Number(num) => {
-                            text::apply_glyph_run_adjustment(context, num.as_f32());
-                        }
-                        Object::String(text) => {
-                            text::append_text_string(
-                                context,
-                                resources,
-                                &text,
-                                device.needs_invisible_text(),
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-                text::show_glyph_run(context, device);
+                text::show_text_array(context, device, resources, s.0);
             }
             TypedInstruction::HorizontalScaling(h) => {
                 context.text_state_mut().horizontal_scaling = h.0.as_f32();

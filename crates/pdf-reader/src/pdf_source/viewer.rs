@@ -257,8 +257,37 @@ impl<S: ByteSource> ViewerSourceSession<S> {
         purpose: PageRead<'_>,
     ) -> Result<(SourcePdf<SessionBytes<'_, S>>, ObjectId)> {
         let (source, len, indexes) = self.active_backing();
-        let (parts, id) = read_page(&source, len, indexes, page_number, purpose)?;
+        let (parts, id) = read_page(&source, len, indexes, page_number, purpose, None)?;
         Ok((SourcePdf::from_targeted_parts(parts, source, len), id))
+    }
+
+    /// Sparsely loads `page_number` for session-cached text extraction,
+    /// skipping re-parsing of indirect font subgraphs already resolved in the
+    /// session's text-font cache.
+    pub(super) fn page_for_text(
+        &mut self,
+        page_number: u32,
+        annotations: bool,
+    ) -> Result<(
+        SourcePdf<SessionBytes<'_, S>>,
+        ObjectId,
+        crate::viewer_text::SharedTextFontCache,
+    )> {
+        let (source, len, indexes) = self.active_backing();
+        let text_fonts = indexes.text_font_cache();
+        let (parts, id) = read_page(
+            &source,
+            len,
+            indexes,
+            page_number,
+            PageRead::Text { annotations },
+            Some(&text_fonts),
+        )?;
+        Ok((
+            SourcePdf::from_targeted_parts(parts, source, len),
+            id,
+            text_fonts,
+        ))
     }
 
     /// Like `page`, for a one-request session whose source the page keeps.
@@ -268,7 +297,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
         purpose: PageRead<'_>,
     ) -> Result<(SourcePdf<SessionOwnedBytes<S>>, ObjectId)> {
         let (source, len, mut indexes) = self.into_active_parts();
-        let (parts, id) = read_page(&source, len, &mut indexes, page_number, purpose)?;
+        let (parts, id) = read_page(&source, len, &mut indexes, page_number, purpose, None)?;
         Ok((SourcePdf::from_targeted_parts(parts, source, len), id))
     }
 }
@@ -279,6 +308,7 @@ fn read_page<B: ByteSource + ?Sized>(
     indexes: &mut ViewerIndexes,
     page_number: u32,
     purpose: PageRead<'_>,
+    cached_text_fonts: Option<&crate::viewer_text::SharedTextFontCache>,
 ) -> Result<(TargetedParts, ObjectId)> {
     let (parts, verified_page_id) = {
         let headers = match purpose {
@@ -357,6 +387,7 @@ fn read_page<B: ByteSource + ?Sized>(
                         resolved_page_id,
                         &ancestors,
                         annotations,
+                        cached_text_fonts,
                     )?;
                 }
                 PageRead::Paint => {
@@ -1236,6 +1267,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
         resolved_page_id: ObjectId,
         ancestors: &[ObjectId],
         include_annotation_text: bool,
+        cached_text_fonts: Option<&crate::viewer_text::SharedTextFontCache>,
     ) -> Result<()> {
         if let Some(raw_contents) = self
             .document
@@ -1280,6 +1312,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                         &mut visited_forms,
                         &mut visited_fonts,
                         &mut visited_descriptors,
+                        cached_text_fonts,
                         0,
                     )?;
                     break;
@@ -1296,6 +1329,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                 &mut visited_forms,
                 &mut visited_fonts,
                 &mut visited_descriptors,
+                cached_text_fonts,
             )?;
         }
         Ok(())
@@ -1306,6 +1340,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
     /// `/Resources` text subgraph) without reading stream body bytes,
     /// `Hidden`/`NoView` appearances, unselected `/AP /N` states, `/R`/`/D`
     /// appearances, or unrelated pages.
+    #[allow(clippy::too_many_arguments)]
     fn load_viewer_annotation_text_metadata(
         &mut self,
         resolved_page_id: ObjectId,
@@ -1314,6 +1349,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
         visited_forms: &mut HashSet<ObjectId>,
         visited_fonts: &mut HashSet<ObjectId>,
         visited_descriptors: &mut HashSet<ObjectId>,
+        cached_text_fonts: Option<&crate::viewer_text::SharedTextFontCache>,
     ) -> Result<()> {
         let mut annots_obj = None;
         for node_id in std::iter::once(resolved_page_id).chain(ancestors.iter().rev().copied()) {
@@ -1403,6 +1439,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                     visited_forms,
                     visited_fonts,
                     visited_descriptors,
+                    cached_text_fonts,
                     0,
                 )?;
             }
@@ -1410,6 +1447,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_resources_for_text(
         &mut self,
         resources_obj: Object,
@@ -1417,6 +1455,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
         visited_forms: &mut HashSet<ObjectId>,
         visited_fonts: &mut HashSet<ObjectId>,
         visited_descriptors: &mut HashSet<ObjectId>,
+        cached_text_fonts: Option<&crate::viewer_text::SharedTextFontCache>,
         depth: usize,
     ) -> Result<()> {
         if depth > MAX_VIEWER_RESOURCE_FORM_DEPTH {
@@ -1434,6 +1473,13 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
             if let Some(Object::Dictionary(fonts)) = self.try_resolve_object(fonts_obj)? {
                 if fonts.len() <= MAX_VIEWER_TEXT_RESOURCE_ENTRIES {
                     for (_, font_entry) in fonts {
+                        if let (Object::Reference(font_id), Some(cache)) =
+                            (&font_entry, cached_text_fonts)
+                        {
+                            if cache.borrow().contains_direct(*font_id) {
+                                continue;
+                            }
+                        }
                         self.load_font_dict_for_viewer(
                             font_entry,
                             visited_fonts,
@@ -1460,6 +1506,13 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                             )?;
                             if let Some(Object::Array(items)) = self.try_resolve_object(font_obj)? {
                                 if let Some(font_entry) = items.into_iter().next() {
+                                    if let (Object::Reference(font_id), Some(cache)) =
+                                        (&font_entry, cached_text_fonts)
+                                    {
+                                        if cache.borrow().contains_direct(*font_id) {
+                                            continue;
+                                        }
+                                    }
                                     self.load_font_dict_for_viewer(
                                         font_entry,
                                         visited_fonts,
@@ -1526,6 +1579,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                                 visited_forms,
                                 visited_fonts,
                                 visited_descriptors,
+                                cached_text_fonts,
                                 depth + 1,
                             )?;
                         }
@@ -1556,7 +1610,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
             self.load_direct_keys(resolved_branch_id, PAGE_GEOMETRY_INHERITED_KEYS)?;
         }
 
-        self.load_viewer_page_text_objects(resolved_page_id, ancestors, false)
+        self.load_viewer_page_text_objects(resolved_page_id, ancestors, false, None)
     }
 
     fn load_contents_stream_skeletons(

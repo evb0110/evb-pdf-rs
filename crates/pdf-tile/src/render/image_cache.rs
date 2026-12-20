@@ -13,6 +13,7 @@ use super::resample::PackedBilevel;
 use hayro_interpret::hayro_syntax::object::dict::keys::{COLORSPACE, CS, MASK, SMASK};
 use hayro_interpret::hayro_syntax::object::{Name, Object, Stream};
 use hayro_interpret::hayro_syntax::Filter;
+use hayro_interpret::util::x_y_advances;
 use hayro_interpret::{CacheKey, ImageData, LumaData, RasterImage, StencilImage};
 use kurbo::Affine;
 use rustc_hash::FxHashMap;
@@ -94,12 +95,52 @@ impl DecodedRaster {
     }
 }
 
-/// The whole pixmap upstream draws for an image under one transform, with
+/// Compact pixel storage for a cached drawn image at one zoom scale.
+/// Storing opaque `Luma` (1 B/px) and `Rgb` (3 B/px) planes avoids eager full-page
+/// RGBA8 expansion on tile 0 and lets 2x–3x scans fit in the cache budget.
+pub(crate) enum DrawnPixels {
+    Luma {
+        data: Arc<Vec<u8>>,
+        width: u16,
+        height: u16,
+    },
+    Rgb {
+        data: Arc<Vec<u8>>,
+        width: u16,
+        height: u16,
+    },
+    Pixmap(Arc<Pixmap>),
+}
+
+impl DrawnPixels {
+    pub(crate) fn width(&self) -> u16 {
+        match self {
+            Self::Luma { width, .. } | Self::Rgb { width, .. } => *width,
+            Self::Pixmap(p) => p.width(),
+        }
+    }
+
+    pub(crate) fn height(&self) -> u16 {
+        match self {
+            Self::Luma { height, .. } | Self::Rgb { height, .. } => *height,
+            Self::Pixmap(p) => p.height(),
+        }
+    }
+
+    pub(crate) fn byte_len(&self) -> usize {
+        match self {
+            Self::Luma { data, .. } | Self::Rgb { data, .. } => data.capacity(),
+            Self::Pixmap(p) => usize::from(p.width()) * usize::from(p.height()) * 4,
+        }
+    }
+}
+
+/// The whole pixels upstream draws for an image at one scale, with
 /// what is needed to draw it again exactly as upstream would.
 pub(crate) struct DrawnImage {
-    pub(crate) pixmap: Arc<Pixmap>,
+    pub(crate) pixels: DrawnPixels,
     pub(crate) quality: ImageQuality,
-    /// Whether `pixmap` may contain non-opaque pixels.
+    /// Whether `pixels` may contain non-opaque pixels.
     pub(crate) may_have_transparency: bool,
     /// The decoded image's `scale_factors`.
     pub(crate) scale: Affine,
@@ -127,12 +168,13 @@ pub(crate) struct ImageKey {
     is_stencil: bool,
 }
 
-/// An image drawn under one linear transform; translation only moves the
-/// pixmap, so every tile at one zoom shares the entry.
+/// An image drawn at one `(x_scale, y_scale)` magnitude; translation and
+/// 90°/180°/270° orthogonal rotations share the same resampled pixel buffer.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DrawnKey {
     image: ImageKey,
-    linear: [u64; 4],
+    x_scale: u64,
+    y_scale: u64,
     /// Solid fill color for stencil masks (`None` for raster images).
     solid_color: Option<[u8; 3]>,
     /// Type 3 glyph images carry a transparent border.
@@ -141,10 +183,11 @@ pub(crate) struct DrawnKey {
 
 impl DrawnKey {
     pub(crate) fn new(image: ImageKey, transform: Affine, padded: bool) -> Self {
-        let [a, b, c, d, _, _] = transform.as_coeffs();
+        let (x, y) = x_y_advances(&transform);
         Self {
             image,
-            linear: [a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()],
+            x_scale: x.length().to_bits(),
+            y_scale: y.length().to_bits(),
             solid_color: None,
             padded,
         }
@@ -156,10 +199,11 @@ impl DrawnKey {
         color: [u8; 3],
         padded: bool,
     ) -> Self {
-        let [a, b, c, d, _, _] = transform.as_coeffs();
+        let (x, y) = x_y_advances(&transform);
         Self {
             image,
-            linear: [a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()],
+            x_scale: x.length().to_bits(),
+            y_scale: y.length().to_bits(),
             solid_color: Some(color),
             padded,
         }
@@ -402,7 +446,7 @@ impl ImageCache {
     /// (and, if necessary, the decoded source itself) are evicted strictly within
     /// `max_bytes`.
     pub(crate) fn insert_drawn(&mut self, key: DrawnKey, value: DrawnImage) {
-        let bytes = usize::from(value.pixmap.width()) * usize::from(value.pixmap.height()) * 4;
+        let bytes = value.pixels.byte_len();
         if bytes > self.max_bytes {
             return;
         }
@@ -679,7 +723,7 @@ mod tests {
 
     fn drawn(width: u16) -> DrawnImage {
         DrawnImage {
-            pixmap: Arc::new(Pixmap::new(width, 1)),
+            pixels: DrawnPixels::Pixmap(Arc::new(Pixmap::new(width, 1))),
             quality: ImageQuality::Low,
             may_have_transparency: false,
             scale: Affine::IDENTITY,

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use lopdf::{content::Operation, Dictionary, Document, Object, ObjectId, Stream};
 
 use super::annotations::{resolve_appearance_resources, AnnotationAppearance};
-use super::fonts::{FontCache, ResolvedFont};
+use super::fonts::{FontCache, ResolvedFont, SharedTextFontCache};
 use super::intersector::LinkTextIntersector;
 use super::pdf_helpers::{
     normalize_zero, object_to_finite_f64, parse_content_strict, read_and_decode_stream,
@@ -63,21 +63,45 @@ impl TextState {
         }
     }
 
+    #[inline]
     fn current_text_transform(&self) -> Result<Matrix2D, Decline> {
         let d = match self.font.as_ref() {
             Some(font) => font.text_height_scale(self.font_size)?,
             None => self.font_size,
         };
-        let tsm = Matrix2D {
-            a: self.font_size * self.text_h_scale,
-            b: 0.0,
-            c: 0.0,
-            d,
-            e: 0.0,
-            f: self.text_rise,
+        let ta = self.font_size * self.text_h_scale;
+        let tm = self.text_matrix;
+        let a = ta * tm.a;
+        let b = ta * tm.b;
+        let c = d * tm.c;
+        let md = d * tm.d;
+        let (e, f) = if self.text_rise == 0.0 {
+            (tm.e, tm.f)
+        } else {
+            (self.text_rise * tm.c + tm.e, self.text_rise * tm.d + tm.f)
         };
-        let tm_tsm = tsm.concat_onto(self.text_matrix)?;
-        tm_tsm.concat_onto(self.ctm)
+        if !(a.is_finite()
+            && b.is_finite()
+            && c.is_finite()
+            && md.is_finite()
+            && e.is_finite()
+            && f.is_finite())
+        {
+            return Err(Decline::SingularOrNonFiniteTransform);
+        }
+        let tm_tsm = Matrix2D {
+            a: normalize_zero(a),
+            b: normalize_zero(b),
+            c: normalize_zero(c),
+            d: normalize_zero(md),
+            e: normalize_zero(e),
+            f: normalize_zero(f),
+        };
+        if self.ctm == Matrix2D::IDENTITY {
+            Ok(tm_tsm)
+        } else {
+            tm_tsm.concat_onto(self.ctm)
+        }
     }
 
     fn translate_text_matrix(&mut self, tx: f64, ty: f64) -> Result<(), Decline> {
@@ -204,6 +228,7 @@ pub(super) struct ExtractionContext<'a> {
     pub(super) page_id_prefix: String,
     pub(super) limits: Limits,
     pub(super) remaining_content_bytes: usize,
+    pub(super) session_fonts: Option<SharedTextFontCache>,
 }
 
 pub(super) fn extract_text<S: ByteSource>(
@@ -275,6 +300,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             fonts: FontCache::new(
                 max_total_cmap_bytes,
                 context.options.apply_actual_text || context.options.omit_unmapped_text,
+                context.session_fonts,
             ),
             items: Vec::new(),
             output_bytes: 0,
@@ -1212,155 +1238,165 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             return Ok(());
         }
 
-        let glyphs = font.decode_codes(
+        let mut glyphs_left = self.glyphs_left;
+        let res = font.for_each_decoded_glyph(
             raw_bytes,
-            &mut self.glyphs_left,
+            &mut glyphs_left,
             self.options.omit_unmapped_text,
-        )?;
-        let count = glyphs.len();
-        for (i, glyph) in glyphs.into_iter().enumerate() {
-            let omitted = glyph.text.is_none();
-            let glyph_unicode = glyph.text.unwrap_or_default();
-            let category = classify_glyph_text(&glyph_unicode);
-            if category.is_invisible_format_mark {
-                continue;
-            }
-            let mut char_spacing =
-                base_char_spacing + if i + 1 == count { extra_spacing } else { 0.0 };
-            let mut scaled_dim = glyph.advance * scale;
-            if !scaled_dim.is_finite() {
-                return Err(Decline::SingularOrNonFiniteTransform);
-            }
-            if font.word_spacing_applies(glyph.code) {
-                char_spacing += state.word_spacing;
-            }
-            if category.is_whitespace || omitted {
-                if omitted {
-                    self.has_unmapped_text = true;
-                    self.flush_chunk(chunk)?;
-                    reset_last_chars(two_last_chars, two_last_chars_pos);
-                    if self.text_end == TextEnd::Word {
-                        self.text_end = TextEnd::Omission;
-                    }
-                } else {
-                    if self.options.include_char_metrics
-                        && !vertical
-                        && self.intersector.is_none()
-                        && glyph_unicode == " "
-                    {
-                        if let Some(em_w) = font.em_advance(glyph.advance) {
-                            self.record_font_char_width(&font.style_name, " ".to_string(), em_w);
+            |is_last, code, advance, text, from_encoding| {
+                let omitted = text.is_none();
+                let glyph_unicode = text.as_ref().map_or("", |t| t.as_str());
+                let category = classify_glyph_text(glyph_unicode);
+                if category.is_invisible_format_mark {
+                    return Ok(());
+                }
+                let mut char_spacing =
+                    base_char_spacing + if is_last { extra_spacing } else { 0.0 };
+                let mut scaled_dim = advance * scale;
+                if !scaled_dim.is_finite() {
+                    return Err(Decline::SingularOrNonFiniteTransform);
+                }
+                if font.word_spacing_applies(code) {
+                    char_spacing += state.word_spacing;
+                }
+                if category.is_whitespace || omitted {
+                    if omitted {
+                        self.has_unmapped_text = true;
+                        self.flush_chunk(chunk)?;
+                        reset_last_chars(two_last_chars, two_last_chars_pos);
+                        if self.text_end == TextEnd::Word {
+                            self.text_end = TextEnd::Omission;
                         }
+                    } else {
+                        if self.options.include_char_metrics
+                            && !vertical
+                            && self.intersector.is_none()
+                            && glyph_unicode == " "
+                        {
+                            if let Some(em_w) = font.em_advance(advance) {
+                                self.record_font_char_width(
+                                    &font.style_name,
+                                    " ".to_string(),
+                                    em_w,
+                                );
+                            }
+                        }
+                        save_last_char(two_last_chars, two_last_chars_pos, ' ');
                     }
-                    save_last_char(two_last_chars, two_last_chars_pos, ' ');
+                    if vertical {
+                        state.translate_text_matrix(0.0, scaled_dim - char_spacing)?;
+                    } else {
+                        state.translate_text_matrix(
+                            (scaled_dim + char_spacing) * state.text_h_scale,
+                            0.0,
+                        )?;
+                    }
+                    return Ok(());
                 }
-                if vertical {
-                    state.translate_text_matrix(0.0, scaled_dim - char_spacing)?;
+                if !category.is_zero_width_diacritic
+                    && !self.compare_with_last_position(
+                        state,
+                        chunk,
+                        two_last_chars,
+                        two_last_chars_pos,
+                        scaled_dim,
+                    )?
+                {
+                    if !vertical {
+                        state.translate_text_matrix(scaled_dim * state.text_h_scale, 0.0)?;
+                    } else {
+                        state.translate_text_matrix(0.0, scaled_dim)?;
+                    }
+                    return Ok(());
+                }
+                self.ensure_chunk(state, &font, chunk)?;
+                if category.is_zero_width_diacritic {
+                    scaled_dim = 0.0;
+                }
+                let trm_before = if self.intersector.is_some() {
+                    Some(state.current_text_transform()?)
                 } else {
-                    state.translate_text_matrix(
-                        (scaled_dim + char_spacing) * state.text_h_scale,
-                        0.0,
-                    )?;
-                }
-                continue;
-            }
-            if !category.is_zero_width_diacritic
-                && !self.compare_with_last_position(
-                    state,
-                    chunk,
-                    two_last_chars,
-                    two_last_chars_pos,
-                    scaled_dim,
-                )?
-            {
+                    None
+                };
+                let advanced;
                 if !vertical {
-                    state.translate_text_matrix(scaled_dim * state.text_h_scale, 0.0)?;
+                    let h_dim = scaled_dim * state.text_h_scale;
+                    state.translate_text_matrix(h_dim, 0.0)?;
+                    chunk.width += h_dim;
+                    advanced = h_dim != 0.0;
+                    if advanced {
+                        chunk.prev_transform = Some(state.current_text_transform()?);
+                        chunk.prev_text_rise = state.text_rise;
+                    }
                 } else {
                     state.translate_text_matrix(0.0, scaled_dim)?;
-                }
-                continue;
-            }
-            self.ensure_chunk(state, &font, chunk)?;
-            if category.is_zero_width_diacritic {
-                scaled_dim = 0.0;
-            }
-            let trm_before = if self.intersector.is_some() {
-                Some(state.current_text_transform()?)
-            } else {
-                None
-            };
-            let advanced;
-            if !vertical {
-                let h_dim = scaled_dim * state.text_h_scale;
-                state.translate_text_matrix(h_dim, 0.0)?;
-                chunk.width += h_dim;
-                advanced = h_dim != 0.0;
-                if advanced {
-                    chunk.prev_transform = Some(state.current_text_transform()?);
-                    chunk.prev_text_rise = state.text_rise;
-                }
-            } else {
-                state.translate_text_matrix(0.0, scaled_dim)?;
-                let v_dim = scaled_dim.abs();
-                chunk.height += v_dim;
-                advanced = v_dim != 0.0;
-                if advanced {
-                    chunk.prev_transform = Some(state.current_text_transform()?);
-                    chunk.prev_text_rise = state.text_rise;
-                }
-            }
-            let last_ch = glyph_unicode.chars().last().unwrap_or(' ');
-            let pending_space = save_last_char(two_last_chars, two_last_chars_pos, last_ch);
-            if let Some(intersector) = self.intersector.as_deref_mut() {
-                if pending_space {
-                    intersector.add_extra_char(" ");
-                }
-                let before = trm_before.unwrap();
-                let after = if advanced {
-                    chunk.prev_transform.unwrap_or(before)
-                } else {
-                    before
-                };
-                let mid_x = 0.5 * (before.e + after.e);
-                let mid_y = 0.5 * (before.f + after.f);
-                intersector.add_glyph(mid_x, mid_y, &glyph_unicode)?;
-                chunk.has_content = true;
-            } else {
-                if pending_space {
-                    chunk.str_buf.push_space();
-                    if let Some(gap) = chunk.last_space_gap.take() {
-                        chunk.record_space_width(gap);
+                    let v_dim = scaled_dim.abs();
+                    chunk.height += v_dim;
+                    advanced = v_dim != 0.0;
+                    if advanced {
+                        chunk.prev_transform = Some(state.current_text_transform()?);
+                        chunk.prev_text_rise = state.text_rise;
                     }
                 }
-                if self.options.include_char_metrics && !vertical {
-                    let mut chars = glyph_unicode.chars();
-                    if let (Some(ch), None) = (chars.next(), chars.next()) {
-                        let em_w = if category.is_zero_width_diacritic {
-                            Some(0)
-                        } else {
-                            font.em_advance(glyph.advance)
-                        };
-                        if let Some(em_w) = em_w {
-                            self.record_font_char_width(&font.style_name, ch.to_string(), em_w);
+                let last_ch = if glyph_unicode.len() == 1 && glyph_unicode.is_ascii() {
+                    glyph_unicode.as_bytes()[0] as char
+                } else {
+                    glyph_unicode.chars().last().unwrap_or(' ')
+                };
+                let pending_space = save_last_char(two_last_chars, two_last_chars_pos, last_ch);
+                if let Some(intersector) = self.intersector.as_deref_mut() {
+                    if pending_space {
+                        intersector.add_extra_char(" ");
+                    }
+                    let before = trm_before.unwrap();
+                    let after = if advanced {
+                        chunk.prev_transform.unwrap_or(before)
+                    } else {
+                        before
+                    };
+                    let mid_x = 0.5 * (before.e + after.e);
+                    let mid_y = 0.5 * (before.f + after.f);
+                    intersector.add_glyph(mid_x, mid_y, glyph_unicode)?;
+                    chunk.has_content = true;
+                } else {
+                    if pending_space {
+                        chunk.str_buf.push_space();
+                        if let Some(gap) = chunk.last_space_gap.take() {
+                            chunk.record_space_width(gap);
                         }
                     }
+                    if self.options.include_char_metrics && !vertical {
+                        let mut chars = glyph_unicode.chars();
+                        if let (Some(ch), None) = (chars.next(), chars.next()) {
+                            let em_w = if category.is_zero_width_diacritic {
+                                Some(0)
+                            } else {
+                                font.em_advance(advance)
+                            };
+                            if let Some(em_w) = em_w {
+                                self.record_font_char_width(&font.style_name, ch.to_string(), em_w);
+                            }
+                        }
+                    }
+                    chunk.str_buf.push_glyph(
+                        glyph_unicode,
+                        self.options.disable_normalization,
+                        from_encoding,
+                    );
+                    chunk.has_content = true;
                 }
-                chunk.str_buf.push_glyph(
-                    &glyph_unicode,
-                    self.options.disable_normalization,
-                    glyph.from_encoding,
-                );
-                chunk.has_content = true;
-            }
-            if char_spacing != 0.0 {
-                if !vertical {
-                    state.translate_text_matrix(char_spacing * state.text_h_scale, 0.0)?;
-                } else {
-                    state.translate_text_matrix(0.0, -char_spacing)?;
+                if char_spacing != 0.0 {
+                    if !vertical {
+                        state.translate_text_matrix(char_spacing * state.text_h_scale, 0.0)?;
+                    } else {
+                        state.translate_text_matrix(0.0, -char_spacing)?;
+                    }
                 }
-            }
-        }
-        Ok(())
+                Ok(())
+            },
+        );
+        self.glyphs_left = glyphs_left;
+        res
     }
 
     fn ensure_chunk(
@@ -1797,7 +1833,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             return Ok(());
         }
         let text = std::mem::take(&mut chunk.str_buf);
-        let (final_str, dir) = run_bidi_transform(&text, chunk.is_actual_text, chunk.vertical);
+        let (final_str, dir) = run_bidi_transform(text, chunk.is_actual_text, chunk.vertical);
         let space_width =
             if self.options.include_char_metrics && !chunk.vertical && chunk.space_count > 0 {
                 let avg = chunk.space_width_sum / f64::from(chunk.space_count);

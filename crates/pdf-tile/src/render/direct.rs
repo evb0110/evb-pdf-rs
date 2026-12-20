@@ -18,11 +18,17 @@ use std::sync::Arc;
 
 use fearless_simd::Level;
 use hayro_interpret::font::GlyphRun;
+use hayro_interpret::hayro_syntax::content::ops::TypedInstruction;
+use hayro_interpret::hayro_syntax::object::dict::keys::{
+    AIS, ANNOTS, BM, CA, CA_NS, D, FL, FONT, H, HEIGHT, IM, IMAGE_MASK, LC, LJ, LW, MASK, ML, OC,
+    OCPROPERTIES, RI, SA, SM, SMASK, SMASK_IN_DATA, SUBTYPE, TK, TR, TR2, TYPE, W, WIDTH,
+};
+use hayro_interpret::hayro_syntax::object::{Dict, Name, Object};
 use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::util::{x_y_advances, RectExt};
 use hayro_interpret::{
-    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, ImageData,
-    ImageDrawProps, InterpreterSettings, Paint, SoftMask,
+    draw_single_image_xobject, interpret_page, BlendMode, ClipPath, Context, Device, DrawMode,
+    DrawProps, ImageData, ImageDrawProps, InterpreterSettings, Paint, RenderContent, SoftMask,
 };
 use kurbo::{Affine, BezPath, Point, Rect};
 use rustc_hash::FxHashMap;
@@ -36,7 +42,7 @@ use super::image::{
     release_decoded_if_needed, resize_planes_with, visible_image_region_for, ImagePlan,
     ImagePlanes, Planes, RenderImageData, SolidColorImage,
 };
-use super::image_cache::{DecodedRaster, DecodedStencil, DrawnImage, DrawnKey};
+use super::image_cache::{DecodedRaster, DecodedStencil, DrawnImage, DrawnKey, DrawnPixels};
 use super::resample::{
     resample_luma_hermite_region, resample_packed_bilevel_hermite_region,
     resample_rgb_hermite_region,
@@ -51,9 +57,25 @@ pub(crate) enum TileRenderOutput {
     Vello { complete: bool },
 }
 
+#[derive(Clone)]
+pub(crate) struct CoverImage {
+    name: Vec<u8>,
+    ctm: Affine,
+}
+
 enum DirectSource {
     Pixmap(Arc<Pixmap>),
     StencilPixmap(Arc<Pixmap>),
+    CachedLuma {
+        data: Arc<Vec<u8>>,
+        width: u32,
+        height: u32,
+    },
+    CachedRgb {
+        data: Arc<Vec<u8>>,
+        width: u32,
+        height: u32,
+    },
     Decoded(Rc<DecodedRaster>),
     DecodedStencil {
         decoded: Rc<DecodedStencil>,
@@ -82,6 +104,9 @@ impl DirectSource {
         match self {
             Self::Pixmap(p) | Self::StencilPixmap(p) => {
                 (u32::from(p.width()), u32::from(p.height()))
+            }
+            Self::CachedLuma { width, height, .. } | Self::CachedRgb { width, height, .. } => {
+                (*width, *height)
             }
             Self::Decoded(d) => match &**d {
                 DecodedRaster::PackedGray(p) => (p.width, p.height),
@@ -117,6 +142,44 @@ impl DirectSource {
         let level = global.level;
         match self {
             Self::Pixmap(p) | Self::StencilPixmap(p) => Some((p, transform)),
+            Self::CachedLuma {
+                data,
+                width,
+                height,
+            } => {
+                let rgba = ImagePlanes::Luma(&data).expand(level, width, 0, 0, width, height);
+                Some((
+                    Arc::new(Pixmap::from_parts(
+                        rgba,
+                        width as u16,
+                        height as u16,
+                        PixelMetadata {
+                            may_have_transparency: false,
+                            ..Default::default()
+                        },
+                    )),
+                    transform,
+                ))
+            }
+            Self::CachedRgb {
+                data,
+                width,
+                height,
+            } => {
+                let rgba = ImagePlanes::Rgb(&data).expand(level, width, 0, 0, width, height);
+                Some((
+                    Arc::new(Pixmap::from_parts(
+                        rgba,
+                        width as u16,
+                        height as u16,
+                        PixelMetadata {
+                            may_have_transparency: false,
+                            ..Default::default()
+                        },
+                    )),
+                    transform,
+                ))
+            }
             Self::Decoded(d) => {
                 let (w, h) = match &*d {
                     DecodedRaster::PackedGray(p) => (p.width, p.height),
@@ -314,6 +377,9 @@ struct TileDevice<'a> {
     /// Stack of transparency groups pushed while in `DirectState::Vello`:
     /// `true` = no-op group `(opacity == 1.0, mask == None, Normal)`, `false` = non-trivial.
     vello_groups: Vec<bool>,
+    /// Set if an image XObject failed to decode (used to bail out of the
+    /// cover-image fast path so prior page content still renders).
+    decode_failed: bool,
     state: DirectState,
 }
 
@@ -362,6 +428,7 @@ impl<'a> TileDevice<'a> {
             direct_allowed,
             clip_depth: 0,
             vello_groups: Vec::new(),
+            decode_failed: false,
             state: DirectState::Clean { noop_groups: 0 },
         }
     }
@@ -444,7 +511,7 @@ impl<'a> TileDevice<'a> {
                             self.global.image_cache.borrow_mut().insert_drawn(
                                 key,
                                 DrawnImage {
-                                    pixmap: pixmap.clone(),
+                                    pixels: DrawnPixels::Pixmap(pixmap.clone()),
                                     quality: image.quality,
                                     may_have_transparency: is_stencil,
                                     scale,
@@ -609,11 +676,15 @@ impl<'a> TileDevice<'a> {
         let drawn = drawn_key.and_then(|key| self.global.image_cache.borrow_mut().drawn(key));
         if let Some(drawn) = drawn {
             let final_transform = transform * drawn.scale * drawn.additional;
+            let (dw, dh) = (
+                u32::from(drawn.pixels.width()),
+                u32::from(drawn.pixels.height()),
+            );
             let full_img_rect = final_transform.transform_rect_bbox(Rect::new(
                 0.0,
                 0.0,
-                f64::from(drawn.pixmap.width()),
-                f64::from(drawn.pixmap.height()),
+                f64::from(dw),
+                f64::from(dh),
             ));
             if !drawn.may_have_transparency {
                 if let Some((covers_clip, rot90)) = self.qualify_direct(
@@ -623,17 +694,35 @@ impl<'a> TileDevice<'a> {
                     require_full_tile,
                     false,
                 ) {
+                    let source = match &drawn.pixels {
+                        DrawnPixels::Pixmap(p) => DirectSource::Pixmap(p.clone()),
+                        DrawnPixels::Luma {
+                            data,
+                            width,
+                            height,
+                        } => DirectSource::CachedLuma {
+                            data: data.clone(),
+                            width: u32::from(*width),
+                            height: u32::from(*height),
+                        },
+                        DrawnPixels::Rgb {
+                            data,
+                            width,
+                            height,
+                        } => DirectSource::CachedRgb {
+                            data: data.clone(),
+                            width: u32::from(*width),
+                            height: u32::from(*height),
+                        },
+                    };
                     self.state = DirectState::Captured {
                         noop_groups,
                         min_groups_since_capture: noop_groups,
                         image: Box::new(CapturedImage {
-                            source: DirectSource::Pixmap(drawn.pixmap.clone()),
+                            source,
                             quality: drawn.quality,
                             transform: final_transform,
-                            full_size: (
-                                u32::from(drawn.pixmap.width()),
-                                u32::from(drawn.pixmap.height()),
-                            ),
+                            full_size: (dw, dh),
                             crop_offset: (0, 0),
                             full_img_rect,
                             covers_clip,
@@ -656,6 +745,7 @@ impl<'a> TileDevice<'a> {
             Some(decoded) => decoded,
             None => {
                 let Some(decoded) = decode_raster_for_cache(self.global, &r, target) else {
+                    self.decode_failed = true;
                     return;
                 };
                 match key {
@@ -799,40 +889,91 @@ impl<'a> TileDevice<'a> {
                 && full_img_rect.x1 <= f64::from(self.width) + EPS
                 && full_img_rect.y1 <= f64::from(self.height) + EPS;
             let key_pair = drawn_key.map(|k| (k, scale));
-            let pixmap_bytes = w as usize * h as usize * 4;
+            let bpp = plan.compact_bpp;
+            let drawn_bytes = w as usize * h as usize * bpp;
             let keep_decoded_only = single_tile_covers_image
                 && key_pair.is_some_and(|(k, _)| {
                     !self
                         .global
                         .image_cache
                         .borrow()
-                        .can_retain_decoded_with_drawn(k.image(), pixmap_bytes)
+                        .can_retain_decoded_with_drawn(k.image(), drawn_bytes)
                 });
 
             let source = if let Some((k, s)) = key_pair.filter(|_| !keep_decoded_only) {
-                release_decoded_if_needed(self.global, Some((k, s)), &plan);
+                release_decoded_if_needed(self.global, Some((k, s)), &plan, bpp);
                 drop(decoded);
-                let rgba = ImagePlanes::from(&resized).expand(self.global.level, w, 0, 0, w, h);
-                let pixmap = Arc::new(Pixmap::from_parts(
-                    rgba,
-                    w as u16,
-                    h as u16,
-                    PixelMetadata {
-                        may_have_transparency: false,
-                        ..Default::default()
-                    },
-                ));
-                self.global.image_cache.borrow_mut().insert_drawn(
-                    k,
-                    DrawnImage {
-                        pixmap: pixmap.clone(),
-                        quality: plan.quality,
-                        may_have_transparency: false,
-                        scale: s,
-                        additional: plan.additional_transform,
-                    },
-                );
-                DirectSource::Pixmap(pixmap)
+                if bpp < 4 {
+                    match resized {
+                        Planes::Luma(vec) => {
+                            let data = Arc::new(vec);
+                            self.global.image_cache.borrow_mut().insert_drawn(
+                                k,
+                                DrawnImage {
+                                    pixels: DrawnPixels::Luma {
+                                        data: data.clone(),
+                                        width: w as u16,
+                                        height: h as u16,
+                                    },
+                                    quality: plan.quality,
+                                    may_have_transparency: false,
+                                    scale: s,
+                                    additional: plan.additional_transform,
+                                },
+                            );
+                            DirectSource::CachedLuma {
+                                data,
+                                width: w,
+                                height: h,
+                            }
+                        }
+                        Planes::Rgb(vec) => {
+                            let data = Arc::new(vec);
+                            self.global.image_cache.borrow_mut().insert_drawn(
+                                k,
+                                DrawnImage {
+                                    pixels: DrawnPixels::Rgb {
+                                        data: data.clone(),
+                                        width: w as u16,
+                                        height: h as u16,
+                                    },
+                                    quality: plan.quality,
+                                    may_have_transparency: false,
+                                    scale: s,
+                                    additional: plan.additional_transform,
+                                },
+                            );
+                            DirectSource::CachedRgb {
+                                data,
+                                width: w,
+                                height: h,
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                } else {
+                    let rgba = ImagePlanes::from(&resized).expand(self.global.level, w, 0, 0, w, h);
+                    let pixmap = Arc::new(Pixmap::from_parts(
+                        rgba,
+                        w as u16,
+                        h as u16,
+                        PixelMetadata {
+                            may_have_transparency: false,
+                            ..Default::default()
+                        },
+                    ));
+                    self.global.image_cache.borrow_mut().insert_drawn(
+                        k,
+                        DrawnImage {
+                            pixels: DrawnPixels::Pixmap(pixmap.clone()),
+                            quality: plan.quality,
+                            may_have_transparency: false,
+                            scale: s,
+                            additional: plan.additional_transform,
+                        },
+                    );
+                    DirectSource::Pixmap(pixmap)
+                }
             } else {
                 drop(decoded);
                 match resized {
@@ -1002,39 +1143,42 @@ impl<'a> TileDevice<'a> {
         let drawn = drawn_key.and_then(|k| self.global.image_cache.borrow_mut().drawn(k));
         if let Some(drawn) = drawn {
             let final_transform = transform * drawn.scale * drawn.additional;
+            let (dw, dh) = (
+                u32::from(drawn.pixels.width()),
+                u32::from(drawn.pixels.height()),
+            );
             let full_img_rect = final_transform.transform_rect_bbox(Rect::new(
                 0.0,
                 0.0,
-                f64::from(drawn.pixmap.width()),
-                f64::from(drawn.pixmap.height()),
+                f64::from(dw),
+                f64::from(dh),
             ));
-            if let Some((covers_clip, rot90)) =
-                self.qualify_direct(drawn.quality, final_transform, full_img_rect, false, true)
-            {
-                self.state = DirectState::Captured {
-                    noop_groups,
-                    min_groups_since_capture: noop_groups,
-                    image: Box::new(CapturedImage {
-                        source: DirectSource::StencilPixmap(drawn.pixmap.clone()),
-                        quality: drawn.quality,
-                        transform: final_transform,
-                        full_size: (
-                            u32::from(drawn.pixmap.width()),
-                            u32::from(drawn.pixmap.height()),
-                        ),
-                        crop_offset: (0, 0),
-                        full_img_rect,
-                        covers_clip,
-                        rot90,
-                        group_depth: noop_groups,
-                        pending_drawn_cache: None,
-                    }),
-                };
-            } else {
-                self.with_renderer(|renderer| {
-                    renderer.draw_cached_drawn_stencil(&props, &drawn);
-                });
+            if let DrawnPixels::Pixmap(pixmap) = &drawn.pixels {
+                if let Some((covers_clip, rot90)) =
+                    self.qualify_direct(drawn.quality, final_transform, full_img_rect, false, true)
+                {
+                    self.state = DirectState::Captured {
+                        noop_groups,
+                        min_groups_since_capture: noop_groups,
+                        image: Box::new(CapturedImage {
+                            source: DirectSource::StencilPixmap(pixmap.clone()),
+                            quality: drawn.quality,
+                            transform: final_transform,
+                            full_size: (dw, dh),
+                            crop_offset: (0, 0),
+                            full_img_rect,
+                            covers_clip,
+                            rot90,
+                            group_depth: noop_groups,
+                            pending_drawn_cache: None,
+                        }),
+                    };
+                    return;
+                }
             }
+            self.with_renderer(|renderer| {
+                renderer.draw_cached_drawn_stencil(&props, &drawn);
+            });
             return;
         }
 
@@ -1174,7 +1318,7 @@ impl<'a> TileDevice<'a> {
                 }
             };
             let key_pair = drawn_key.map(|k| (k, scale));
-            release_decoded_if_needed(self.global, key_pair, &plan);
+            release_decoded_if_needed(self.global, key_pair, &plan, 4);
             drop(decoded);
 
             let source = if let Some((k, s)) = key_pair {
@@ -1198,7 +1342,7 @@ impl<'a> TileDevice<'a> {
                 self.global.image_cache.borrow_mut().insert_drawn(
                     k,
                     DrawnImage {
-                        pixmap: pixmap.clone(),
+                        pixels: DrawnPixels::Pixmap(pixmap.clone()),
                         quality: plan.quality,
                         may_have_transparency: true,
                         scale: s,
@@ -1362,9 +1506,9 @@ impl<'a> Device<'a> for TileDevice<'_> {
                 }
             },
             DirectState::Captured { noop_groups, .. } => {
-                // An unclipped full-tile opaque raster completely overwrites
+                // An unclipped full-clip opaque raster completely overwrites
                 // earlier draws (e.g. a white backdrop rect or hidden OCR layer).
-                if self.crop_box_clip.is_none() {
+                if self.direct_allowed {
                     if let hayro_interpret::Image::Raster(r) = image {
                         self.handle_raster_direct(r, props, noop_groups, true);
                         return;
@@ -1372,10 +1516,10 @@ impl<'a> Device<'a> for TileDevice<'_> {
                 }
             }
             DirectState::Vello => {
-                // If no user clips or non-noop groups are open and no crop-box
-                // clip exists, an opaque full-tile raster overwrites every pixel
-                // in the tile, discarding overwritten hidden OCR text/backdrops.
-                if self.crop_box_clip.is_none()
+                // If no user clips or non-noop groups are open, an opaque
+                // full-clip raster overwrites every pixel inside the crop box
+                // (everything outside is clipped to background by crop_box_clip).
+                if self.direct_allowed
                     && self.clip_depth == 0
                     && self.vello_groups.iter().all(|&is_noop| is_noop)
                 {
@@ -1497,6 +1641,223 @@ impl<'a> Device<'a> for TileDevice<'_> {
     }
 }
 
+/// Conservatively detect when a page's content stream paints an unclipped,
+/// normal-blend, fully opaque axis-aligned raster image covering the entire
+/// `crop_box` with no visible draws afterwards (common for scanned books and
+/// searchable OCR-under-scan PDFs). When present, tile renders can draw that
+/// single image directly without re-parsing the content stream or rasterizing
+/// occluded under-scan OCR text.
+fn detect_cover_image(
+    page: &Page<'_>,
+    crop_box: Rect,
+    cache: &RenderCache<'_>,
+) -> Option<CoverImage> {
+    if !cache.image_cache.borrow().is_enabled()
+        || crop_box.width() <= 0.0
+        || crop_box.height() <= 0.0
+        || page.raw().contains_key(ANNOTS)
+    {
+        return None;
+    }
+    let root_ref = page.xref().root_id();
+    if let Some(catalog) = page.xref().get::<Dict<'_>>(root_ref) {
+        if catalog.contains_key(OCPROPERTIES) {
+            return None;
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Gs {
+        ctm: Affine,
+        has_clip: bool,
+        alpha_ok: bool,
+        blend_ok: bool,
+        smask_ok: bool,
+        render_mode: i64,
+    }
+
+    let mut stack = Vec::with_capacity(8);
+    let mut cur = Gs {
+        ctm: Affine::IDENTITY,
+        has_clip: false,
+        alpha_ok: true,
+        blend_ok: true,
+        smask_ok: true,
+        render_mode: 0,
+    };
+    let mut pending_clip = false;
+    let mut candidate: Option<CoverImage> = None;
+    let resources = page.resources();
+
+    let mut ops = page.typed_operations();
+    while let Some(op) = ops.next() {
+        match op {
+            TypedInstruction::SaveState(_) => {
+                if stack.len() >= 64 {
+                    return None;
+                }
+                stack.push(cur);
+            }
+            TypedInstruction::RestoreState(_) => {
+                if let Some(prev) = stack.pop() {
+                    cur = prev;
+                }
+            }
+            TypedInstruction::Transform(t) => {
+                let m = Affine::new([
+                    t.0.as_f64(),
+                    t.1.as_f64(),
+                    t.2.as_f64(),
+                    t.3.as_f64(),
+                    t.4.as_f64(),
+                    t.5.as_f64(),
+                ]);
+                cur.ctm *= m;
+            }
+            TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => {
+                pending_clip = true;
+            }
+            TypedInstruction::EndPath(_) => {
+                if pending_clip {
+                    cur.has_clip = true;
+                    pending_clip = false;
+                }
+            }
+            TypedInstruction::FillPathEvenOdd(_)
+            | TypedInstruction::FillPathNonZero(_)
+            | TypedInstruction::FillPathNonZeroCompatibility(_)
+            | TypedInstruction::StrokePath(_)
+            | TypedInstruction::CloseAndStrokePath(_)
+            | TypedInstruction::FillAndStrokeEvenOdd(_)
+            | TypedInstruction::FillAndStrokeNonZero(_)
+            | TypedInstruction::CloseFillAndStrokeEvenOdd(_)
+            | TypedInstruction::CloseFillAndStrokeNonZero(_) => {
+                if pending_clip {
+                    cur.has_clip = true;
+                    pending_clip = false;
+                }
+                candidate = None;
+            }
+            TypedInstruction::SetGraphicsState(gs) => {
+                let dict = resources.get_ext_g_state(gs.0)?;
+                for key in dict.keys() {
+                    match key.as_ref() {
+                        TYPE | LW | LC | LJ | ML | D | RI | FL | SM | SA | TK | FONT => {}
+                        CA | CA_NS => {
+                            if dict.get::<f32>(&key).is_none_or(|a| a < 1.0) {
+                                cur.alpha_ok = false;
+                            }
+                        }
+                        BM => {
+                            let is_normal = match dict.get::<Object<'_>>(&key) {
+                                Some(Object::Name(n)) => n.as_ref() == b"Normal",
+                                Some(Object::Array(a)) => a
+                                    .iter::<Name<'_>>()
+                                    .next()
+                                    .is_some_and(|n| n.as_ref() == b"Normal"),
+                                _ => false,
+                            };
+                            if !is_normal {
+                                cur.blend_ok = false;
+                            }
+                        }
+                        SMASK => {
+                            if dict.get::<Name<'_>>(&key).as_deref() != Some(b"None") {
+                                cur.smask_ok = false;
+                            }
+                        }
+                        TR | TR2 => {
+                            if !matches!(
+                                dict.get::<Name<'_>>(&key).as_deref(),
+                                Some(b"Identity" | b"Default")
+                            ) {
+                                return None;
+                            }
+                        }
+                        AIS => {
+                            if dict.get::<bool>(&key) == Some(true) {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            TypedInstruction::TextRenderingMode(r) => {
+                cur.render_mode = r.0.as_i64();
+            }
+            TypedInstruction::EndText(_) => {
+                if (4..=7).contains(&cur.render_mode) {
+                    cur.has_clip = true;
+                }
+            }
+            TypedInstruction::ShowText(_)
+            | TypedInstruction::ShowTexts(_)
+            | TypedInstruction::NextLineAndShowText(_)
+            | TypedInstruction::ShowTextWithParameters(_) => {
+                if cur.render_mode != 3 {
+                    candidate = None;
+                }
+            }
+            TypedInstruction::Shading(_) | TypedInstruction::InlineImage(_) => {
+                candidate = None;
+            }
+            TypedInstruction::XObject(x) => {
+                let mut is_cover = false;
+                if !cur.has_clip && cur.alpha_ok && cur.blend_ok && cur.smask_ok {
+                    if let Some(stream) = resources.get_x_object(x.0) {
+                        let dict = stream.dict();
+                        let is_image = dict.get::<Name<'_>>(SUBTYPE).as_deref() == Some(b"Image");
+                        let is_stencil = dict
+                            .get::<bool>(IM)
+                            .or_else(|| dict.get::<bool>(IMAGE_MASK))
+                            .unwrap_or(false);
+                        let has_mask_or_oc = dict.contains_key(SMASK)
+                            || dict.contains_key(MASK)
+                            || dict.contains_key(SMASK_IN_DATA)
+                            || dict.contains_key(OC);
+                        let has_dims = dict
+                            .get::<u32>(W)
+                            .or_else(|| dict.get::<u32>(WIDTH))
+                            .is_some_and(|w| w > 0)
+                            && dict
+                                .get::<u32>(H)
+                                .or_else(|| dict.get::<u32>(HEIGHT))
+                                .is_some_and(|h| h > 0);
+                        if is_image && !is_stencil && !has_mask_or_oc && has_dims {
+                            let [a, b, c, d, _, _] = cur.ctm.as_coeffs();
+                            let axis_aligned = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
+                            if axis_aligned {
+                                let img_rect =
+                                    cur.ctm.transform_rect_bbox(Rect::new(0.0, 0.0, 1.0, 1.0));
+                                const EPS: f64 = 1e-5;
+                                if img_rect.x0 <= crop_box.x0 + EPS
+                                    && img_rect.y0 <= crop_box.y0 + EPS
+                                    && img_rect.x1 >= crop_box.x1 - EPS
+                                    && img_rect.y1 >= crop_box.y1 - EPS
+                                {
+                                    is_cover = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if is_cover {
+                    candidate = Some(CoverImage {
+                        name: x.0.as_ref().to_vec(),
+                        ctm: cur.ctm,
+                    });
+                } else {
+                    candidate = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    candidate
+}
+
 /// Top-level page tile renderer with lazy `vello_cpu` initialization.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_tile_into<'a>(
@@ -1542,6 +1903,55 @@ pub(crate) fn render_tile_into<'a>(
         .transform_rect_bbox(crop_box)
         .inflate(1.0 / 256.0, 1.0 / 256.0);
     let clip_crop_box = !axis_aligned || !mapped_crop_box.contains_rect(target);
+
+    let cover = if interpreter_settings
+        .render_content
+        .contains(RenderContent::PAGE)
+    {
+        let mut slot = cache.cover_image.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(detect_cover_image(page, crop_box, cache));
+        }
+        slot.as_ref().and_then(|c| c.clone())
+    } else {
+        None
+    };
+
+    if let Some(cover) = cover {
+        let cover_name = Name::new_unescaped(&cover.name);
+        if let Some(stream) = page.resources().get_x_object(&cover_name) {
+            let mut device = TileDevice::new(
+                &global,
+                ctx_slot,
+                width,
+                height,
+                background,
+                transform,
+                crop_box,
+                clip_crop_box,
+            );
+            let drawn = draw_single_image_xobject(
+                &stream,
+                page.resources(),
+                cover.ctm,
+                &mut state,
+                &mut device,
+            );
+            if drawn && !device.decode_failed {
+                return device.finish();
+            }
+            // Image failed to instantiate or decode: disable fast path and fall back
+            // to full interpretation so any prior page content still renders.
+            *cache.cover_image.borrow_mut() = Some(None);
+            state = Context::new(
+                transform,
+                target,
+                &cache.interpreter_cache,
+                page.xref(),
+                interpreter_settings.clone(),
+            );
+        }
+    }
 
     let mut device = TileDevice::new(
         &global,
@@ -2207,7 +2617,20 @@ fn sample_transposed_span(
                 *dst = [g, g, g, 255];
             }
         }
+        DirectSource::CachedLuma { data, .. } => {
+            for (dst, &sy) in dst_px.iter_mut().zip(sy_span) {
+                let g = data[sy as usize * src_w + sx];
+                *dst = [g, g, g, 255];
+            }
+        }
         DirectSource::OwnedRgb { data, .. } => {
+            let src_px = data.as_chunks::<3>().0;
+            for (dst, &sy) in dst_px.iter_mut().zip(sy_span) {
+                let p = src_px[sy as usize * src_w + sx];
+                *dst = [p[0], p[1], p[2], 255];
+            }
+        }
+        DirectSource::CachedRgb { data, .. } => {
             let src_px = data.as_chunks::<3>().0;
             for (dst, &sy) in dst_px.iter_mut().zip(sy_span) {
                 let p = src_px[sy as usize * src_w + sx];
@@ -2317,7 +2740,17 @@ fn sample_row(
             let src_row = &data[sy * src_w * 3..(sy + 1) * src_w * 3];
             sample_rgb_row(level, src_row, sx, is_unit, x0, dst_row);
         }
+        DirectSource::CachedRgb { data, width, .. } => {
+            let src_w = *width as usize;
+            let src_row = &data[sy * src_w * 3..(sy + 1) * src_w * 3];
+            sample_rgb_row(level, src_row, sx, is_unit, x0, dst_row);
+        }
         DirectSource::OwnedLuma { data, width, .. } => {
+            let src_w = *width as usize;
+            let src_row = &data[sy * src_w..(sy + 1) * src_w];
+            sample_luma_row(level, src_row, sx, is_unit, x0, dst_row);
+        }
+        DirectSource::CachedLuma { data, width, .. } => {
             let src_w = *width as usize;
             let src_row = &data[sy * src_w..(sy + 1) * src_w];
             sample_luma_row(level, src_row, sx, is_unit, x0, dst_row);

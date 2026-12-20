@@ -31,7 +31,7 @@ pub struct SimpleFontWidths {
 }
 
 impl SimpleFontWidths {
-    pub(super) fn width(&self, code: u16) -> Result<f64> {
+    pub(crate) fn width(&self, code: u16) -> Result<f64> {
         code.checked_sub(u16::from(self.first_char))
             .and_then(|index| self.widths.get(usize::from(index)))
             .map_or(Some(self.missing_width), |width| *width)

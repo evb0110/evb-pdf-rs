@@ -1,7 +1,9 @@
 use crate::cache::{Cache, CacheKey};
 use crate::color::{Color, ColorSpace};
 use crate::convert::convert_transform;
-use crate::font::{FontCache, PositionedGlyph, StandardFont};
+use crate::font::{
+    CharCode, Font, FontCache, GlyphId, OutlineGlyph, PositionedGlyph, StandardFont,
+};
 use crate::interpret::stack::StateStack;
 use crate::interpret::state::{
     ClipType, CompositingState, PaintData, PaintState, State, TextState, TextStateFont,
@@ -17,10 +19,77 @@ use hayro_syntax::object::Dict;
 use hayro_syntax::object::Name;
 use hayro_syntax::page::Resources;
 use hayro_syntax::xref::XRef;
+use kurbo::Vec2;
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
+use rustc_hash::FxHashMap;
 use smallvec::smallvec;
+use std::sync::{Arc, Mutex};
 
 pub(crate) const MAX_NESTED_INTERPRETATION_DEPTH: u32 = 50;
+
+/// Cached per-code font metrics and outline handle for one PDF font, shared
+/// across tiles of a slice via [`InterpreterCache`].
+#[derive(Debug)]
+pub(crate) struct FontCodeTable {
+    single_byte: Box<[Option<CachedCodeInfo>; 256]>,
+    multi_byte: FxHashMap<(u32, u8), CachedCodeInfo>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedCodeInfo {
+    pub(crate) advance: Vec2,
+    pub(crate) origin_displacement: Vec2,
+    pub(crate) glyph_id: GlyphId,
+    pub(crate) glyph_stretch: f64,
+    /// Pre-resolved outline glyph and its precomputed `glyph_key()`, or `None`
+    /// for Type 3 fonts whose glyphs capture dynamic graphics state.
+    pub(crate) outline: Option<(OutlineGlyph, u128)>,
+}
+
+impl FontCodeTable {
+    fn new() -> Self {
+        Self {
+            single_byte: Box::new(core::array::from_fn(|_| None)),
+            multi_byte: FxHashMap::default(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_or_compute(&mut self, font: &Font<'_>, code: CharCode) -> &CachedCodeInfo {
+        if code.len == 1 {
+            let slot = &mut self.single_byte[code.value as usize];
+            if slot.is_none() {
+                *slot = Some(Self::compute(font, code));
+            }
+            slot.as_ref().expect("populated above")
+        } else {
+            self.multi_byte
+                .entry((code.value, code.len))
+                .or_insert_with(|| Self::compute(font, code))
+        }
+    }
+
+    fn compute(font: &Font<'_>, code: CharCode) -> CachedCodeInfo {
+        let advance = font.code_advance(code);
+        let origin_displacement = font.origin_displacement(code);
+        let glyph_id = font.map_code(code);
+        let glyph_stretch = font.glyph_stretch(glyph_id, code);
+        let outline = match font.glyph(glyph_id, code) {
+            crate::font::FontGlyph::Outline(outline) => {
+                let key = outline.identifier().glyph_key();
+                Some((outline, key))
+            }
+            crate::font::FontGlyph::Type3(_) => None,
+        };
+        CachedCodeInfo {
+            advance,
+            origin_displacement,
+            glyph_id,
+            glyph_stretch,
+            outline,
+        }
+    }
+}
 
 /// A cache shared by interpreter invocations on the same document.
 // TODO: Cache keys are only unique within a document (streams, for example, are keyed by
@@ -29,6 +98,8 @@ pub(crate) const MAX_NESTED_INTERPRETATION_DEPTH: u32 = 50;
 pub struct InterpreterCache<'a> {
     pub(crate) font_cache: FontCache<'a>,
     pub(crate) object_cache: Cache,
+    pub(crate) font_code_cache: Arc<Mutex<FxHashMap<u128, Arc<Mutex<FontCodeTable>>>>>,
+    pub(crate) fallback_code_table: Arc<Mutex<FontCodeTable>>,
 }
 
 impl<'a> Default for InterpreterCache<'a> {
@@ -43,7 +114,18 @@ impl<'a> InterpreterCache<'a> {
         Self {
             font_cache: FontCache::new(),
             object_cache: Cache::new(),
+            font_code_cache: Arc::new(Mutex::new(FxHashMap::default())),
+            fallback_code_table: Arc::new(Mutex::new(FontCodeTable::new())),
         }
+    }
+
+    pub(crate) fn code_table_for(&self, key: u128) -> Arc<Mutex<FontCodeTable>> {
+        self.font_code_cache
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(FontCodeTable::new())))
+            .clone()
     }
 }
 
@@ -383,7 +465,9 @@ impl<'a> Context<'a> {
         self.interpreter_cache
             .font_cache
             .standard_font(StandardFont::Helvetica, &self.settings.font_resolver)
-            .map(TextStateFont::Fallback)
+            .map(|font| {
+                TextStateFont::Fallback(font, self.interpreter_cache.fallback_code_table.clone())
+            })
     }
 
     pub(crate) fn resolve_font(&mut self, font_dict: &Dict<'a>) -> Option<TextStateFont<'a>> {
@@ -394,7 +478,8 @@ impl<'a> Context<'a> {
         );
 
         if let Some(resolved) = resolved {
-            Some(TextStateFont::Font(resolved))
+            let table = self.interpreter_cache.code_table_for(font_dict.cache_key());
+            Some(TextStateFont::Font(resolved, table))
         } else {
             (self.settings.warning_sink)(InterpreterWarning::UnsupportedFont);
 

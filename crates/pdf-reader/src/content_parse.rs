@@ -137,7 +137,24 @@ pub fn parse_content_with_inline_images(
     Ok((Content::decode(bytes), inline_images))
 }
 
+fn contains_bi_sequence(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    let end = bytes.len().saturating_sub(1);
+    while i < end {
+        if bytes[i] == b'B' && bytes[i + 1] == b'I' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn walk_inline_images(bytes: &[u8]) -> Result<Vec<TInlineImageFacts>> {
+    // Fast path: if the stream contains no `BI` byte pair anywhere, no inline
+    // image operator can exist in it.
+    if !contains_bi_sequence(bytes) {
+        return Ok(Vec::new());
+    }
     let mut reader = CandidateReader {
         bytes,
         steps: bytes

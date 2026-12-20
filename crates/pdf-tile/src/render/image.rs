@@ -1,4 +1,4 @@
-use super::image_cache::{DecodedRaster, DecodedStencil, DrawnImage, DrawnKey};
+use super::image_cache::{DecodedRaster, DecodedStencil, DrawnImage, DrawnKey, DrawnPixels};
 use super::resample::{
     resample_luma_hermite_region, resample_packed_bilevel_hermite_region,
     resample_rgb_hermite_region, try_decode_ccitt_raster_packed, try_decode_ccitt_stencil_packed,
@@ -110,6 +110,9 @@ pub(super) struct ImagePlan {
     pub(super) size: (u32, u32),
     pub(super) padded: bool,
     pub(super) whole: bool,
+    /// Bytes per pixel used when caching `whole` (`4` for `Pixmap`, `1`/`3` when
+    /// only a compact `Luma`/`Rgb` plane fits inside the cache budget).
+    pub(super) compact_bpp: usize,
 }
 
 /// EVB: the owned planes of a resampled image.
@@ -367,8 +370,30 @@ impl Renderer<'_> {
                             ImagePixelFormat::Luma,
                         )
                     });
-                    release_decoded_if_needed(self.global, drawn_key, &plan);
+                    release_decoded_if_needed(self.global, drawn_key, &plan, plan.compact_bpp);
                     drop(decoded);
+                    if plan.compact_bpp < 4 {
+                        if let Some((key, scale)) = drawn_key.filter(|_| !plan.padded) {
+                            let data = Arc::new(resized);
+                            let (w, h) = plan.size;
+                            self.global.image_cache.borrow_mut().insert_drawn(
+                                key,
+                                DrawnImage {
+                                    pixels: DrawnPixels::Luma {
+                                        data: data.clone(),
+                                        width: w as u16,
+                                        height: h as u16,
+                                    },
+                                    quality: plan.quality,
+                                    may_have_transparency: false,
+                                    scale,
+                                    additional: plan.additional_transform,
+                                },
+                            );
+                            self.draw_planes(&plan, ImagePlanes::Luma(&data), None);
+                            return;
+                        }
+                    }
                     self.draw_planes(&plan, ImagePlanes::Luma(&resized), drawn_key);
                 } else {
                     let image_transform = plan.cur_transform * plan.additional_transform;
@@ -477,8 +502,61 @@ impl Renderer<'_> {
                     return self.draw_planes(&plan, planes, drawn_key);
                 }
                 let planes = self.resize_planes(&image_data, alpha_data, &plan);
-                release_decoded_if_needed(self.global, drawn_key, &plan);
+                release_decoded_if_needed(self.global, drawn_key, &plan, plan.compact_bpp);
                 drop(decoded);
+                if plan.compact_bpp < 4 && !plan.padded {
+                    if let Some((key, scale)) = drawn_key {
+                        let (w, h) = plan.size;
+                        match planes {
+                            Planes::Luma(vec) => {
+                                let data = Arc::new(vec);
+                                self.global.image_cache.borrow_mut().insert_drawn(
+                                    key,
+                                    DrawnImage {
+                                        pixels: DrawnPixels::Luma {
+                                            data: data.clone(),
+                                            width: w as u16,
+                                            height: h as u16,
+                                        },
+                                        quality: plan.quality,
+                                        may_have_transparency: false,
+                                        scale,
+                                        additional: plan.additional_transform,
+                                    },
+                                );
+                                self.draw_planes(&plan, ImagePlanes::Luma(&data), None);
+                                return;
+                            }
+                            Planes::Rgb(vec) => {
+                                let data = Arc::new(vec);
+                                self.global.image_cache.borrow_mut().insert_drawn(
+                                    key,
+                                    DrawnImage {
+                                        pixels: DrawnPixels::Rgb {
+                                            data: data.clone(),
+                                            width: w as u16,
+                                            height: h as u16,
+                                        },
+                                        quality: plan.quality,
+                                        may_have_transparency: false,
+                                        scale,
+                                        additional: plan.additional_transform,
+                                    },
+                                );
+                                self.draw_planes(&plan, ImagePlanes::Rgb(&data), None);
+                                return;
+                            }
+                            other => {
+                                self.draw_planes(
+                                    &plan,
+                                    ImagePlanes::from(&other),
+                                    Some((key, scale)),
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
                 self.draw_planes(&plan, ImagePlanes::from(&planes), drawn_key);
             }
         }
@@ -519,7 +597,7 @@ impl Renderer<'_> {
                             ImagePixelFormat::Luma,
                         )
                     });
-                    release_decoded_if_needed(self.global, drawn_key, &plan);
+                    release_decoded_if_needed(self.global, drawn_key, &plan, 4);
                     drop(decoded);
                     self.draw_planes(&plan, ImagePlanes::SolidAlpha(color, &resized), drawn_key);
                 } else {
@@ -575,7 +653,7 @@ impl Renderer<'_> {
                     return self.draw_planes(&plan, planes, drawn_key);
                 }
                 let planes = self.resize_planes(&image_data, Some(stencil), &plan);
-                release_decoded_if_needed(self.global, drawn_key, &plan);
+                release_decoded_if_needed(self.global, drawn_key, &plan, 4);
                 drop(decoded);
                 self.draw_planes(&plan, ImagePlanes::from(&planes), drawn_key);
             }
@@ -666,7 +744,7 @@ impl Renderer<'_> {
             self.global.image_cache.borrow_mut().insert_drawn(
                 key,
                 DrawnImage {
-                    pixmap: pixmap.clone(),
+                    pixels: DrawnPixels::Pixmap(pixmap.clone()),
                     quality: plan.quality,
                     may_have_transparency: plan.may_have_transparency,
                     scale,
@@ -679,6 +757,54 @@ impl Renderer<'_> {
             plan.quality,
             plan.cur_transform * plan.additional_transform,
         );
+    }
+
+    /// EVB: draw a cached `DrawnImage` into `vello_cpu`, expanding the whole
+    /// buffer without a crop translation when cached as compact `Luma` or `Rgb`
+    /// so `vello_cpu`'s inverse transform stays bit-identical to stock hayro.
+    fn draw_drawn_image(&mut self, drawn: &DrawnImage, transform: Affine) {
+        let image_transform = transform * drawn.scale * drawn.additional;
+        match &drawn.pixels {
+            DrawnPixels::Pixmap(pixmap) => {
+                self.draw_pixmap(pixmap.clone(), drawn.quality, image_transform);
+            }
+            DrawnPixels::Luma {
+                data,
+                width,
+                height,
+            } => {
+                let (w, h) = (u32::from(*width), u32::from(*height));
+                let rgba = ImagePlanes::Luma(data).expand(self.global.level, w, 0, 0, w, h);
+                let pixmap = Arc::new(Pixmap::from_parts(
+                    rgba,
+                    *width,
+                    *height,
+                    PixelMetadata {
+                        may_have_transparency: false,
+                        ..Default::default()
+                    },
+                ));
+                self.draw_pixmap(pixmap, drawn.quality, image_transform);
+            }
+            DrawnPixels::Rgb {
+                data,
+                width,
+                height,
+            } => {
+                let (w, h) = (u32::from(*width), u32::from(*height));
+                let rgba = ImagePlanes::Rgb(data).expand(self.global.level, w, 0, 0, w, h);
+                let pixmap = Arc::new(Pixmap::from_parts(
+                    rgba,
+                    *width,
+                    *height,
+                    PixelMetadata {
+                        may_have_transparency: false,
+                        ..Default::default()
+                    },
+                ));
+                self.draw_pixmap(pixmap, drawn.quality, image_transform);
+            }
+        }
     }
 
     /// EVB: draw a pre-cropped plane buffer positioned at `(x0, y0)` with dimensions `crop_w x crop_h`.
@@ -812,11 +938,7 @@ impl Renderer<'_> {
                             }
                             let old_rule = *self.ctx.fill_rule();
                             self.ctx.set_fill_rule(Fill::NonZero);
-                            self.draw_pixmap(
-                                drawn.pixmap.clone(),
-                                drawn.quality,
-                                image_transform * drawn.additional,
-                            );
+                            self.draw_drawn_image(&drawn, transform);
                             if push_layer {
                                 self.ctx.pop_layer();
                             }
@@ -945,12 +1067,7 @@ impl Renderer<'_> {
                 let drawn =
                     drawn_key.and_then(|key| self.global.image_cache.borrow_mut().drawn(key));
                 if let Some(drawn) = drawn {
-                    let image_transform = transform * drawn.scale;
-                    self.draw_pixmap(
-                        drawn.pixmap.clone(),
-                        drawn.quality,
-                        image_transform * drawn.additional,
-                    );
+                    self.draw_drawn_image(&drawn, transform);
                     self.ctx
                         .set_aliasing_threshold(self.global.aliasing_threshold);
                     return;
@@ -996,12 +1113,7 @@ impl Renderer<'_> {
         self.apply_image_props(props);
         self.ctx.set_paint_transform(Affine::IDENTITY);
         self.ctx.set_aliasing_threshold(Some(1));
-        let image_transform = props.transform * drawn.scale;
-        self.draw_pixmap(
-            drawn.pixmap.clone(),
-            drawn.quality,
-            image_transform * drawn.additional,
-        );
+        self.draw_drawn_image(drawn, props.transform);
         self.ctx
             .set_aliasing_threshold(self.global.aliasing_threshold);
     }
@@ -1036,14 +1148,9 @@ impl Renderer<'_> {
         self.apply_image_props(props);
         self.ctx.set_paint_transform(Affine::IDENTITY);
         self.ctx.set_aliasing_threshold(Some(1));
-        let image_transform = props.transform * drawn.scale;
         let old_rule = *self.ctx.fill_rule();
         self.ctx.set_fill_rule(Fill::NonZero);
-        self.draw_pixmap(
-            drawn.pixmap.clone(),
-            drawn.quality,
-            image_transform * drawn.additional,
-        );
+        self.draw_drawn_image(drawn, props.transform);
         self.ctx.set_fill_rule(old_rule);
         self.ctx
             .set_aliasing_threshold(self.global.aliasing_threshold);
@@ -1074,19 +1181,20 @@ impl Renderer<'_> {
     }
 }
 
-/// EVB: release the cached decoded source before `Pixmap` expansion only when
-/// keeping both decoded and drawn would exceed the cache budget.
+/// EVB: release the cached decoded source before expanding/caching drawn pixels
+/// only when keeping both decoded and drawn would exceed the cache budget.
 pub(super) fn release_decoded_if_needed(
     global: &GlobalState,
     drawn_key: Option<(DrawnKey, Affine)>,
     plan: &ImagePlan,
+    bytes_per_pixel: usize,
 ) {
     if let Some((key, _)) = drawn_key {
-        let pixmap_bytes = plan.size.0 as usize * plan.size.1 as usize * 4;
+        let drawn_bytes = plan.size.0 as usize * plan.size.1 as usize * bytes_per_pixel;
         if !global
             .image_cache
             .borrow()
-            .can_retain_decoded_with_drawn(key.image(), pixmap_bytes)
+            .can_retain_decoded_with_drawn(key.image(), drawn_bytes)
         {
             global.image_cache.borrow_mut().release_decoded(key);
         }
@@ -1145,8 +1253,21 @@ pub(super) fn plan_packed_at(
         additional_transform *= Affine::translate((-2.0, -2.0));
         has_alpha = true;
     }
-    let pixmap_bytes = (new_width as usize + 4) * (new_height as usize + 4) * 4;
-    let whole = padded || global.image_cache.borrow().fits(pixmap_bytes);
+    let rgba_bytes = (new_width as usize + 4) * (new_height as usize + 4) * 4;
+    let cache = global.image_cache.borrow();
+    let (whole, compact_bpp) = if padded || cache.fits(rgba_bytes) {
+        (true, 4)
+    } else if !has_alpha && needs_resize {
+        let compact_bytes = (new_width as usize + 4) * (new_height as usize + 4);
+        if cache.fits(compact_bytes) {
+            (true, 1)
+        } else {
+            (false, 4)
+        }
+    } else {
+        (false, 4)
+    };
+    drop(cache);
 
     ImagePlan {
         cur_transform,
@@ -1158,6 +1279,7 @@ pub(super) fn plan_packed_at(
         size: (new_width, new_height),
         padded,
         whole,
+        compact_bpp,
     }
 }
 
@@ -1225,8 +1347,26 @@ pub(super) fn plan_image_at(
         may_have_transparency = true;
     }
 
-    let pixmap_bytes = (new_width as usize + 4) * (new_height as usize + 4) * 4;
-    let whole = padded || global.image_cache.borrow().fits(pixmap_bytes);
+    let rgba_bytes = (new_width as usize + 4) * (new_height as usize + 4) * 4;
+    let cache = global.image_cache.borrow();
+    let (whole, compact_bpp) = if padded || cache.fits(rgba_bytes) {
+        (true, 4)
+    } else if !may_have_transparency && needs_resize {
+        let candidate_bpp = match image_data {
+            RenderImageData::Luma(_) => 1,
+            RenderImageData::Rgb(_) => 3,
+            RenderImageData::Solid(_) => 4,
+        };
+        let compact_bytes = (new_width as usize + 4) * (new_height as usize + 4) * candidate_bpp;
+        if candidate_bpp < 4 && cache.fits(compact_bytes) {
+            (true, candidate_bpp)
+        } else {
+            (false, 4)
+        }
+    } else {
+        (false, 4)
+    };
+    drop(cache);
 
     Some(ImagePlan {
         cur_transform,
@@ -1238,6 +1378,7 @@ pub(super) fn plan_image_at(
         size: (new_width, new_height),
         padded,
         whole,
+        compact_bpp,
     })
 }
 
@@ -1279,12 +1420,44 @@ pub(super) fn resize_planes_with(
             scaler, data, img_width, img_height, new_width, new_height, format,
         )
     };
+    let prefer_streaming_luma =
+        cfg!(target_arch = "wasm32") || new_width.saturating_mul(2) >= img_width;
     match (image_data, alpha_data) {
         (RenderImageData::Solid(solid), Some(alpha)) => {
-            Planes::SolidAlpha(solid.color, resize(&alpha.data, ImagePixelFormat::Luma))
+            let resized = if prefer_streaming_luma {
+                resample_luma_hermite_region(
+                    global.level,
+                    &global.hermite_cache,
+                    &alpha.data,
+                    img_width,
+                    img_height,
+                    new_width,
+                    new_height,
+                    (0, 0, new_width, new_height),
+                )
+            } else {
+                None
+            }
+            .unwrap_or_else(|| resize(&alpha.data, ImagePixelFormat::Luma));
+            Planes::SolidAlpha(solid.color, resized)
         }
         (RenderImageData::Luma(luma), None) => {
-            Planes::Luma(resize(&luma.data, ImagePixelFormat::Luma))
+            let resized = if prefer_streaming_luma {
+                resample_luma_hermite_region(
+                    global.level,
+                    &global.hermite_cache,
+                    &luma.data,
+                    img_width,
+                    img_height,
+                    new_width,
+                    new_height,
+                    (0, 0, new_width, new_height),
+                )
+            } else {
+                None
+            }
+            .unwrap_or_else(|| resize(&luma.data, ImagePixelFormat::Luma));
+            Planes::Luma(resized)
         }
         (RenderImageData::Luma(luma), Some(alpha)) => {
             Planes::PremultipliedRgba(downscale_with_alpha::<1>(
