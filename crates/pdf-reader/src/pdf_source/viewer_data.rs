@@ -229,27 +229,64 @@ impl<S: ByteSource> ViewerSourceSession<S> {
                 let rect = resolve_page_view(&pdf, id)?;
                 let doc = &pdf.document;
                 let page = doc.get_dictionary(id)?;
-                let mut result = json!({
-                    "kind":"page", "pageNumber":page_number,
-                    "ref":{"num":id.0,"gen":id.1},
-                    "view":[rect.x1,rect.y1,rect.x2,rect.y2],
-                    "rotation":resolve_page_rotation(&pdf,id)?,
-                    "userUnit":resolve_page_user_unit(&pdf,id)?,
-                    "hasAnnotations":has_annotations(doc,page),
-                    "hasStructure":doc.catalog()?.has(b"StructTreeRoot")
-                });
-                // Geometry stays sparse. A very large direct Contents object
-                // can guide the first paint even at a restored high zoom.
-                if let Ok(contents) = page.get(b"Contents").and_then(Object::as_reference) {
-                    let (_, _, indexes) = self.active_backing();
-                    if indexes
-                        .viewer_object_span(contents)
-                        .is_some_and(|span| span > 16 * 1024 * 1024)
-                    {
-                        result["largeContentSpan"] = true.into();
-                    }
+                let has_annotations = has_annotations(doc, page);
+                let has_structure = doc.catalog()?.has(b"StructTreeRoot");
+                let contents_ref = page
+                    .get(b"Contents")
+                    .ok()
+                    .and_then(|v| v.as_reference().ok());
+                let rotation = resolve_page_rotation(&pdf, id)?;
+                let user_unit = resolve_page_user_unit(&pdf, id)?;
+                drop(pdf);
+                let large_content_span = contents_ref
+                    .and_then(|contents| {
+                        let (_, _, indexes) = self.active_backing();
+                        indexes
+                            .viewer_object_span(contents)
+                            .filter(|&span| span > 16 * 1024 * 1024)
+                    })
+                    .map(|_| true);
+
+                #[derive(serde::Serialize)]
+                struct RefJson {
+                    gen: u16,
+                    num: u32,
                 }
-                result
+                #[derive(serde::Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct PageJson {
+                    has_annotations: bool,
+                    has_structure: bool,
+                    kind: &'static str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    large_content_span: Option<bool>,
+                    page_number: u32,
+                    r#ref: RefJson,
+                    rotation: i64,
+                    user_unit: f64,
+                    view: [f64; 4],
+                }
+                let page_json = PageJson {
+                    has_annotations,
+                    has_structure,
+                    kind: "page",
+                    large_content_span,
+                    page_number,
+                    r#ref: RefJson {
+                        num: id.0,
+                        gen: id.1,
+                    },
+                    rotation,
+                    user_unit,
+                    view: [rect.x1, rect.y1, rect.x2, rect.y2],
+                };
+                let mut out = BoundedPdfWriter::new_with_capacity(MAX_OUTPUT_JSON_BYTES, 256);
+                let result = serde_json::to_writer(&mut out, &page_json);
+                if out.limit_exceeded {
+                    return Ok(UNSUPPORTED.to_vec());
+                }
+                result?;
+                return Ok(out.bytes);
             }
             operation => {
                 self.prepare_backing(ObjectHeaders::Viewer, password)?;

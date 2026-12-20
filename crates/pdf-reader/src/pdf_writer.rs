@@ -34,6 +34,20 @@ impl BoundedPdfWriter {
         }
     }
 
+    pub fn new_with_capacity(max_bytes: usize, capacity_hint: usize) -> Self {
+        let cap = capacity_hint.min(max_bytes);
+        let mut bytes = Vec::new();
+        if cap > 0 {
+            let _ = bytes.try_reserve(cap.saturating_add(MUTATION_HEADER_HEADROOM_BYTES));
+        }
+        Self {
+            bytes,
+            max_bytes,
+            reserve_mutation_headroom: true,
+            limit_exceeded: false,
+        }
+    }
+
     /// Reserve the frame once. The payload keeps its own admission limit, while
     /// the complete response must fit in a single WASM buffer.
     pub fn with_prefix_and_capacity(
@@ -58,6 +72,7 @@ impl BoundedPdfWriter {
         }
     }
 
+    #[inline]
     fn reserve(&mut self, additional: usize) -> bool {
         let Some(next) = self.bytes.len().checked_add(additional) else {
             return false;
@@ -66,6 +81,9 @@ impl BoundedPdfWriter {
             return false;
         }
         if self.reserve_mutation_headroom {
+            if next.saturating_add(MUTATION_HEADER_HEADROOM_BYTES) <= self.bytes.capacity() {
+                return true;
+            }
             return additional
                 .checked_add(MUTATION_HEADER_HEADROOM_BYTES)
                 .is_some_and(|reserve| self.bytes.try_reserve(reserve).is_ok());
@@ -83,6 +101,7 @@ impl BoundedPdfWriter {
 }
 
 impl Write for BoundedPdfWriter {
+    #[inline]
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         if self.limit_exceeded || !self.reserve(buffer.len()) {
             self.limit_exceeded = true;
@@ -92,6 +111,12 @@ impl Write for BoundedPdfWriter {
         Ok(buffer.len())
     }
 
+    #[inline]
+    fn write_all(&mut self, buffer: &[u8]) -> std::io::Result<()> {
+        self.write(buffer).map(|_| ())
+    }
+
+    #[inline]
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }

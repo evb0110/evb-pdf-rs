@@ -506,36 +506,321 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
         Ok((root_pages_id, page_count))
     }
 
+    /// Resolves `node_id` in place (recovering unambiguous omitted `/Type` just
+    /// like `load_page_tree_node`) without cloning the node dictionary or any
+    /// `/Kids` array.
+    fn inspect_page_tree_node_in_place(
+        &mut self,
+        node_id: ObjectId,
+    ) -> Result<(ObjectId, PageTreeNodeKind)> {
+        let mut current_id = node_id;
+        let mut alias_hops: Option<HashSet<ObjectId>> = None;
+        for hop in 0..PDF_REFERENCE_LIMIT {
+            if hop > 0 {
+                let hops = alias_hops.get_or_insert_with(|| {
+                    let mut set = HashSet::with_capacity(4);
+                    set.insert(node_id);
+                    set
+                });
+                if !hops.insert(current_id) {
+                    return Err("PDF page tree contains a reference cycle".into());
+                }
+            }
+            self.ensure_object(current_id)?;
+            match self.document.objects.get_mut(&current_id) {
+                Some(Object::Reference(next_id)) => current_id = *next_id,
+                Some(Object::Dictionary(dict)) => {
+                    if matches!(dict.get(b"Type"), Err(_) | Ok(Object::Null)) {
+                        match (dict.has(b"Kids"), dict.has(b"Count")) {
+                            (true, true) => dict.set("Type", "Pages"),
+                            (false, false)
+                                if dict.has(b"Parent")
+                                    && (dict.has(b"Contents")
+                                        || dict.has(b"MediaBox")
+                                        || dict.has(b"Resources")
+                                        || dict.has(b"Annots")) =>
+                            {
+                                dict.set("Type", "Page");
+                            }
+                            _ => {}
+                        }
+                    }
+                    let kind = page_tree_node_kind(dict)?;
+                    return Ok((current_id, kind));
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "PDF object {}R{} is not a dictionary",
+                        current_id.0, current_id.1
+                    )
+                    .into())
+                }
+                None => {
+                    return Err(
+                        format!("Object {}R{} was not found", current_id.0, current_id.1).into(),
+                    )
+                }
+            }
+        }
+        Err("PDF reference chain exceeded the dereference limit".into())
+    }
+
+    /// Loads an uncached `/Pages` node once and inserts its compact
+    /// `CachedPagesNode` (plus `/Kids`-stripped inherited dict) into `cache`.
+    fn load_and_cache_pages_node(
+        &mut self,
+        node_id: ObjectId,
+        cache: &session::SharedPageTreeCache,
+    ) -> Option<session::CachedPagesNode> {
+        let (resolved_id, kind) = self.inspect_page_tree_node_in_place(node_id).ok()?;
+        if kind != PageTreeNodeKind::Pages {
+            return None;
+        }
+        // Resolve indirect `/Count` and `/Kids` if referenced indirectly.
+        let (count_ref, kids_ref) = match self.document.objects.get(&resolved_id) {
+            Some(Object::Dictionary(dict)) => (
+                dict.get(b"Count").ok().and_then(|o| o.as_reference().ok()),
+                dict.get(b"Kids").ok().and_then(|o| o.as_reference().ok()),
+            ),
+            _ => return None,
+        };
+        if let Some(cid) = count_ref {
+            self.resolve_object_id(cid).ok()?;
+        }
+        if let Some(kid_arr_id) = kids_ref {
+            self.resolve_object_id(kid_arr_id).ok()?;
+        }
+        let (declared_count, kids) = {
+            let Some(Object::Dictionary(dict)) = self.document.objects.get(&resolved_id) else {
+                return None;
+            };
+            let count_obj = self.document.resolved(dict.get(b"Count").ok()?).ok()?;
+            let count_i64 = count_obj.as_i64().ok()?;
+            if count_i64 < 0 {
+                return None;
+            }
+            let declared_count = u64::try_from(count_i64).ok()?;
+            let Object::Array(items) = self.document.resolved(dict.get(b"Kids").ok()?).ok()? else {
+                return None;
+            };
+            let mut kids = Vec::with_capacity(items.len());
+            for item in items {
+                let Object::Reference(kid_id) = item else {
+                    return None;
+                };
+                kids.push(*kid_id);
+            }
+            (declared_count, kids)
+        };
+        Some(cache.borrow_mut().record_pages_node(
+            node_id,
+            resolved_id,
+            declared_count,
+            kids,
+            &self.document,
+        ))
+    }
+
+    /// Resolves `page_number` using the compact `PageTreeCache` without cloning
+    /// `/Kids` arrays. Returns `None` on any unusual or corrupt tree condition
+    /// so the caller falls back to the full uncached verification path.
+    fn try_resolve_viewer_page_branch_cached(
+        &mut self,
+        page_number: u32,
+        cache: &session::SharedPageTreeCache,
+    ) -> Option<Result<(ObjectId, Vec<ObjectId>)>> {
+        let (_root_id, root_pages_id, page_count) = cache.borrow().root_info?;
+        if page_number == 0 || page_number > page_count {
+            return Some(Err(format!(
+                "Page {page_number} is outside the document page range 1-{page_count}"
+            )
+            .into()));
+        }
+
+        let mut ancestors = Vec::with_capacity(4);
+        let mut resolved_ancestors = Vec::with_capacity(4);
+        let mut node_id = root_pages_id;
+        let mut target_index = u64::from(page_number - 1);
+        let mut depth = 0usize;
+
+        let leaf_page_id = loop {
+            if depth >= PAGE_TREE_DEPTH_LIMIT || ancestors.contains(&node_id) {
+                return None;
+            }
+            let cached_opt = cache.borrow().pages_nodes.get(&node_id).cloned();
+            let cached_node = match cached_opt {
+                Some(node) => node,
+                None => self.load_and_cache_pages_node(node_id, cache)?,
+            };
+            if resolved_ancestors.contains(&cached_node.resolved_id) {
+                return None;
+            }
+            if target_index >= cached_node.declared_count {
+                return None;
+            }
+            ancestors.push(node_id);
+            resolved_ancestors.push(cached_node.resolved_id);
+
+            if cached_node.count_matches_kids {
+                let kid_index = usize::try_from(target_index).ok()?;
+                let kid_id = *cached_node.kids.get(kid_index)?;
+                if ancestors.contains(&kid_id) {
+                    return None;
+                }
+                let (resolved_kid_id, kind) = self.inspect_page_tree_node_in_place(kid_id).ok()?;
+                if resolved_ancestors.contains(&resolved_kid_id) {
+                    return None;
+                }
+                match kind {
+                    PageTreeNodeKind::Page => break kid_id,
+                    PageTreeNodeKind::Pages => {
+                        let child_opt = cache.borrow().pages_nodes.get(&kid_id).cloned();
+                        let child_node = match child_opt {
+                            Some(n) => n,
+                            None => self.load_and_cache_pages_node(kid_id, cache)?,
+                        };
+                        if child_node.declared_count == 1 {
+                            node_id = kid_id;
+                            target_index = 0;
+                            depth += 1;
+                            continue;
+                        }
+                        return None;
+                    }
+                }
+            }
+
+            // Nested `/Pages` node: walk kids using lazily cached child counts.
+            let mut skipped = 0u64;
+            let mut chosen: Option<(ObjectId, u64, bool)> = None;
+            let kid_len = cached_node.kids.len();
+            for (kid_index, &kid_id) in cached_node.kids.iter().enumerate() {
+                if ancestors.contains(&kid_id) {
+                    return None;
+                }
+                let known_count = cache
+                    .borrow()
+                    .nested_kid_counts
+                    .get(&node_id)
+                    .and_then(|counts| counts.get(kid_index))
+                    .copied()
+                    .flatten();
+                let (kid_count, known_leaf) = if let Some(c) = known_count {
+                    (c, false)
+                } else {
+                    let (resolved_kid_id, kind) =
+                        self.inspect_page_tree_node_in_place(kid_id).ok()?;
+                    if resolved_ancestors.contains(&resolved_kid_id) {
+                        return None;
+                    }
+                    match kind {
+                        PageTreeNodeKind::Page => {
+                            if let Some(counts) =
+                                cache.borrow_mut().nested_kid_counts.get_mut(&node_id)
+                            {
+                                if let Some(slot) = counts.get_mut(kid_index) {
+                                    *slot = Some(1);
+                                }
+                            }
+                            (1, true)
+                        }
+                        PageTreeNodeKind::Pages => {
+                            let child_node = self.load_and_cache_pages_node(kid_id, cache)?;
+                            let c = child_node.declared_count;
+                            if let Some(counts) =
+                                cache.borrow_mut().nested_kid_counts.get_mut(&node_id)
+                            {
+                                if let Some(slot) = counts.get_mut(kid_index) {
+                                    *slot = Some(c);
+                                }
+                            }
+                            (c, false)
+                        }
+                    }
+                };
+                let end = skipped.checked_add(kid_count)?;
+                if end > cached_node.declared_count
+                    || (kid_index + 1 == kid_len && end != cached_node.declared_count)
+                {
+                    return None;
+                }
+                if target_index < end {
+                    chosen = Some((kid_id, target_index - skipped, known_leaf));
+                    break;
+                }
+                skipped = end;
+            }
+            let (kid_id, sub_index, known_leaf) = chosen?;
+            if known_leaf {
+                if sub_index != 0 {
+                    return None;
+                }
+                break kid_id;
+            }
+            // Check whether `kid_id` is a leaf `/Page` or nested `/Pages`.
+            if cache.borrow().pages_nodes.contains_key(&kid_id) {
+                node_id = kid_id;
+                target_index = sub_index;
+                depth += 1;
+                continue;
+            }
+            let (resolved_kid_id, kind) = self.inspect_page_tree_node_in_place(kid_id).ok()?;
+            if resolved_ancestors.contains(&resolved_kid_id) {
+                return None;
+            }
+            match kind {
+                PageTreeNodeKind::Page => {
+                    if sub_index != 0 {
+                        return None;
+                    }
+                    break kid_id;
+                }
+                PageTreeNodeKind::Pages => {
+                    node_id = kid_id;
+                    target_index = sub_index;
+                    depth += 1;
+                }
+            }
+        };
+
+        {
+            let mut guard = cache.borrow_mut();
+            guard.seed_branch_objects(&mut self.document, &ancestors, leaf_page_id);
+            guard.record_branch_only(page_number, leaf_page_id, &ancestors);
+        }
+        if let Ok(root_id) = self
+            .document
+            .trailer
+            .get(b"Root")
+            .and_then(Object::as_reference)
+        {
+            if let Err(err) = self.ensure_object(root_id) {
+                return Some(Err(err));
+            }
+        }
+        for &ancestor_id in &ancestors {
+            if let Err(err) = self.ensure_object(ancestor_id) {
+                return Some(Err(err));
+            }
+        }
+        if let Err(err) = self.ensure_object(leaf_page_id) {
+            return Some(Err(err));
+        }
+        Some(Ok((leaf_page_id, ancestors)))
+    }
+
     pub fn load_verified_viewer_page_branch(
         &mut self,
         page_number: u32,
         cache: &session::SharedPageTreeCache,
     ) -> Result<(ObjectId, Vec<ObjectId>)> {
-        if let Some((cached_page_id, cached_ancestors)) = cache.borrow().get_branch(page_number) {
-            {
-                let guard = cache.borrow();
-                if let Ok(root_id) = self
-                    .document
-                    .trailer
-                    .get(b"Root")
-                    .and_then(Object::as_reference)
-                {
-                    if let Some(root_obj) = guard.tree_objects.get(&root_id) {
-                        self.document
-                            .objects
-                            .entry(root_id)
-                            .or_insert_with(|| root_obj.clone());
-                    }
-                }
-                for &ancestor_id in &cached_ancestors {
-                    if let Some(obj) = guard.tree_objects.get(&ancestor_id) {
-                        self.document
-                            .objects
-                            .entry(ancestor_id)
-                            .or_insert_with(|| obj.clone());
-                    }
-                }
-            }
+        let cached_branch = cache.borrow().get_branch(page_number);
+        if let Some((cached_page_id, cached_ancestors)) = cached_branch {
+            cache.borrow().seed_branch_objects(
+                &mut self.document,
+                &cached_ancestors,
+                cached_page_id,
+            );
             if let Ok(root_id) = self
                 .document
                 .trailer
@@ -551,10 +836,14 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
             return Ok((cached_page_id, cached_ancestors));
         }
 
-        cache.borrow().seed_tree_objects(&mut self.document);
+        if let Some(result) = self.try_resolve_viewer_page_branch_cached(page_number, cache) {
+            return result;
+        }
+
         let (sparse_page_id, raw_ancestors) = self.load_viewer_page_branch(page_number)?;
         let resolver = PageTreeResolver::new(&self.document)?;
-        check_page_count_ceiling(resolver.page_count() as usize)?;
+        let page_count = resolver.page_count();
+        check_page_count_ceiling(page_count as usize)?;
         let verified_page_id = resolver.page_id(&self.document, page_number)?;
         if verified_page_id != sparse_page_id {
             return Err(page_tree_damaged(
@@ -569,6 +858,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
             page_number,
             verified_page_id,
             &raw_ancestors,
+            page_count,
             &self.document,
         );
         Ok((verified_page_id, raw_ancestors))
