@@ -184,7 +184,8 @@ fn scan_tiles_reuse_one_decode_and_one_resample_per_zoom() {
     let mut slice = SinglePageSlice::open(pdf.clone()).unwrap();
 
     // Downscaled: 960 px drawn into 139 px, so hayro resamples before drawing.
-    // The first tile decodes and draws the pixmap; the rest reuse the pixmap,
+    // The first tile decodes 1-bit Flate directly into a compact packed bitmap
+    // (8x smaller than Luma8) and draws the pixmap; the rest reuse the pixmap
     // while keeping the decoded pixels warm within the budget for later zooms.
     assert_tiles_match_stock(
         &mut slice,
@@ -194,9 +195,10 @@ fn scan_tiles_reuse_one_decode_and_one_resample_per_zoom() {
         (3, 3),
         TileBackground::OpaqueWhite,
     );
+    let packed_bytes = width.div_ceil(8) * height;
     assert_eq!(
         slice.image_cache_stats(),
-        (width * height + 139 * 185 * 4, 1, 1)
+        (packed_bytes + 139 * 185 * 4, 1, 1)
     );
 
     // Another zoom reuses the retained decoded pixels without re-decoding.
@@ -210,7 +212,7 @@ fn scan_tiles_reuse_one_decode_and_one_resample_per_zoom() {
     );
     assert_eq!(
         slice.image_cache_stats(),
-        (width * height + (139 * 185 + width * height) * 4, 1, 2)
+        (packed_bytes + (139 * 185 + width * height) * 4, 1, 2)
     );
 }
 
@@ -525,14 +527,16 @@ fn stencil_mask_tiles_reuse_cached_pixmap_and_match_stock_with_invisible_ocr() {
 
 #[test]
 fn decoded_retention_respects_tight_budget_and_releases_on_close() {
-    let (width, height) = (240, 320);
-    let bitmap = bilevel_text_bitmap(width, height);
-    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&bitmap, 6);
+    let (width, height) = (240usize, 320usize);
+    let gray: Vec<u8> = (0..width * height)
+        .map(|i| ((i * 37 + (i / width) * 13) & 0xFF) as u8)
+        .collect();
+    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&gray, 6);
     let media = (120.0, 160.0);
     let pdf = page_pdf(
         vec![stream(
             &format!(
-                "/Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode"
+                "/Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"
             ),
             &compressed,
         )],
@@ -559,6 +563,21 @@ fn decoded_retention_respects_tight_budget_and_releases_on_close() {
         "retained bytes {bytes} exceeded tight budget"
     );
     assert_eq!((decoded, drawn), (0, 1));
+
+    // A single-tile whole-page fit render under the same tight budget retains
+    // `decoded` rather than evicting it for a fit-page `drawn` pixmap, so a
+    // subsequent zoom reuses `decoded` without re-decoding.
+    let mut fit_slice = SinglePageSlice::open(pdf.clone()).unwrap();
+    fit_slice.set_image_budget(100_000);
+    let fit_matrix = [1.0, 0.0, 0.0, -1.0, 0.0, 160.0];
+    let ours_fit = fit_slice
+        .render_tile(120, 160, TileBackground::OpaqueWhite, fit_matrix)
+        .unwrap();
+    let stock_fit = stock_render(&pdf, 120, 160, TileBackground::OpaqueWhite, fit_matrix);
+    assert_eq!(ours_fit, stock_fit);
+    let (fit_bytes, fit_decoded, fit_drawn) = fit_slice.image_cache_stats();
+    assert!(fit_bytes <= 100_000);
+    assert_eq!((fit_decoded, fit_drawn), (1, 0));
 
     // TileSession::close drops the slice and frees all retained state cleanly
     // across repeated open/render/close cycles (G09 invariant).
@@ -624,4 +643,148 @@ fn jpx_nearby_scales_share_single_decoded_entry_and_match_stock() {
     // 0.25 matches the 32x32 skip=2 decode 1:1 and renders directly from
     // `decoded` without an intermediate `drawn` pixmap; 0.24 and 0.23 downscale.
     assert_eq!(drawn, 2);
+}
+
+#[test]
+fn direct_blit_matches_stock_for_margined_rot90_stencil_overwritten_ocr_and_roi() {
+    let (width, height) = (320usize, 400usize);
+    let rgb: Vec<u8> = (0..width * height * 3)
+        .map(|i| ((i * 29 + (i / (width * 3)) * 17) & 0xFF) as u8)
+        .collect();
+    let rgb_flate = miniz_oxide::deflate::compress_to_vec_zlib(&rgb, 4);
+
+    // 1. Margined opaque RGB scan on white background.
+    let media = (200.0, 260.0);
+    let margined_pdf = page_pdf(
+        vec![stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode"
+            ),
+            &rgb_flate,
+        )],
+        media,
+        "/XObject << /Im 1 0 R >>",
+        "q 164 0 0 224 18 18 cm /Im Do Q",
+    );
+    let mut slice = SinglePageSlice::open(margined_pdf.clone()).unwrap();
+    for zoom in [0.75, 1.8, 3.2] {
+        assert_tiles_match_stock(
+            &mut slice,
+            &margined_pdf,
+            media,
+            zoom,
+            (2, 2),
+            TileBackground::OpaqueWhite,
+        );
+    }
+
+    // 2. Visible `0 Tr` OCR text drawn before a full-page opaque scan plus an
+    // off-tile footer after the scan.
+    let ocr_pdf = page_pdf(
+        vec![
+            stream(
+                &format!(
+                    "/Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode"
+                ),
+                &rgb_flate,
+            ),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ],
+        media,
+        "/XObject << /Im 1 0 R >> /Font << /F0 2 0 R >>",
+        "0 0 0 rg BT /F0 10 Tf 0 Tr 12 120 Td (OCR text overwritten by scan) Tj ET \
+         q 200 0 0 260 0 0 cm /Im Do Q \
+         BT /F0 8 Tf 0 Tr 10 4 Td (Bottom footer) Tj ET",
+    );
+    let mut ocr_slice = SinglePageSlice::open(ocr_pdf.clone()).unwrap();
+    for zoom in [0.7, 2.4] {
+        assert_tiles_match_stock(
+            &mut ocr_slice,
+            &ocr_pdf,
+            media,
+            zoom,
+            (3, 3),
+            TileBackground::OpaqueWhite,
+        );
+    }
+
+    // 3. Solid-color 1-bit Flate stencil directly over OpaqueWhite.
+    let bitmap = bilevel_text_bitmap(width, height);
+    let stencil_flate = miniz_oxide::deflate::compress_to_vec_zlib(&bitmap, 4);
+    let stencil_pdf = page_pdf(
+        vec![stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {width} /Height {height} /ImageMask true /BitsPerComponent 1 /Filter /FlateDecode"
+            ),
+            &stencil_flate,
+        )],
+        media,
+        "/XObject << /Im 1 0 R >>",
+        "0.12 0.24 0.36 rg q 200 0 0 260 0 0 cm /Im Do Q",
+    );
+    let mut stencil_slice = SinglePageSlice::open(stencil_pdf.clone()).unwrap();
+    for zoom in [0.65, 2.2] {
+        assert_tiles_match_stock(
+            &mut stencil_slice,
+            &stencil_pdf,
+            media,
+            zoom,
+            (2, 2),
+            TileBackground::OpaqueWhite,
+        );
+    }
+
+    // 4. 90-degree rotated scan (exercises blit_direct_nn_rot90).
+    let mut rot_slice = SinglePageSlice::open(ocr_pdf.clone()).unwrap();
+    for matrix in [
+        [0.0, 1.3, 1.3, 0.0, 0.0, 0.0],
+        [0.0, -1.3, -1.3, 0.0, 338.0, 260.0],
+        [0.0, 2.5, 2.5, 0.0, -120.0, -90.0],
+    ] {
+        let ours = rot_slice
+            .render_tile(200, 200, TileBackground::OpaqueWhite, matrix)
+            .unwrap();
+        let stock = stock_render(&ocr_pdf, 200, 200, TileBackground::OpaqueWhite, matrix);
+        assert_eq!(ours, stock, "rot90 matrix {matrix:?} diverged from stock");
+    }
+
+    // 5. Cropped `!plan.whole` ROI (> 16 MiB virtual downscale) preserves exact
+    // uncropped `f32` stepping parity even on wide tiles crossing x >= 958.
+    let (lw, lh) = (2480usize, 3508usize);
+    let mut luma = vec![235u8; lw * lh];
+    for y in 0..lh {
+        if (y % 40) < 16 {
+            let row = &mut luma[y * lw..(y + 1) * lw];
+            for (x, px) in row.iter_mut().enumerate() {
+                if (x % 23) < 9 {
+                    *px = 55;
+                }
+            }
+        }
+    }
+    let luma_flate = miniz_oxide::deflate::compress_to_vec_zlib(&luma, 1);
+    let large_pdf = page_pdf(
+        vec![stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {lw} /Height {lh} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"
+            ),
+            &luma_flate,
+        )],
+        (595.0, 842.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 595 0 0 842 0 0 cm /Im Do Q",
+    );
+    let mut large_slice = SinglePageSlice::open(large_pdf.clone()).unwrap();
+    let z2: f64 = (1400.0 / 842.0) * 2.5;
+    let cx = ((595.0 * z2 - 1024.0) * 0.5).floor();
+    let cy = ((842.0 * z2 - 1024.0) * 0.5).floor();
+    let m = [z2, 0.0, 0.0, -z2, -cx, 842.0 * z2 - cy];
+    let ours = large_slice
+        .render_tile(1024, 1024, TileBackground::OpaqueWhite, m)
+        .unwrap();
+    let stock = stock_render(&large_pdf, 1024, 1024, TileBackground::OpaqueWhite, m);
+    assert_eq!(
+        ours, stock,
+        "cropped !plan.whole ROI tile diverged from stock"
+    );
 }

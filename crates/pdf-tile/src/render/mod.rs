@@ -41,7 +41,7 @@ mod tiling;
 
 pub(crate) use direct::{render_tile_into, TileRenderOutput};
 
-type OutlineCache = FxHashMap<(u128, u32), Option<Rc<BezPath>>>;
+type OutlineCache = FxHashMap<(u128, u32), glyph::OutlineCacheEntry>;
 
 pub(crate) struct GlobalState {
     level: Level,
@@ -49,6 +49,8 @@ pub(crate) struct GlobalState {
     glyph_cache: Rc<RefCell<GlyphCache>>,
     // EVB: decoded and drawn images shared by every render of the slice.
     image_cache: Rc<RefCell<ImageCache>>,
+    // EVB: bounded 1D Hermite weight table cache shared across pan tiles.
+    hermite_cache: Rc<RefCell<resample::HermiteWeightsCache>>,
     hinting_cache: HintingCache,
     scaler: Scaler,
     force_image_interpolation: bool,
@@ -64,6 +66,7 @@ impl GlobalState {
             outline_cache: cache.outline_cache.clone(),
             glyph_cache: cache.glyph_cache.clone(),
             image_cache: cache.image_cache.clone(),
+            hermite_cache: cache.hermite_cache.clone(),
             hinting_cache: cache.hinting_cache.clone(),
             scaler: Scaler::new(image::RESAMPLING_FUNCTION),
             force_image_interpolation: settings.force_image_interpolation,
@@ -181,6 +184,7 @@ pub(crate) struct RenderCache<'a> {
     pub(crate) glyph_cache: Rc<RefCell<GlyphCache>>,
     pub(crate) hinting_cache: HintingCache,
     pub(crate) image_cache: Rc<RefCell<ImageCache>>,
+    pub(crate) hermite_cache: Rc<RefCell<resample::HermiteWeightsCache>>,
 }
 
 impl<'a> RenderCache<'a> {
@@ -193,6 +197,7 @@ impl<'a> RenderCache<'a> {
             glyph_cache: Rc::new(RefCell::new(GlyphCache::default())),
             hinting_cache: HintingCache::new(),
             image_cache: Rc::new(RefCell::new(ImageCache::new(page_sets_transfer_functions))),
+            hermite_cache: Rc::new(RefCell::new(resample::HermiteWeightsCache::default())),
         }
     }
 
@@ -203,6 +208,7 @@ impl<'a> RenderCache<'a> {
     pub(crate) fn clear_scale_caches(&mut self) {
         self.outline_cache.borrow_mut().clear();
         self.glyph_cache.borrow_mut().clear();
+        self.hermite_cache.borrow_mut().clear();
         self.hinting_cache = HintingCache::new();
     }
 }

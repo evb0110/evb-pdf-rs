@@ -1,14 +1,17 @@
 //! EVB: direct single-image tile blitter that bypasses `vello_cpu` for opaque
-//! axis-aligned raster scans (including scans with invisible OCR text).
+//! axis-aligned raster scans (including scans with invisible OCR text, white
+//! margins, 90°/180°/270° orthogonal rotations, single solid-color stencils on
+//! white, and opaque full-tile scans painted over hidden OCR text or backdrops).
 //!
-//! When a page tile draws at most one opaque axis-aligned nearest-neighbor
-//! raster image covering the tile (or clipped only by the page's axis-aligned
-//! crop box on an opaque white backdrop), this module avoids allocating or
-//! running `vello_cpu::RenderContext` and its intermediate `Pixmap`, sampling
-//! directly into the returned RGBA8 tile with `vello_cpu::PlainNNImagePainter`
-//! bit-exact coordinate arithmetic. Any second draw, visible glyph, vector
-//! path, clip, soft mask, or non-trivial transparency group lazily materializes
-//! the deferred state into `vello_cpu` with zero visual change.
+//! When a page tile draws at most one eligible nearest-neighbor raster or
+//! solid-color stencil image (or an opaque full-tile raster overwrites earlier
+//! unclipped draws), this module avoids allocating or running
+//! `vello_cpu::RenderContext` and its intermediate `Pixmap`, sampling directly
+//! into the returned RGBA8 tile with `vello_cpu::PlainNNImagePainter` /
+//! `NNImagePainter` bit-exact coordinate arithmetic. Any subsequent visible
+//! draw, glyph overlapping the tile, vector path, clip, soft mask, or
+//! non-trivial transparency group lazily materializes the deferred state into
+//! `vello_cpu` with zero visual change.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -19,20 +22,25 @@ use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::util::{x_y_advances, RectExt};
 use hayro_interpret::{
     interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, ImageData,
-    ImageDrawProps, InterpreterSettings, SoftMask,
+    ImageDrawProps, InterpreterSettings, Paint, SoftMask,
 };
 use kurbo::{Affine, BezPath, Point, Rect};
 use rustc_hash::FxHashMap;
-use vello_cpu::peniko::ImageQuality;
+use vello_cpu::peniko::{Fill, ImageQuality};
 use vello_cpu::{Mask, PixelMetadata, Pixmap, RenderContext};
 
+use super::glyph::outline_fill_run_misses_target;
 use super::image::{
-    decode_raster_for_cache, div_255, expand_luma_row, expand_packed_to_luma, expand_rgb_row,
-    plan_image_at, plan_packed_at, release_decoded_if_needed, resize_planes_with,
-    visible_image_region_for, ImagePlan, ImagePlanes, Planes, RenderImageData,
+    decode_raster_for_cache, decode_stencil_for_cache, div_255, expand_luma_row,
+    expand_packed_to_luma, expand_rgb_row, plan_image_at, plan_packed_at,
+    release_decoded_if_needed, resize_planes_with, visible_image_region_for, ImagePlan,
+    ImagePlanes, Planes, RenderImageData, SolidColorImage,
 };
-use super::image_cache::{DecodedRaster, DrawnImage, DrawnKey};
-use super::resample::resample_packed_bilevel_hermite_region;
+use super::image_cache::{DecodedRaster, DecodedStencil, DrawnImage, DrawnKey};
+use super::resample::{
+    resample_luma_hermite_region, resample_packed_bilevel_hermite_region,
+    resample_rgb_hermite_region,
+};
 use super::{convert_blend_mode, GlobalState, RenderCache, RenderSettings, Renderer};
 use crate::TileBackground;
 
@@ -45,7 +53,12 @@ pub(crate) enum TileRenderOutput {
 
 enum DirectSource {
     Pixmap(Arc<Pixmap>),
+    StencilPixmap(Arc<Pixmap>),
     Decoded(Rc<DecodedRaster>),
+    DecodedStencil {
+        decoded: Rc<DecodedStencil>,
+        color: [u8; 3],
+    },
     OwnedLuma {
         data: Vec<u8>,
         width: u32,
@@ -56,12 +69,20 @@ enum DirectSource {
         width: u32,
         height: u32,
     },
+    OwnedStencilLuma {
+        data: Vec<u8>,
+        width: u32,
+        height: u32,
+        color: [u8; 3],
+    },
 }
 
 impl DirectSource {
     fn dimensions(&self) -> (u32, u32) {
         match self {
-            Self::Pixmap(p) => (u32::from(p.width()), u32::from(p.height())),
+            Self::Pixmap(p) | Self::StencilPixmap(p) => {
+                (u32::from(p.width()), u32::from(p.height()))
+            }
             Self::Decoded(d) => match &**d {
                 DecodedRaster::PackedGray(p) => (p.width, p.height),
                 DecodedRaster::Standard { image, .. } => match image {
@@ -69,46 +90,110 @@ impl DirectSource {
                     ImageData::Luma(l) => (l.width, l.height),
                 },
             },
-            Self::OwnedLuma { width, height, .. } | Self::OwnedRgb { width, height, .. } => {
-                (*width, *height)
-            }
+            Self::DecodedStencil { decoded, .. } => (decoded.width(), decoded.height()),
+            Self::OwnedLuma { width, height, .. }
+            | Self::OwnedRgb { width, height, .. }
+            | Self::OwnedStencilLuma { width, height, .. } => (*width, *height),
         }
     }
 
-    /// Materialize into an `Arc<Pixmap>` if a subsequent draw forces `vello_cpu`.
-    fn into_pixmap(self, level: Level) -> Arc<Pixmap> {
+    fn is_stencil(&self) -> bool {
+        matches!(
+            self,
+            Self::StencilPixmap(_) | Self::DecodedStencil { .. } | Self::OwnedStencilLuma { .. }
+        )
+    }
+
+    /// Materialize into an `Arc<Pixmap>` (and optional crop translation when a
+    /// huge unscaled decoded source exceeds `MAX_WHOLE_PIXMAP_BYTES`) if a
+    /// subsequent draw forces `vello_cpu`.
+    fn into_pixmap_for_vello(
+        self,
+        global: &GlobalState,
+        target_w: u16,
+        target_h: u16,
+        transform: Affine,
+    ) -> Option<(Arc<Pixmap>, Affine)> {
+        let level = global.level;
         match self {
-            Self::Pixmap(p) => p,
+            Self::Pixmap(p) | Self::StencilPixmap(p) => Some((p, transform)),
             Self::Decoded(d) => {
-                let (w, h, rgba) = match &*d {
-                    DecodedRaster::PackedGray(p) => (
-                        p.width,
-                        p.height,
-                        p.expand_rgba_region(0, 0, p.width, p.height, None),
-                    ),
+                let (w, h) = match &*d {
+                    DecodedRaster::PackedGray(p) => (p.width, p.height),
                     DecodedRaster::Standard { image, .. } => match image {
-                        ImageData::Rgb(r) => (
-                            r.width,
-                            r.height,
-                            ImagePlanes::Rgb(&r.data)
-                                .expand(level, r.width, 0, 0, r.width, r.height),
-                        ),
-                        ImageData::Luma(l) => (
-                            l.width,
-                            l.height,
-                            ImagePlanes::Luma(&l.data)
-                                .expand(level, l.width, 0, 0, l.width, l.height),
-                        ),
+                        ImageData::Rgb(r) => (r.width, r.height),
+                        ImageData::Luma(l) => (l.width, l.height),
                     },
                 };
-                Arc::new(Pixmap::from_parts(
-                    rgba,
-                    w as u16,
-                    h as u16,
-                    PixelMetadata {
-                        may_have_transparency: false,
-                        ..Default::default()
+                let full_bytes = (w as usize + 4) * (h as usize + 4) * 4;
+                let whole = global.image_cache.borrow().fits(full_bytes);
+                let (x0, y0, x1, y1) = if whole {
+                    (0, 0, w, h)
+                } else {
+                    visible_image_region_for(target_w, target_h, transform, w, h)?
+                };
+                let (pw, ph) = (x1 - x0, y1 - y0);
+                let rgba = match &*d {
+                    DecodedRaster::PackedGray(p) => p.expand_rgba_region(x0, y0, x1, y1, None),
+                    DecodedRaster::Standard { image, .. } => match image {
+                        ImageData::Rgb(r) => {
+                            ImagePlanes::Rgb(&r.data).expand(level, r.width, x0, y0, x1, y1)
+                        }
+                        ImageData::Luma(l) => {
+                            ImagePlanes::Luma(&l.data).expand(level, l.width, x0, y0, x1, y1)
+                        }
                     },
+                };
+                let final_transform = if whole {
+                    transform
+                } else {
+                    transform * Affine::translate((f64::from(x0), f64::from(y0)))
+                };
+                Some((
+                    Arc::new(Pixmap::from_parts(
+                        rgba,
+                        pw as u16,
+                        ph as u16,
+                        PixelMetadata {
+                            may_have_transparency: false,
+                            ..Default::default()
+                        },
+                    )),
+                    final_transform,
+                ))
+            }
+            Self::DecodedStencil { decoded, color } => {
+                let (w, h) = (decoded.width(), decoded.height());
+                let full_bytes = (w as usize + 4) * (h as usize + 4) * 4;
+                let whole = global.image_cache.borrow().fits(full_bytes);
+                let (x0, y0, x1, y1) = if whole {
+                    (0, 0, w, h)
+                } else {
+                    visible_image_region_for(target_w, target_h, transform, w, h)?
+                };
+                let (pw, ph) = (x1 - x0, y1 - y0);
+                let rgba = match &*decoded {
+                    DecodedStencil::Packed(p) => p.expand_rgba_region(x0, y0, x1, y1, Some(color)),
+                    DecodedStencil::Luma(l) => {
+                        ImagePlanes::SolidAlpha(color, &l.data).expand(level, w, x0, y0, x1, y1)
+                    }
+                };
+                let final_transform = if whole {
+                    transform
+                } else {
+                    transform * Affine::translate((f64::from(x0), f64::from(y0)))
+                };
+                Some((
+                    Arc::new(Pixmap::from_parts(
+                        rgba,
+                        pw as u16,
+                        ph as u16,
+                        PixelMetadata {
+                            may_have_transparency: true,
+                            ..Default::default()
+                        },
+                    )),
+                    final_transform,
                 ))
             }
             Self::OwnedLuma {
@@ -117,14 +202,17 @@ impl DirectSource {
                 height,
             } => {
                 let rgba = ImagePlanes::Luma(&data).expand(level, width, 0, 0, width, height);
-                Arc::new(Pixmap::from_parts(
-                    rgba,
-                    width as u16,
-                    height as u16,
-                    PixelMetadata {
-                        may_have_transparency: false,
-                        ..Default::default()
-                    },
+                Some((
+                    Arc::new(Pixmap::from_parts(
+                        rgba,
+                        width as u16,
+                        height as u16,
+                        PixelMetadata {
+                            may_have_transparency: false,
+                            ..Default::default()
+                        },
+                    )),
+                    transform,
                 ))
             }
             Self::OwnedRgb {
@@ -133,14 +221,38 @@ impl DirectSource {
                 height,
             } => {
                 let rgba = ImagePlanes::Rgb(&data).expand(level, width, 0, 0, width, height);
-                Arc::new(Pixmap::from_parts(
-                    rgba,
-                    width as u16,
-                    height as u16,
-                    PixelMetadata {
-                        may_have_transparency: false,
-                        ..Default::default()
-                    },
+                Some((
+                    Arc::new(Pixmap::from_parts(
+                        rgba,
+                        width as u16,
+                        height as u16,
+                        PixelMetadata {
+                            may_have_transparency: false,
+                            ..Default::default()
+                        },
+                    )),
+                    transform,
+                ))
+            }
+            Self::OwnedStencilLuma {
+                data,
+                width,
+                height,
+                color,
+            } => {
+                let rgba =
+                    ImagePlanes::SolidAlpha(color, &data).expand(level, width, 0, 0, width, height);
+                Some((
+                    Arc::new(Pixmap::from_parts(
+                        rgba,
+                        width as u16,
+                        height as u16,
+                        PixelMetadata {
+                            may_have_transparency: true,
+                            ..Default::default()
+                        },
+                    )),
+                    transform,
                 ))
             }
         }
@@ -150,10 +262,21 @@ impl DirectSource {
 struct CapturedImage {
     source: DirectSource,
     quality: ImageQuality,
-    /// Transform mapping `source` pixel coordinates into device coordinates.
+    /// Transform mapping full (uncropped) logical image coordinates into device
+    /// coordinates, matching `vello_cpu`'s `f32` stepping bit-for-bit even when
+    /// `source` holds a cropped ROI.
     transform: Affine,
-    /// Full image rect in device coordinates (used for strip boundary matching).
+    /// Full (uncropped) logical image dimensions corresponding to `transform`.
+    full_size: (u32, u32),
+    /// Origin `(x0, y0)` of `source` inside `full_size` (`(0, 0)` when uncropped).
+    crop_offset: (u32, u32),
+    /// Full image rect in device coordinates (used for strip boundary matching
+    /// and margin bounds).
     full_img_rect: Rect,
+    /// Whether `full_img_rect` completely covers the effective clip rect.
+    covers_clip: bool,
+    /// Whether the transform is a 90°/270° quarter turn (`a == 0 && d == 0`).
+    rot90: bool,
     /// Number of deferred no-op transparency groups open when captured.
     group_depth: u32,
     /// Optional cache entry to populate if materialized into `vello_cpu`.
@@ -186,6 +309,11 @@ struct TileDevice<'a> {
     /// crop clip cannot be handled directly.
     direct_crop_rect: Option<Rect>,
     direct_allowed: bool,
+    /// Depth of user clip paths/rects pushed while in `DirectState::Vello`.
+    clip_depth: u32,
+    /// Stack of transparency groups pushed while in `DirectState::Vello`:
+    /// `true` = no-op group `(opacity == 1.0, mask == None, Normal)`, `false` = non-trivial.
+    vello_groups: Vec<bool>,
     state: DirectState,
 }
 
@@ -201,9 +329,10 @@ impl<'a> TileDevice<'a> {
         crop_box: Rect,
         clip_crop_box: bool,
     ) -> Self {
-        let [_, b, c, _, _, _] = transform.as_coeffs();
+        let [a, b, c, d, _, _] = transform.as_coeffs();
+        let axis_aligned = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
         let (crop_box_clip, direct_crop_rect, direct_allowed) = if clip_crop_box {
-            let can_direct_crop = background == TileBackground::OpaqueWhite && b == 0.0 && c == 0.0;
+            let can_direct_crop = background == TileBackground::OpaqueWhite && axis_aligned;
             let mapped = can_direct_crop.then(|| {
                 let target = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
                 transform
@@ -231,14 +360,20 @@ impl<'a> TileDevice<'a> {
             crop_box_clip,
             direct_crop_rect,
             direct_allowed,
+            clip_depth: 0,
+            vello_groups: Vec::new(),
             state: DirectState::Clean { noop_groups: 0 },
         }
     }
 
     #[inline]
+    fn target_rect(&self) -> Rect {
+        Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height))
+    }
+
+    #[inline]
     fn misses_target(&self, bbox: Rect) -> bool {
-        let target = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
-        !bbox.overlaps(target)
+        !bbox.overlaps(self.target_rect())
     }
 
     /// Ensure `vello_cpu::RenderContext` is initialized and contains any
@@ -248,6 +383,8 @@ impl<'a> TileDevice<'a> {
             return;
         }
         let prev = std::mem::replace(&mut self.state, DirectState::Vello);
+        self.clip_depth = 0;
+        self.vello_groups.clear();
         let ctx = crate::acquire_context(self.ctx_slot, self.width, self.height);
         ctx.take_current_state();
         ctx.reset_mask();
@@ -269,6 +406,7 @@ impl<'a> TileDevice<'a> {
                         None,
                         None,
                     );
+                    self.vello_groups.push(true);
                 }
             }
             DirectState::Captured {
@@ -285,26 +423,51 @@ impl<'a> TileDevice<'a> {
                         None,
                     );
                 }
-                let pixmap = image.source.into_pixmap(self.global.level);
-                if let Some((key, scale, additional)) = image.pending_drawn_cache {
-                    self.global.image_cache.borrow_mut().insert_drawn(
-                        key,
-                        DrawnImage {
-                            pixmap: pixmap.clone(),
-                            quality: image.quality,
-                            may_have_transparency: false,
-                            scale,
-                            additional,
-                        },
-                    );
+                let is_stencil = image.source.is_stencil();
+                let vello_transform = if image.crop_offset == (0, 0) {
+                    image.transform
+                } else {
+                    image.transform
+                        * Affine::translate((
+                            f64::from(image.crop_offset.0),
+                            f64::from(image.crop_offset.1),
+                        ))
+                };
+                if let Some((pixmap, draw_transform)) = image.source.into_pixmap_for_vello(
+                    self.global,
+                    self.width,
+                    self.height,
+                    vello_transform,
+                ) {
+                    if image.crop_offset == (0, 0) && draw_transform == image.transform {
+                        if let Some((key, scale, additional)) = image.pending_drawn_cache {
+                            self.global.image_cache.borrow_mut().insert_drawn(
+                                key,
+                                DrawnImage {
+                                    pixmap: pixmap.clone(),
+                                    quality: image.quality,
+                                    may_have_transparency: is_stencil,
+                                    scale,
+                                    additional,
+                                },
+                            );
+                        }
+                    }
+                    ctx.reset_mask();
+                    ctx.set_blend_mode(convert_blend_mode(BlendMode::Normal));
+                    ctx.set_paint_transform(Affine::IDENTITY);
+                    ctx.set_aliasing_threshold(Some(1));
+                    let old_rule = *ctx.fill_rule();
+                    if is_stencil {
+                        ctx.set_fill_rule(Fill::NonZero);
+                    }
+                    let mut renderer = Renderer::new(ctx, self.global);
+                    renderer.draw_pixmap(pixmap, image.quality, draw_transform);
+                    if is_stencil {
+                        ctx.set_fill_rule(old_rule);
+                    }
+                    ctx.set_aliasing_threshold(self.global.aliasing_threshold);
                 }
-                ctx.reset_mask();
-                ctx.set_blend_mode(convert_blend_mode(BlendMode::Normal));
-                ctx.set_paint_transform(Affine::IDENTITY);
-                ctx.set_aliasing_threshold(Some(1));
-                let mut renderer = Renderer::new(ctx, self.global);
-                renderer.draw_pixmap(pixmap, image.quality, image.transform);
-                ctx.set_aliasing_threshold(self.global.aliasing_threshold);
 
                 for _ in 0..(image.group_depth - min_groups_since_capture) {
                     ctx.pop_layer();
@@ -318,6 +481,8 @@ impl<'a> TileDevice<'a> {
                         None,
                     );
                 }
+                self.vello_groups
+                    .extend(std::iter::repeat_n(true, noop_groups as usize));
             }
             DirectState::Vello => unreachable!(),
         }
@@ -334,53 +499,98 @@ impl<'a> TileDevice<'a> {
         result
     }
 
-    fn qualifies_direct(
+    /// Returns `Some((covers_clip, rot90))` if an image with `(quality, transform, full_img_rect)`
+    /// can be rendered directly without `vello_cpu`.
+    fn qualify_direct(
         &self,
         quality: ImageQuality,
         transform: Affine,
         full_img_rect: Rect,
-    ) -> bool {
+        require_full_tile: bool,
+        is_stencil: bool,
+    ) -> Option<(bool, bool)> {
         if !self.direct_allowed {
-            return false;
+            return None;
         }
-        let [_, b, c, _, _, _] = transform.as_coeffs();
-        if b != 0.0 || c != 0.0 {
-            return false;
-        }
+        let [a, b, c, d, _, _] = transform.as_coeffs();
+        let rot90 = if b == 0.0 && c == 0.0 {
+            false
+        } else if a == 0.0 && d == 0.0 && b != 0.0 && c != 0.0 && !is_stencil {
+            true
+        } else {
+            return None;
+        };
         if effective_quality(quality, transform) != ImageQuality::Low {
-            return false;
+            return None;
         }
         if !transform.inverse().is_finite() {
-            return false;
+            return None;
         }
-        let target = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
+        if is_stencil {
+            if self.background != TileBackground::OpaqueWhite {
+                return None;
+            }
+            if let Some(crop) = self.direct_crop_rect {
+                // Keep stencil direct-blit strictly exact by avoiding fractional
+                // crop-clip blending on semi-transparent stencil edge pixels.
+                if !rect_has_integer_edges(crop) {
+                    return None;
+                }
+            }
+        }
+        let target = self.target_rect();
         let clip = self.direct_crop_rect.unwrap_or(target);
         // `aliasing_threshold = Some(1)` snaps coverage >= 0.5/255 (~0.002 px)
         // to 255, so a 1e-5 px tolerance handles `f64` matrix round-trip error
         // (e.g. `scale * (1/scale) = 0.9999999999999999`) with 200x margin.
         const EPS: f64 = 1e-5;
-        full_img_rect.x0 <= clip.x0 + EPS
+        let covers_clip = full_img_rect.x0 <= clip.x0 + EPS
             && full_img_rect.y0 <= clip.y0 + EPS
             && full_img_rect.x1 >= clip.x1 - EPS
-            && full_img_rect.y1 >= clip.y1 - EPS
+            && full_img_rect.y1 >= clip.y1 - EPS;
+        if covers_clip {
+            return Some((true, rot90));
+        }
+        if require_full_tile || rot90 {
+            return None;
+        }
+        // Margined image inside the tile: `aliasing_threshold = Some(1)` snaps
+        // every pixel with overlap >= 0.5/255 to opaque (255). Requiring
+        // `img_edges_safe` (0.0 or [0.05..=0.95]) guarantees even corner pixels
+        // have area >= 0.0025 > 0.5/255 so image edges are exact binary bounds.
+        if let Some(crop) = self.direct_crop_rect {
+            if full_img_rect.x0 < crop.x0.ceil()
+                || full_img_rect.y0 < crop.y0.ceil()
+                || full_img_rect.x1 > crop.x1.floor()
+                || full_img_rect.y1 > crop.y1.floor()
+            {
+                return None;
+            }
+        }
+        let vis = full_img_rect.intersect(clip);
+        if vis.is_zero_area() || !img_edges_safe(vis) {
+            return None;
+        }
+        Some((false, false))
     }
 
-    fn handle_raster_while_clean(
+    fn handle_raster_direct(
         &mut self,
         r: hayro_interpret::RasterImage<'_>,
         props: ImageDrawProps<'_>,
         noop_groups: u32,
+        require_full_tile: bool,
     ) {
         let local = Rect::new(0.0, 0.0, f64::from(r.width()), f64::from(r.height()));
         if self.misses_target(props.transform.transform_rect_bbox(local)) {
             return;
         }
-        let [_, b, c, _, _, _] = props.transform.as_coeffs();
+        let [a, b, c, d, _, _] = props.transform.as_coeffs();
+        let axis_aligned = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
         if !self.direct_allowed
             || props.soft_mask.is_some()
             || props.blend_mode != BlendMode::Normal
-            || b != 0.0
-            || c != 0.0
+            || !axis_aligned
         {
             self.with_renderer(|renderer| {
                 renderer.draw_pdf_image(hayro_interpret::Image::Raster(r), props);
@@ -405,26 +615,39 @@ impl<'a> TileDevice<'a> {
                 f64::from(drawn.pixmap.width()),
                 f64::from(drawn.pixmap.height()),
             ));
-            if !drawn.may_have_transparency
-                && self.qualifies_direct(drawn.quality, final_transform, full_img_rect)
-            {
-                self.state = DirectState::Captured {
-                    noop_groups,
-                    min_groups_since_capture: noop_groups,
-                    image: Box::new(CapturedImage {
-                        source: DirectSource::Pixmap(drawn.pixmap.clone()),
-                        quality: drawn.quality,
-                        transform: final_transform,
-                        full_img_rect,
-                        group_depth: noop_groups,
-                        pending_drawn_cache: None,
-                    }),
-                };
-            } else {
-                self.with_renderer(|renderer| {
-                    renderer.draw_cached_drawn_raster(&props, &drawn);
-                });
+            if !drawn.may_have_transparency {
+                if let Some((covers_clip, rot90)) = self.qualify_direct(
+                    drawn.quality,
+                    final_transform,
+                    full_img_rect,
+                    require_full_tile,
+                    false,
+                ) {
+                    self.state = DirectState::Captured {
+                        noop_groups,
+                        min_groups_since_capture: noop_groups,
+                        image: Box::new(CapturedImage {
+                            source: DirectSource::Pixmap(drawn.pixmap.clone()),
+                            quality: drawn.quality,
+                            transform: final_transform,
+                            full_size: (
+                                u32::from(drawn.pixmap.width()),
+                                u32::from(drawn.pixmap.height()),
+                            ),
+                            crop_offset: (0, 0),
+                            full_img_rect,
+                            covers_clip,
+                            rot90,
+                            group_depth: noop_groups,
+                            pending_drawn_cache: None,
+                        }),
+                    };
+                    return;
+                }
             }
+            self.with_renderer(|renderer| {
+                renderer.draw_cached_drawn_raster(&props, &drawn);
+            });
             return;
         }
 
@@ -488,15 +711,21 @@ impl<'a> TileDevice<'a> {
             f64::from(plan.size.1),
         ));
 
-        if plan.may_have_transparency
-            || plan.padded
-            || !self.qualifies_direct(plan.quality, image_transform, full_img_rect)
-        {
+        let qualified = (!plan.may_have_transparency && !plan.padded).then(|| {
+            self.qualify_direct(
+                plan.quality,
+                image_transform,
+                full_img_rect,
+                require_full_tile,
+                false,
+            )
+        });
+        let Some(Some((covers_clip, rot90))) = qualified else {
             self.with_renderer(|renderer| {
                 renderer.draw_already_decoded_raster(&props, decoded, drawn_key);
             });
             return;
-        }
+        };
 
         // Branch 1: Unscaled (!plan.needs_resize) -> sample directly from decoded
         // planes without allocating an intermediate RGBA8 Pixmap.
@@ -513,7 +742,11 @@ impl<'a> TileDevice<'a> {
                     source: DirectSource::Decoded(decoded),
                     quality: plan.quality,
                     transform: image_transform,
+                    full_size: plan.size,
+                    crop_offset: (0, 0),
                     full_img_rect,
+                    covers_clip,
+                    rot90,
                     group_depth: noop_groups,
                     pending_drawn_cache,
                 }),
@@ -527,37 +760,58 @@ impl<'a> TileDevice<'a> {
             let (w, h) = plan.size;
             let resized = match &*decoded {
                 DecodedRaster::PackedGray(packed) => {
-                    let luma = resample_packed_bilevel_hermite_region(packed, w, h, None)
-                        .unwrap_or_else(|| {
-                            let full = expand_packed_to_luma(packed);
-                            let full_luma = hayro_interpret::LumaData {
-                                data: full,
-                                width: packed.width,
-                                height: packed.height,
-                                interpolate: packed.interpolate,
-                                scale_factors: packed.scale_factors,
-                            };
-                            match resize_planes_with(
-                                self.global,
-                                &RenderImageData::Luma(&full_luma),
-                                None,
-                                &plan,
-                            ) {
-                                Planes::Luma(data) => data,
-                                _ => unreachable!(),
-                            }
-                        });
+                    let luma = resample_packed_bilevel_hermite_region(
+                        &self.global.hermite_cache,
+                        packed,
+                        w,
+                        h,
+                        None,
+                    )
+                    .unwrap_or_else(|| {
+                        let full = expand_packed_to_luma(packed);
+                        let full_luma = hayro_interpret::LumaData {
+                            data: full,
+                            width: packed.width,
+                            height: packed.height,
+                            interpolate: packed.interpolate,
+                            scale_factors: packed.scale_factors,
+                        };
+                        match resize_planes_with(
+                            self.global,
+                            &RenderImageData::Luma(&full_luma),
+                            None,
+                            &plan,
+                        ) {
+                            Planes::Luma(data) => data,
+                            _ => unreachable!(),
+                        }
+                    });
                     Planes::Luma(luma)
                 }
                 DecodedRaster::Standard { image, .. } => {
                     resize_planes_with(self.global, &RenderImageData::from(image), None, &plan)
                 }
             };
-            let key_pair = drawn_key.map(|k| (k, scale));
-            release_decoded_if_needed(self.global, key_pair, &plan);
-            drop(decoded);
 
-            let source = if let Some((k, s)) = key_pair {
+            const EPS: f64 = 1e-5;
+            let single_tile_covers_image = full_img_rect.x0 >= -EPS
+                && full_img_rect.y0 >= -EPS
+                && full_img_rect.x1 <= f64::from(self.width) + EPS
+                && full_img_rect.y1 <= f64::from(self.height) + EPS;
+            let key_pair = drawn_key.map(|k| (k, scale));
+            let pixmap_bytes = w as usize * h as usize * 4;
+            let keep_decoded_only = single_tile_covers_image
+                && key_pair.is_some_and(|(k, _)| {
+                    !self
+                        .global
+                        .image_cache
+                        .borrow()
+                        .can_retain_decoded_with_drawn(k.image(), pixmap_bytes)
+                });
+
+            let source = if let Some((k, s)) = key_pair.filter(|_| !keep_decoded_only) {
+                release_decoded_if_needed(self.global, Some((k, s)), &plan);
+                drop(decoded);
                 let rgba = ImagePlanes::from(&resized).expand(self.global.level, w, 0, 0, w, h);
                 let pixmap = Arc::new(Pixmap::from_parts(
                     rgba,
@@ -580,6 +834,7 @@ impl<'a> TileDevice<'a> {
                 );
                 DirectSource::Pixmap(pixmap)
             } else {
+                drop(decoded);
                 match resized {
                     Planes::Luma(data) => DirectSource::OwnedLuma {
                         data,
@@ -602,7 +857,11 @@ impl<'a> TileDevice<'a> {
                     source,
                     quality: plan.quality,
                     transform: image_transform,
+                    full_size: plan.size,
+                    crop_offset: (0, 0),
                     full_img_rect,
+                    covers_clip,
+                    rot90,
                     group_depth: noop_groups,
                     pending_drawn_cache: None,
                 }),
@@ -622,16 +881,10 @@ impl<'a> TileDevice<'a> {
         };
         let crop_w = x1 - x0;
         let crop_h = y1 - y0;
-        let crop_transform = image_transform * Affine::translate((f64::from(x0), f64::from(y0)));
-        if !crop_transform.inverse().is_finite() {
-            self.with_renderer(|renderer| {
-                renderer.draw_already_decoded_raster(&props, decoded, drawn_key);
-            });
-            return;
-        }
 
         let source_opt = match &*decoded {
             DecodedRaster::PackedGray(packed) => resample_packed_bilevel_hermite_region(
+                &self.global.hermite_cache,
                 packed,
                 plan.size.0,
                 plan.size.1,
@@ -643,7 +896,9 @@ impl<'a> TileDevice<'a> {
                 height: crop_h,
             }),
             DecodedRaster::Standard { image, .. } => match image {
-                ImageData::Luma(luma) => super::resample::resample_luma_hermite_region(
+                ImageData::Luma(luma) => resample_luma_hermite_region(
+                    self.global.level,
+                    &self.global.hermite_cache,
                     &luma.data,
                     luma.width,
                     luma.height,
@@ -656,7 +911,9 @@ impl<'a> TileDevice<'a> {
                     width: crop_w,
                     height: crop_h,
                 }),
-                ImageData::Rgb(rgb) => super::resample::resample_rgb_hermite_region(
+                ImageData::Rgb(rgb) => resample_rgb_hermite_region(
+                    self.global.level,
+                    &self.global.hermite_cache,
                     &rgb.data,
                     rgb.width,
                     rgb.height,
@@ -685,8 +942,351 @@ impl<'a> TileDevice<'a> {
             image: Box::new(CapturedImage {
                 source,
                 quality: plan.quality,
-                transform: crop_transform,
+                transform: image_transform,
+                full_size: plan.size,
+                crop_offset: (x0, y0),
                 full_img_rect,
+                covers_clip,
+                rot90,
+                group_depth: noop_groups,
+                pending_drawn_cache: None,
+            }),
+        };
+    }
+
+    fn handle_stencil_while_clean<'b>(
+        &mut self,
+        s: hayro_interpret::StencilImage<'b, '_>,
+        props: ImageDrawProps<'b>,
+        noop_groups: u32,
+    ) {
+        let local = Rect::new(0.0, 0.0, f64::from(s.width()), f64::from(s.height()));
+        if self.misses_target(props.transform.transform_rect_bbox(local)) {
+            return;
+        }
+        let [_, b, c, _, _, _] = props.transform.as_coeffs();
+        let solid_rgb = match s.paint() {
+            Paint::Color(col) => {
+                let rgba = col.to_rgba().to_rgba8();
+                (rgba[3] == 255).then_some([rgba[0], rgba[1], rgba[2]])
+            }
+            Paint::Pattern(_) => None,
+        };
+        let Some(rgb) = solid_rgb else {
+            self.with_renderer(|renderer| {
+                renderer.draw_pdf_image(hayro_interpret::Image::Stencil(s), props);
+            });
+            return;
+        };
+        if !self.direct_allowed
+            || self.background != TileBackground::OpaqueWhite
+            || props.soft_mask.is_some()
+            || props.blend_mode != BlendMode::Normal
+            || b != 0.0
+            || c != 0.0
+        {
+            self.with_renderer(|renderer| {
+                renderer.draw_pdf_image(hayro_interpret::Image::Stencil(s), props);
+            });
+            return;
+        }
+
+        let transform = props.transform;
+        let (x, y) = x_y_advances(&transform);
+        let target_width = (x.length() * f64::from(s.width())).ceil() as u32;
+        let target_height = (y.length() * f64::from(s.height())).ceil() as u32;
+        let target = (target_width, target_height);
+
+        let key = self.global.image_cache.borrow_mut().stencil_key(&s, target);
+        let drawn_key = key.map(|k| DrawnKey::new_stencil(k, transform, rgb, false));
+        let drawn = drawn_key.and_then(|k| self.global.image_cache.borrow_mut().drawn(k));
+        if let Some(drawn) = drawn {
+            let final_transform = transform * drawn.scale * drawn.additional;
+            let full_img_rect = final_transform.transform_rect_bbox(Rect::new(
+                0.0,
+                0.0,
+                f64::from(drawn.pixmap.width()),
+                f64::from(drawn.pixmap.height()),
+            ));
+            if let Some((covers_clip, rot90)) =
+                self.qualify_direct(drawn.quality, final_transform, full_img_rect, false, true)
+            {
+                self.state = DirectState::Captured {
+                    noop_groups,
+                    min_groups_since_capture: noop_groups,
+                    image: Box::new(CapturedImage {
+                        source: DirectSource::StencilPixmap(drawn.pixmap.clone()),
+                        quality: drawn.quality,
+                        transform: final_transform,
+                        full_size: (
+                            u32::from(drawn.pixmap.width()),
+                            u32::from(drawn.pixmap.height()),
+                        ),
+                        crop_offset: (0, 0),
+                        full_img_rect,
+                        covers_clip,
+                        rot90,
+                        group_depth: noop_groups,
+                        pending_drawn_cache: None,
+                    }),
+                };
+            } else {
+                self.with_renderer(|renderer| {
+                    renderer.draw_cached_drawn_stencil(&props, &drawn);
+                });
+            }
+            return;
+        }
+
+        let cached = key.and_then(|k| self.global.image_cache.borrow_mut().decoded_stencil(k));
+        let decoded = match cached {
+            Some(decoded) => decoded,
+            None => {
+                let Some(decoded) = decode_stencil_for_cache(self.global, &s, target) else {
+                    return;
+                };
+                match key {
+                    Some(k) => self
+                        .global
+                        .image_cache
+                        .borrow_mut()
+                        .insert_decoded_stencil(k, decoded),
+                    None => Rc::new(decoded),
+                }
+            }
+        };
+
+        let (sx, sy) = decoded.scale_factors();
+        let scale = Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
+        let cur_transform = transform * scale;
+
+        let plan_opt = match &*decoded {
+            DecodedStencil::Packed(packed) => Some(plan_packed_at(
+                self.global,
+                cur_transform,
+                false,
+                packed,
+                true,
+            )),
+            DecodedStencil::Luma(luma) => {
+                let solid = SolidColorImage {
+                    color: rgb,
+                    width: luma.width,
+                    height: luma.height,
+                    interpolate: luma.interpolate,
+                };
+                plan_image_at(
+                    self.global,
+                    cur_transform,
+                    false,
+                    &RenderImageData::Solid(solid),
+                    Some(luma),
+                )
+            }
+        };
+        let Some(plan) = plan_opt else {
+            self.with_renderer(|renderer| {
+                renderer.draw_already_decoded_stencil(&props, decoded, rgb, drawn_key);
+            });
+            return;
+        };
+
+        let image_transform = plan.cur_transform * plan.additional_transform;
+        let full_img_rect = image_transform.transform_rect_bbox(Rect::new(
+            0.0,
+            0.0,
+            f64::from(plan.size.0),
+            f64::from(plan.size.1),
+        ));
+        let qualified = (!plan.padded).then(|| {
+            self.qualify_direct(plan.quality, image_transform, full_img_rect, false, true)
+        });
+        let Some(Some((covers_clip, rot90))) = qualified else {
+            self.with_renderer(|renderer| {
+                renderer.draw_already_decoded_stencil(&props, decoded, rgb, drawn_key);
+            });
+            return;
+        };
+
+        if !plan.needs_resize {
+            let pending_drawn_cache = if plan.whole {
+                drawn_key.map(|k| (k, scale, plan.additional_transform))
+            } else {
+                None
+            };
+            self.state = DirectState::Captured {
+                noop_groups,
+                min_groups_since_capture: noop_groups,
+                image: Box::new(CapturedImage {
+                    source: DirectSource::DecodedStencil {
+                        decoded,
+                        color: rgb,
+                    },
+                    quality: plan.quality,
+                    transform: image_transform,
+                    full_size: plan.size,
+                    crop_offset: (0, 0),
+                    full_img_rect,
+                    covers_clip,
+                    rot90,
+                    group_depth: noop_groups,
+                    pending_drawn_cache,
+                }),
+            };
+            return;
+        }
+
+        if plan.whole {
+            let (w, h) = plan.size;
+            let resized_alpha = match &*decoded {
+                DecodedStencil::Packed(packed) => resample_packed_bilevel_hermite_region(
+                    &self.global.hermite_cache,
+                    packed,
+                    w,
+                    h,
+                    None,
+                )
+                .unwrap_or_else(|| {
+                    let full = expand_packed_to_luma(packed);
+                    let full_luma = hayro_interpret::LumaData {
+                        data: full,
+                        width: packed.width,
+                        height: packed.height,
+                        interpolate: packed.interpolate,
+                        scale_factors: packed.scale_factors,
+                    };
+                    match resize_planes_with(
+                        self.global,
+                        &RenderImageData::Luma(&full_luma),
+                        None,
+                        &plan,
+                    ) {
+                        Planes::Luma(data) => data,
+                        _ => unreachable!(),
+                    }
+                }),
+                DecodedStencil::Luma(luma) => {
+                    match resize_planes_with(self.global, &RenderImageData::Luma(luma), None, &plan)
+                    {
+                        Planes::Luma(data) => data,
+                        _ => unreachable!(),
+                    }
+                }
+            };
+            let key_pair = drawn_key.map(|k| (k, scale));
+            release_decoded_if_needed(self.global, key_pair, &plan);
+            drop(decoded);
+
+            let source = if let Some((k, s)) = key_pair {
+                let rgba = ImagePlanes::SolidAlpha(rgb, &resized_alpha).expand(
+                    self.global.level,
+                    w,
+                    0,
+                    0,
+                    w,
+                    h,
+                );
+                let pixmap = Arc::new(Pixmap::from_parts(
+                    rgba,
+                    w as u16,
+                    h as u16,
+                    PixelMetadata {
+                        may_have_transparency: true,
+                        ..Default::default()
+                    },
+                ));
+                self.global.image_cache.borrow_mut().insert_drawn(
+                    k,
+                    DrawnImage {
+                        pixmap: pixmap.clone(),
+                        quality: plan.quality,
+                        may_have_transparency: true,
+                        scale: s,
+                        additional: plan.additional_transform,
+                    },
+                );
+                DirectSource::StencilPixmap(pixmap)
+            } else {
+                DirectSource::OwnedStencilLuma {
+                    data: resized_alpha,
+                    width: w,
+                    height: h,
+                    color: rgb,
+                }
+            };
+            self.state = DirectState::Captured {
+                noop_groups,
+                min_groups_since_capture: noop_groups,
+                image: Box::new(CapturedImage {
+                    source,
+                    quality: plan.quality,
+                    transform: image_transform,
+                    full_size: plan.size,
+                    crop_offset: (0, 0),
+                    full_img_rect,
+                    covers_clip,
+                    rot90,
+                    group_depth: noop_groups,
+                    pending_drawn_cache: None,
+                }),
+            };
+            return;
+        }
+
+        // Branch 3: Downscaled stencil ROI.
+        let Some((x0, y0, x1, y1)) = visible_image_region_for(
+            self.width,
+            self.height,
+            image_transform,
+            plan.size.0,
+            plan.size.1,
+        ) else {
+            return;
+        };
+        let crop_w = x1 - x0;
+        let crop_h = y1 - y0;
+        let alpha_opt = match &*decoded {
+            DecodedStencil::Packed(packed) => resample_packed_bilevel_hermite_region(
+                &self.global.hermite_cache,
+                packed,
+                plan.size.0,
+                plan.size.1,
+                Some((x0, y0, x1, y1)),
+            ),
+            DecodedStencil::Luma(luma) => resample_luma_hermite_region(
+                self.global.level,
+                &self.global.hermite_cache,
+                &luma.data,
+                luma.width,
+                luma.height,
+                plan.size.0,
+                plan.size.1,
+                (x0, y0, x1, y1),
+            ),
+        };
+        let Some(data) = alpha_opt else {
+            self.with_renderer(|renderer| {
+                renderer.draw_already_decoded_stencil(&props, decoded, rgb, drawn_key);
+            });
+            return;
+        };
+        self.state = DirectState::Captured {
+            noop_groups,
+            min_groups_since_capture: noop_groups,
+            image: Box::new(CapturedImage {
+                source: DirectSource::OwnedStencilLuma {
+                    data,
+                    width: crop_w,
+                    height: crop_h,
+                    color: rgb,
+                },
+                quality: plan.quality,
+                transform: image_transform,
+                full_size: plan.size,
+                crop_offset: (x0, y0),
+                full_img_rect,
+                covers_clip,
+                rot90,
                 group_depth: noop_groups,
                 pending_drawn_cache: None,
             }),
@@ -706,13 +1306,24 @@ impl<'a> TileDevice<'a> {
                 ])
             }
             DirectState::Captured { image, .. } => {
-                let bytes = blit_direct_nn(
-                    self.global.level,
-                    &image,
-                    self.width,
-                    self.height,
-                    self.direct_crop_rect,
-                );
+                let bytes = if image.rot90 {
+                    blit_direct_nn_rot90(
+                        &image,
+                        self.width,
+                        self.height,
+                        self.background,
+                        self.direct_crop_rect,
+                    )
+                } else {
+                    blit_direct_nn(
+                        self.global.level,
+                        &image,
+                        self.width,
+                        self.height,
+                        self.background,
+                        self.direct_crop_rect,
+                    )
+                };
                 TileRenderOutput::Direct(bytes)
             }
             DirectState::Vello => {
@@ -728,12 +1339,6 @@ impl<'a> TileDevice<'a> {
 
 impl<'a> Device<'a> for TileDevice<'_> {
     fn draw_image(&mut self, image: hayro_interpret::Image<'a, '_>, props: ImageDrawProps<'a>) {
-        if let DirectState::Clean { noop_groups } = self.state {
-            if let hayro_interpret::Image::Raster(r) = image {
-                self.handle_raster_while_clean(r, props, noop_groups);
-                return;
-            }
-        }
         // Off-tile images have no effect; skip without materializing Vello.
         let local = Rect::new(
             0.0,
@@ -744,15 +1349,55 @@ impl<'a> Device<'a> for TileDevice<'_> {
         if self.misses_target(props.transform.transform_rect_bbox(local)) {
             return;
         }
+
+        match self.state {
+            DirectState::Clean { noop_groups } => match image {
+                hayro_interpret::Image::Raster(r) => {
+                    self.handle_raster_direct(r, props, noop_groups, false);
+                    return;
+                }
+                hayro_interpret::Image::Stencil(s) => {
+                    self.handle_stencil_while_clean(s, props, noop_groups);
+                    return;
+                }
+            },
+            DirectState::Captured { noop_groups, .. } => {
+                // An unclipped full-tile opaque raster completely overwrites
+                // earlier draws (e.g. a white backdrop rect or hidden OCR layer).
+                if self.crop_box_clip.is_none() {
+                    if let hayro_interpret::Image::Raster(r) = image {
+                        self.handle_raster_direct(r, props, noop_groups, true);
+                        return;
+                    }
+                }
+            }
+            DirectState::Vello => {
+                // If no user clips or non-noop groups are open and no crop-box
+                // clip exists, an opaque full-tile raster overwrites every pixel
+                // in the tile, discarding overwritten hidden OCR text/backdrops.
+                if self.crop_box_clip.is_none()
+                    && self.clip_depth == 0
+                    && self.vello_groups.iter().all(|&is_noop| is_noop)
+                {
+                    if let hayro_interpret::Image::Raster(r) = image {
+                        let noop_groups = self.vello_groups.len() as u32;
+                        self.handle_raster_direct(r, props, noop_groups, true);
+                        return;
+                    }
+                }
+            }
+        }
         self.with_renderer(|renderer| renderer.draw_pdf_image(image, props));
     }
 
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
         self.with_renderer(|renderer| renderer.push_clip_path(clip_path));
+        self.clip_depth += 1;
     }
 
     fn push_clip_rect(&mut self, rect: &Rect) {
         self.with_renderer(|renderer| renderer.push_clip_rect(rect));
+        self.clip_depth += 1;
     }
 
     fn push_transparency_group(
@@ -776,10 +1421,12 @@ impl<'a> Device<'a> for TileDevice<'_> {
         self.with_renderer(|renderer| {
             renderer.push_transparency_group(opacity, mask, blend_mode);
         });
+        self.vello_groups.push(is_noop);
     }
 
     fn pop_clip(&mut self) {
         self.with_renderer(|renderer| renderer.pop_clip());
+        self.clip_depth = self.clip_depth.saturating_sub(1);
     }
 
     fn pop_transparency_group(&mut self) {
@@ -800,6 +1447,7 @@ impl<'a> Device<'a> for TileDevice<'_> {
             _ => {}
         }
         self.with_renderer(|renderer| renderer.pop_transparency_group());
+        self.vello_groups.pop();
     }
 
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, draw_mode: &DrawMode) {
@@ -833,6 +1481,12 @@ impl<'a> Device<'a> for TileDevice<'_> {
         draw_mode: &DrawMode,
     ) {
         if matches!(draw_mode, DrawMode::Invisible) || glyph_run.glyphs().is_empty() {
+            return;
+        }
+        if !matches!(self.state, DirectState::Vello)
+            && matches!(draw_mode, DrawMode::Fill(_))
+            && outline_fill_run_misses_target(self.global, glyph_run, &props, self.target_rect())
+        {
             return;
         }
         self.with_renderer(|renderer| renderer.draw_glyph_run(glyph_run, props, draw_mode));
@@ -934,6 +1588,24 @@ fn crop_edges_safe(r: Rect) -> bool {
     true
 }
 
+/// Stricter 5% edge guard for margined image rects (`aliasing_threshold = Some(1)`),
+/// guaranteeing even corner pixels satisfy `dx * dy >= 0.0025 > 0.5 / 255`.
+fn img_edges_safe(r: Rect) -> bool {
+    for edge in [r.x0, r.y0, r.x1, r.y1] {
+        let f = edge - edge.floor();
+        if f != 0.0 && !(0.05..=0.95).contains(&f) {
+            return false;
+        }
+    }
+    true
+}
+
+fn rect_has_integer_edges(r: Rect) -> bool {
+    [r.x0, r.y0, r.x1, r.y1]
+        .iter()
+        .all(|&edge| edge == edge.floor())
+}
+
 fn fill_sx_span(inv: Affine, x_adv: f32, max_x: f32, sx: &mut [u32], start: usize, end: usize) {
     if start >= end {
         return;
@@ -945,51 +1617,59 @@ fn fill_sx_span(inv: Affine, x_adv: f32, max_x: f32, sx: &mut [u32], start: usiz
     }
 }
 
+/// Build the horizontal sample table matching `vello_common::strip::render`
+/// strip-segment anchoring bit-for-bit.
+///
+/// `strip::render` ALWAYS emits a 1-tile (`Tile::WIDTH = 4` px) alpha strip at
+/// `img_left_tile` (including `[0..4)` via `emit_culled_background` when
+/// `img_rect.x0 < 0`), a sparse fill for `[img_left_tile + 4 .. img_right_tile)`,
+/// and (when `img_rect.x1 <= width`) a right alpha strip starting at
+/// `img_right_tile`. Each segment is then clipped against `crop_rect` if present.
 fn build_sx_table(
     inv: Affine,
     x_adv: f32,
     max_x: f32,
     width: usize,
-    strip_rect: Rect,
-    has_crop_clip: bool,
+    img_rect: Rect,
+    crop_rect: Option<Rect>,
     wide_edge_row: bool,
 ) -> Vec<u32> {
     let mut sx = vec![0u32; width];
-    let left_inside = has_crop_clip || strip_rect.x0 >= 0.0;
-    let right_inside = has_crop_clip || strip_rect.x1 <= width as f64;
-    if !left_inside && !right_inside {
-        fill_sx_span(inv, x_adv, max_x, &mut sx, 0, width);
-        return sx;
-    }
-    let left_tile = if left_inside {
-        let px_x0 = (strip_rect.x0.max(0.0) as f32).floor() as usize;
-        (px_x0 / 4) * 4
-    } else {
-        0
-    };
-    if wide_edge_row {
-        fill_sx_span(inv, x_adv, max_x, &mut sx, left_tile.min(width), width);
-        return sx;
-    }
-    let mid_start = if left_inside {
-        (left_tile + 4).min(width)
-    } else {
-        0
-    };
-    let right_tile = if right_inside {
-        let rx1 = strip_rect.x1.min(width as f64) as f32;
+    let img_left_tile = ((img_rect.x0.max(0.0) as f32).floor() as usize / 4) * 4;
+    let img_mid_start = (img_left_tile + 4).min(width);
+    let img_right_tile = if img_rect.x1 <= width as f64 {
+        let rx1 = img_rect.x1.max(0.0) as f32;
         ((rx1 as usize) / 4 * 4).min(width)
     } else {
         width
     };
-    if left_inside {
-        fill_sx_span(inv, x_adv, max_x, &mut sx, left_tile.min(width), mid_start);
+    let (clip_x0, clip_x1) = match crop_rect {
+        Some(r) => {
+            let cx0 = ((r.x0.max(0.0) as f32).floor() as usize / 4) * 4;
+            let cx1 =
+                (((r.x1.min(width as f64) as f32).ceil() as usize).div_ceil(4) * 4).min(width);
+            (cx0.min(width), cx1)
+        }
+        None => (0, width),
+    };
+
+    if wide_edge_row {
+        let start = img_left_tile.max(clip_x0).min(width);
+        fill_sx_span(inv, x_adv, max_x, &mut sx, start, clip_x1);
+        return sx;
     }
-    if right_tile > mid_start {
-        fill_sx_span(inv, x_adv, max_x, &mut sx, mid_start, right_tile);
-    }
-    if right_tile < width {
-        fill_sx_span(inv, x_adv, max_x, &mut sx, right_tile, width);
+
+    let segs = [
+        (img_left_tile, img_mid_start),
+        (img_mid_start, img_right_tile),
+        (img_right_tile, width),
+    ];
+    for (a, b) in segs {
+        let sa = a.max(clip_x0).min(width);
+        let sb = b.min(clip_x1).min(width);
+        if sa < sb {
+            fill_sx_span(inv, x_adv, max_x, &mut sx, sa, sb);
+        }
     }
     sx
 }
@@ -1014,6 +1694,21 @@ fn axis_coverage(idx: usize, lo: f32, hi: f32) -> f32 {
     (hi.min(px + 1.0) - lo.max(px)).clamp(0.0, 1.0)
 }
 
+#[inline]
+fn build_stencil_white_lut(color: [u8; 3]) -> [[u8; 4]; 256] {
+    let [r, g, b] = color;
+    std::array::from_fn(|a| {
+        let au = a as u16;
+        let inv_a = 255 - a as u8;
+        [
+            div_255(u16::from(r) * au) as u8 + inv_a,
+            div_255(u16::from(g) * au) as u8 + inv_a,
+            div_255(u16::from(b) * au) as u8 + inv_a,
+            255,
+        ]
+    })
+}
+
 /// Exact `vello_cpu::PlainNNImagePainter` blit directly from `CapturedImage`
 /// into an RGBA8 buffer (`width * height * 4` bytes).
 fn blit_direct_nn(
@@ -1021,17 +1716,20 @@ fn blit_direct_nn(
     captured: &CapturedImage,
     width: u16,
     height: u16,
+    background: TileBackground,
     crop_rect: Option<Rect>,
 ) -> Vec<u8> {
     let w = usize::from(width);
     let h = usize::from(height);
     let (src_w, src_h) = captured.source.dimensions();
+    let (full_w, full_h) = captured.full_size;
+    let (crop_x, crop_y) = captured.crop_offset;
     let inv = captured.transform.inverse();
     let coeffs = inv.as_coeffs();
     let x_adv = coeffs[0] as f32;
     let y_adv = coeffs[3] as f32;
-    let max_x = src_w as f32 - 1.0;
-    let max_y = src_h as f32 - 1.0;
+    let max_x = full_w as f32 - 1.0;
+    let max_y = full_h as f32 - 1.0;
 
     // Re-anchor y every 4 rows (Tile::HEIGHT = 4) matching PlainNNImagePainter.
     let mut sy_table = vec![0u32; h];
@@ -1040,18 +1738,90 @@ fn blit_direct_nn(
         let base_y = (inv * Point::new(0.5, strip_y as f64 + 0.5)).y as f32;
         let rows_in_strip = (h - strip_y).min(4);
         for r in 0..rows_in_strip {
-            sy_table[strip_y + r] = (r as f32).mul_add(y_adv, base_y).min(max_y).max(0.0) as u32;
+            let full_sy = (r as f32).mul_add(y_adv, base_y).min(max_y).max(0.0) as u32;
+            sy_table[strip_y + r] = full_sy.saturating_sub(crop_y).min(src_h - 1);
         }
         strip_y += 4;
     }
 
-    let strip_rect = crop_rect.unwrap_or(captured.full_img_rect);
-    let sx_interior = build_sx_table(inv, x_adv, max_x, w, strip_rect, crop_rect.is_some(), false);
-    let sx_edge = crop_rect.map(|r| build_sx_table(inv, x_adv, max_x, w, r, true, true));
+    let mut sx_interior = build_sx_table(
+        inv,
+        x_adv,
+        max_x,
+        w,
+        captured.full_img_rect,
+        crop_rect,
+        false,
+    );
+    let mut sx_edge = crop_rect.map(|_| {
+        build_sx_table(
+            inv,
+            x_adv,
+            max_x,
+            w,
+            captured.full_img_rect,
+            crop_rect,
+            true,
+        )
+    });
+    if crop_x != 0 {
+        for slot in &mut sx_interior {
+            *slot = slot.saturating_sub(crop_x).min(src_w - 1);
+        }
+        if let Some(edge) = sx_edge.as_mut() {
+            for slot in edge {
+                *slot = slot.saturating_sub(crop_x).min(src_w - 1);
+            }
+        }
+    }
 
-    let interior_unit = is_contiguous_unit_step(&sx_interior);
-    let interior_x0 = sx_interior.first().copied().unwrap_or(0) as usize;
-    let edge_unit = sx_edge.as_deref().is_some_and(is_contiguous_unit_step);
+    // Hard-aliased image bounds when the image has margins inside `clip`.
+    let (ix0, iy0, ix1, iy1) = if captured.covers_clip {
+        (0usize, 0usize, w, h)
+    } else {
+        let target = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+        let vis = captured
+            .full_img_rect
+            .intersect(crop_rect.unwrap_or(target));
+        (
+            (vis.x0.floor().max(0.0) as usize).min(w),
+            (vis.y0.floor().max(0.0) as usize).min(h),
+            (vis.x1.ceil().max(0.0) as usize).min(w),
+            (vis.y1.ceil().max(0.0) as usize).min(h),
+        )
+    };
+    let has_img_x_margin = ix0 > 0 || ix1 < w;
+
+    // Fast 1:1 full-tile Pixmap memcpy when no scaling, no margins, no crop.
+    if crop_rect.is_none()
+        && captured.covers_clip
+        && captured.crop_offset == (0, 0)
+        && is_contiguous_unit_step(&sx_interior)
+        && sx_interior.first().copied() == Some(0)
+        && w == src_w as usize
+        && h == src_h as usize
+        && sy_table.iter().enumerate().all(|(i, &v)| v == i as u32)
+    {
+        if let DirectSource::Pixmap(ref pixmap) = captured.source {
+            return pixmap.data_as_u8_slice().to_vec();
+        }
+    }
+
+    let interior_unit = is_contiguous_unit_step(&sx_interior[ix0..ix1]);
+    let interior_x0 = sx_interior.get(ix0).copied().unwrap_or(0) as usize;
+    let edge_unit = sx_edge
+        .as_deref()
+        .is_some_and(|s| is_contiguous_unit_step(&s[ix0..ix1]));
+
+    let stencil_lut = match &captured.source {
+        DirectSource::DecodedStencil { decoded, color }
+            if matches!(&**decoded, DecodedStencil::Luma(_)) =>
+        {
+            Some(build_stencil_white_lut(*color))
+        }
+        DirectSource::OwnedStencilLuma { color, .. } => Some(build_stencil_white_lut(*color)),
+        _ => None,
+    };
 
     let (cx0, cy0, cx1, cy1) = match crop_rect {
         Some(r) => (r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32),
@@ -1069,19 +1839,33 @@ fn blit_direct_nn(
         w
     };
 
+    let bg_byte: u8 = match background {
+        TileBackground::Transparent => 0,
+        TileBackground::OpaqueWhite => 255,
+    };
+
     let row_bytes = w * 4;
     let mut out = vec![0u8; row_bytes * h];
     let mut prev_interior_sy: Option<u32> = None;
 
     for (y, &sy) in sy_table.iter().enumerate() {
         let dst_start = y * row_bytes;
+        if y < iy0 || y >= iy1 {
+            if bg_byte != 0 {
+                out[dst_start..dst_start + row_bytes].fill(bg_byte);
+            }
+            prev_interior_sy = None;
+            continue;
+        }
         let y_cov = if crop_rect.is_some() {
             axis_coverage(y, cy0, cy1)
         } else {
             1.0
         };
         if y_cov == 0.0 {
-            out[dst_start..dst_start + row_bytes].fill(255);
+            if bg_byte != 0 {
+                out[dst_start..dst_start + row_bytes].fill(bg_byte);
+            }
             prev_interior_sy = None;
             continue;
         }
@@ -1103,21 +1887,43 @@ fn blit_direct_nn(
             (sx_interior.as_slice(), interior_unit)
         };
         let x0 = if is_edge_tile_row {
-            sx.first().copied().unwrap_or(0) as usize
+            sx.get(ix0).copied().unwrap_or(0) as usize
         } else {
             interior_x0
         };
 
         let dst_row = &mut out[dst_start..dst_start + row_bytes];
-        sample_row(
-            level,
-            &captured.source,
-            sy as usize,
-            sx,
-            is_unit,
-            x0,
-            dst_row,
-        );
+        if has_img_x_margin {
+            if bg_byte != 0 {
+                if ix0 > 0 {
+                    dst_row[..ix0 * 4].fill(bg_byte);
+                }
+                if ix1 < w {
+                    dst_row[ix1 * 4..].fill(bg_byte);
+                }
+            }
+            sample_row(
+                level,
+                &captured.source,
+                sy as usize,
+                &sx[ix0..ix1],
+                is_unit,
+                x0,
+                stencil_lut.as_ref(),
+                &mut dst_row[ix0 * 4..ix1 * 4],
+            );
+        } else {
+            sample_row(
+                level,
+                &captured.source,
+                sy as usize,
+                sx,
+                is_unit,
+                x0,
+                stencil_lut.as_ref(),
+                dst_row,
+            );
+        }
 
         // Apply exact vello_cpu layer blend only on pixels with partial coverage.
         if y_cov < 1.0 {
@@ -1154,6 +1960,293 @@ fn blit_direct_nn(
     out
 }
 
+/// Build the column-to-source-Y sample table for 90°/270° rotated scans,
+/// matching `vello_cpu::NNImagePainter` (`cur_pos` stepped in `f64` per strip).
+fn build_rot90_sy_table(
+    inv: Affine,
+    y_step_x: f64,
+    max_y: f32,
+    width: usize,
+    img_rect: Rect,
+    crop_rect: Option<Rect>,
+    wide_edge_row: bool,
+) -> Vec<u32> {
+    let mut sy = vec![0u32; width];
+    let fill_span = |sy: &mut [u32], start: usize, end: usize| {
+        if start >= end {
+            return;
+        }
+        let mut cur_y = (inv * Point::new(start as f64 + 0.5, 0.5)).y;
+        for slot in &mut sy[start..end] {
+            *slot = (cur_y as f32).min(max_y).max(0.0) as u32;
+            cur_y += y_step_x;
+        }
+    };
+
+    let img_left_tile = ((img_rect.x0.max(0.0) as f32).floor() as usize / 4) * 4;
+    let img_mid_start = (img_left_tile + 4).min(width);
+    let img_right_tile = if img_rect.x1 <= width as f64 {
+        let rx1 = img_rect.x1.max(0.0) as f32;
+        ((rx1 as usize) / 4 * 4).min(width)
+    } else {
+        width
+    };
+    let (clip_x0, clip_x1) = match crop_rect {
+        Some(r) => {
+            let cx0 = ((r.x0.max(0.0) as f32).floor() as usize / 4) * 4;
+            let cx1 =
+                (((r.x1.min(width as f64) as f32).ceil() as usize).div_ceil(4) * 4).min(width);
+            (cx0.min(width), cx1)
+        }
+        None => (0, width),
+    };
+
+    if wide_edge_row {
+        let start = img_left_tile.max(clip_x0).min(width);
+        fill_span(&mut sy, start, clip_x1);
+        return sy;
+    }
+
+    for (a, b) in [
+        (img_left_tile, img_mid_start),
+        (img_mid_start, img_right_tile),
+        (img_right_tile, width),
+    ] {
+        let sa = a.max(clip_x0).min(width);
+        let sb = b.min(clip_x1).min(width);
+        if sa < sb {
+            fill_span(&mut sy, sa, sb);
+        }
+    }
+    sy
+}
+
+/// Exact `vello_cpu::NNImagePainter` blit for 90°/270° rotated opaque scans
+/// (`a == 0 && d == 0`), tiled in 16x16 blocks for L1 cache locality.
+fn blit_direct_nn_rot90(
+    captured: &CapturedImage,
+    width: u16,
+    height: u16,
+    background: TileBackground,
+    crop_rect: Option<Rect>,
+) -> Vec<u8> {
+    let w = usize::from(width);
+    let h = usize::from(height);
+    let (src_w, src_h) = captured.source.dimensions();
+    let (full_w, full_h) = captured.full_size;
+    let (crop_x, crop_y) = captured.crop_offset;
+    let inv = captured.transform.inverse();
+    let coeffs = inv.as_coeffs();
+    let y_step_x = coeffs[1]; // inv.b (f64 step of src_y per +1 dst_x)
+    let x_step_y = coeffs[2] as f32; // inv.c (f32 step of src_x per +1 dst_y)
+    let max_x = full_w as f32 - 1.0;
+    let max_y = full_h as f32 - 1.0;
+
+    // Re-anchor x every 4 rows (Tile::HEIGHT = 4) matching NNImagePainter::next.
+    let mut sx_by_row = vec![0u32; h];
+    let mut strip_y = 0usize;
+    while strip_y < h {
+        let base_x = (inv * Point::new(0.5, strip_y as f64 + 0.5)).x as f32;
+        let rows_in_strip = (h - strip_y).min(4);
+        for r in 0..rows_in_strip {
+            let full_sx = (r as f32).mul_add(x_step_y, base_x).min(max_x).max(0.0) as u32;
+            sx_by_row[strip_y + r] = full_sx.saturating_sub(crop_x).min(src_w - 1);
+        }
+        strip_y += 4;
+    }
+
+    let mut sy_interior = build_rot90_sy_table(
+        inv,
+        y_step_x,
+        max_y,
+        w,
+        captured.full_img_rect,
+        crop_rect,
+        false,
+    );
+    let mut sy_edge = crop_rect.map(|_| {
+        build_rot90_sy_table(
+            inv,
+            y_step_x,
+            max_y,
+            w,
+            captured.full_img_rect,
+            crop_rect,
+            true,
+        )
+    });
+    if crop_y != 0 {
+        for slot in &mut sy_interior {
+            *slot = slot.saturating_sub(crop_y).min(src_h - 1);
+        }
+        if let Some(edge) = sy_edge.as_mut() {
+            for slot in edge {
+                *slot = slot.saturating_sub(crop_y).min(src_h - 1);
+            }
+        }
+    }
+
+    let (cx0, cy0, cx1, cy1) = match crop_rect {
+        Some(r) => (r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32),
+        None => (0.0, 0.0, w as f32, h as f32),
+    };
+    let has_x_crop = crop_rect.is_some() && (cx0 > 0.0 || cx1 < w as f32);
+    let left_edge_end = if has_x_crop {
+        (cx0.ceil().max(0.0) as usize).min(w)
+    } else {
+        0
+    };
+    let right_edge_start = if has_x_crop {
+        (cx1.floor().max(0.0) as usize).min(w)
+    } else {
+        w
+    };
+    let bg_byte: u8 = match background {
+        TileBackground::Transparent => 0,
+        TileBackground::OpaqueWhite => 255,
+    };
+
+    let row_bytes = w * 4;
+    let mut out = vec![0u8; row_bytes * h];
+    let sw = src_w as usize;
+
+    // 16x16 blocked transpose keeps transposed source reads warm in L1.
+    const BLK: usize = 16;
+    let mut by = 0usize;
+    while by < h {
+        let by_end = (by + BLK).min(h);
+        // Handle fully clipped rows and collect active rows in this band.
+        let mut bx = 0usize;
+        while bx < w {
+            let bx_end = (bx + BLK).min(w);
+            for y in by..by_end {
+                let y_cov = if crop_rect.is_some() {
+                    axis_coverage(y, cy0, cy1)
+                } else {
+                    1.0
+                };
+                if y_cov == 0.0 {
+                    if bx == 0 && bg_byte != 0 {
+                        out[y * row_bytes..(y + 1) * row_bytes].fill(bg_byte);
+                    }
+                    continue;
+                }
+                let tile_y0 = (y / 4 * 4) as f32;
+                let tile_y1 = tile_y0 + 4.0;
+                let is_edge = crop_rect.is_some()
+                    && ((tile_y0 < cy0 && cy0 < tile_y1) || (tile_y0 < cy1 && cy1 < tile_y1));
+                let sy_col = if is_edge {
+                    sy_edge.as_deref().unwrap_or(&sy_interior)
+                } else {
+                    sy_interior.as_slice()
+                };
+                let sx = sx_by_row[y] as usize;
+                let dst_px = out[y * row_bytes + bx * 4..y * row_bytes + bx_end * 4]
+                    .as_chunks_mut::<4>()
+                    .0;
+                sample_transposed_span(&captured.source, sw, sx, &sy_col[bx..bx_end], dst_px);
+            }
+            bx = bx_end;
+        }
+        // Apply crop-edge blending once per row after the full row is populated.
+        if crop_rect.is_some() {
+            for y in by..by_end {
+                let y_cov = axis_coverage(y, cy0, cy1);
+                if y_cov == 0.0 {
+                    continue;
+                }
+                let dst_px = out[y * row_bytes..(y + 1) * row_bytes]
+                    .as_chunks_mut::<4>()
+                    .0;
+                if y_cov < 1.0 {
+                    for (x, px) in dst_px.iter_mut().enumerate() {
+                        let x_cov = if has_x_crop {
+                            axis_coverage(x, cx0, cx1)
+                        } else {
+                            1.0
+                        };
+                        blend_edge_pixel_white(px, (x_cov * y_cov * 255.0 + 0.5) as u8);
+                    }
+                } else if has_x_crop {
+                    for (x, px) in dst_px[..left_edge_end].iter_mut().enumerate() {
+                        let x_cov = axis_coverage(x, cx0, cx1);
+                        blend_edge_pixel_white(px, (x_cov * 255.0 + 0.5) as u8);
+                    }
+                    for (offset, px) in dst_px[right_edge_start..].iter_mut().enumerate() {
+                        let x = right_edge_start + offset;
+                        let x_cov = axis_coverage(x, cx0, cx1);
+                        blend_edge_pixel_white(px, (x_cov * 255.0 + 0.5) as u8);
+                    }
+                }
+            }
+        }
+        by = by_end;
+    }
+
+    out
+}
+
+#[inline]
+fn sample_transposed_span(
+    source: &DirectSource,
+    src_w: usize,
+    sx: usize,
+    sy_span: &[u32],
+    dst_px: &mut [[u8; 4]],
+) {
+    match source {
+        DirectSource::Pixmap(pixmap) => {
+            let src_px = pixmap.data_as_u8_slice().as_chunks::<4>().0;
+            for (dst, &sy) in dst_px.iter_mut().zip(sy_span) {
+                *dst = src_px[sy as usize * src_w + sx];
+            }
+        }
+        DirectSource::OwnedLuma { data, .. } => {
+            for (dst, &sy) in dst_px.iter_mut().zip(sy_span) {
+                let g = data[sy as usize * src_w + sx];
+                *dst = [g, g, g, 255];
+            }
+        }
+        DirectSource::OwnedRgb { data, .. } => {
+            let src_px = data.as_chunks::<3>().0;
+            for (dst, &sy) in dst_px.iter_mut().zip(sy_span) {
+                let p = src_px[sy as usize * src_w + sx];
+                *dst = [p[0], p[1], p[2], 255];
+            }
+        }
+        DirectSource::Decoded(decoded) => match &**decoded {
+            DecodedRaster::Standard { image, .. } => match image {
+                ImageData::Luma(luma) => {
+                    for (dst, &sy) in dst_px.iter_mut().zip(sy_span) {
+                        let g = luma.data[sy as usize * src_w + sx];
+                        *dst = [g, g, g, 255];
+                    }
+                }
+                ImageData::Rgb(rgb) => {
+                    let src_px = rgb.data.as_chunks::<3>().0;
+                    for (dst, &sy) in dst_px.iter_mut().zip(sy_span) {
+                        let p = src_px[sy as usize * src_w + sx];
+                        *dst = [p[0], p[1], p[2], 255];
+                    }
+                }
+            },
+            DecodedRaster::PackedGray(packed) => {
+                let byte_off = sx >> 3;
+                let shift = 7 - (sx & 7);
+                let stride = packed.stride;
+                for (dst, &sy) in dst_px.iter_mut().zip(sy_span) {
+                    let bit = (packed.data[sy as usize * stride + byte_off] >> shift) & 1;
+                    let g = if bit != 0 { 255 } else { 0 };
+                    *dst = [g, g, g, 255];
+                }
+            }
+        },
+        DirectSource::StencilPixmap(_)
+        | DirectSource::DecodedStencil { .. }
+        | DirectSource::OwnedStencilLuma { .. } => unreachable!("stencils do not use rot90"),
+    }
+}
+
 #[inline(always)]
 fn blend_edge_pixel_white(px: &mut [u8; 4], alpha: u8) {
     if alpha == 0 {
@@ -1169,6 +2262,7 @@ fn blend_edge_pixel_white(px: &mut [u8; 4], alpha: u8) {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn sample_row(
     level: Level,
     source: &DirectSource,
@@ -1176,6 +2270,7 @@ fn sample_row(
     sx: &[u32],
     is_unit: bool,
     x0: usize,
+    stencil_lut: Option<&[[u8; 4]; 256]>,
     dst_row: &mut [u8],
 ) {
     let w = sx.len();
@@ -1193,6 +2288,30 @@ fn sample_row(
                 }
             }
         }
+        DirectSource::StencilPixmap(pixmap) => {
+            let src_w = usize::from(pixmap.width());
+            let data = pixmap.data_as_u8_slice();
+            let src_px = data[sy * src_w * 4..(sy + 1) * src_w * 4]
+                .as_chunks::<4>()
+                .0;
+            if is_unit {
+                for (dst, &p) in dst_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(&src_px[x0..x0 + w])
+                {
+                    let inv_a = 255 - p[3];
+                    *dst = [p[0] + inv_a, p[1] + inv_a, p[2] + inv_a, 255];
+                }
+            } else {
+                for (dst, &x) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(sx) {
+                    let p = src_px[x as usize];
+                    let inv_a = 255 - p[3];
+                    *dst = [p[0] + inv_a, p[1] + inv_a, p[2] + inv_a, 255];
+                }
+            }
+        }
         DirectSource::OwnedRgb { data, width, .. } => {
             let src_w = *width as usize;
             let src_row = &data[sy * src_w * 3..(sy + 1) * src_w * 3];
@@ -1203,6 +2322,53 @@ fn sample_row(
             let src_row = &data[sy * src_w..(sy + 1) * src_w];
             sample_luma_row(level, src_row, sx, is_unit, x0, dst_row);
         }
+        DirectSource::OwnedStencilLuma { data, width, .. } => {
+            let lut = stencil_lut.expect("stencil LUT initialized");
+            let src_w = *width as usize;
+            let src_row = &data[sy * src_w..(sy + 1) * src_w];
+            let dst_px = dst_row.as_chunks_mut::<4>().0;
+            if is_unit {
+                for (dst, &a) in dst_px.iter_mut().zip(&src_row[x0..x0 + w]) {
+                    *dst = lut[usize::from(a)];
+                }
+            } else {
+                for (dst, &x) in dst_px.iter_mut().zip(sx) {
+                    *dst = lut[usize::from(src_row[x as usize])];
+                }
+            }
+        }
+        DirectSource::DecodedStencil { decoded, color } => match &**decoded {
+            DecodedStencil::Packed(packed) => {
+                let zero_px = [255, 255, 255, 255];
+                let one_px = [color[0], color[1], color[2], 255];
+                let dst_px = dst_row.as_chunks_mut::<4>().0;
+                if let Some(solid) = packed.row_uniform(sy) {
+                    dst_px.fill(if solid != 0 { one_px } else { zero_px });
+                } else {
+                    let row = &packed.data[sy * packed.stride..(sy + 1) * packed.stride];
+                    for (dst, &x) in dst_px.iter_mut().zip(sx) {
+                        let xi = x as usize;
+                        let bit = (row[xi >> 3] >> (7 - (xi & 7))) & 1;
+                        *dst = if bit != 0 { one_px } else { zero_px };
+                    }
+                }
+            }
+            DecodedStencil::Luma(luma) => {
+                let lut = stencil_lut.expect("stencil LUT initialized");
+                let src_w = luma.width as usize;
+                let src_row = &luma.data[sy * src_w..(sy + 1) * src_w];
+                let dst_px = dst_row.as_chunks_mut::<4>().0;
+                if is_unit {
+                    for (dst, &a) in dst_px.iter_mut().zip(&src_row[x0..x0 + w]) {
+                        *dst = lut[usize::from(a)];
+                    }
+                } else {
+                    for (dst, &x) in dst_px.iter_mut().zip(sx) {
+                        *dst = lut[usize::from(src_row[x as usize])];
+                    }
+                }
+            }
+        },
         DirectSource::Decoded(decoded) => match &**decoded {
             DecodedRaster::Standard { image, .. } => match image {
                 ImageData::Rgb(rgb) => {
@@ -1217,12 +2383,13 @@ fn sample_row(
                 }
             },
             DecodedRaster::PackedGray(packed) => {
+                let dst_px = dst_row.as_chunks_mut::<4>().0;
                 if let Some(solid) = packed.row_uniform(sy) {
                     let px = [solid, solid, solid, 255];
-                    dst_row.as_chunks_mut::<4>().0.fill(px);
+                    dst_px.fill(px);
                 } else {
                     let row = &packed.data[sy * packed.stride..(sy + 1) * packed.stride];
-                    for (dst, &x) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(sx) {
+                    for (dst, &x) in dst_px.iter_mut().zip(sx) {
                         let xi = x as usize;
                         let bit = (row[xi >> 3] >> (7 - (xi & 7))) & 1;
                         let g = if bit != 0 { 255 } else { 0 };
