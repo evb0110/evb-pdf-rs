@@ -25,16 +25,52 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::rc::Rc;
 
-const MAX_CACHED_PAGE_TREE_OBJECTS: usize = 256;
+const MAX_CACHED_PAGE_TREE_OBJECTS: usize = 512;
+const MAX_CACHED_PAGE_TREE_NODES: usize = 4_096;
+const MAX_CACHED_PAGE_TREE_KID_REFS: usize = 524_288;
 const MAX_CACHED_PAGE_BRANCHES: usize = 4_096;
+
+/// Compact cached `/Pages` internal node: stores child references as 8-byte
+/// `ObjectId`s behind an `Rc` instead of cloning a `lopdf::Object::Array`
+/// (`/Kids`) into every per-page `lopdf::Document`.
+#[derive(Clone)]
+pub(super) struct CachedPagesNode {
+    pub(super) resolved_id: ObjectId,
+    pub(super) declared_count: u64,
+    pub(super) kids: Rc<Vec<ObjectId>>,
+    pub(super) count_matches_kids: bool,
+}
+
+/// Clones a `/Pages` ancestor dictionary without its `/Kids` array so
+/// downstream inherited-attribute lookups (`/MediaBox`, `/CropBox`, `/Rotate`,
+/// `/UserUnit`, `/Resources`, `/Parent`, `/Type`) never pay O(N_pages) clone
+/// cost on large flat page trees.
+fn clone_dict_without_kids(dict: &lopdf::Dictionary) -> lopdf::Dictionary {
+    let mut out = lopdf::Dictionary::new();
+    for (key, value) in dict.iter() {
+        if key.as_slice() != b"Kids" {
+            out.set(key.clone(), value.clone());
+        }
+    }
+    out
+}
 
 /// Bounded session-scoped cache of parsed `/Catalog`, `/Pages` tree nodes, and
 /// verified `page_number -> (page_id, raw_ancestors)` branches so large
-/// documents do not re-parse the root `/Pages` `/Kids` array on every page.
+/// documents resolve pages in O(depth) without cloning `/Kids` on every page.
 #[derive(Default)]
 pub struct PageTreeCache {
-    /// Cached `/Catalog` and `/Pages` dictionaries (never page content or images).
-    pub(super) tree_objects: HashMap<ObjectId, Object>,
+    /// Cached `/Catalog`, alias refs, and `/Pages` ancestor dictionaries with
+    /// `/Kids` stripped (never page content, images, or large `/Kids` arrays).
+    pub(super) inherited_objects: HashMap<ObjectId, Object>,
+    /// Validated `(root_id, root_pages_id, page_count)` once observed.
+    pub(super) root_info: Option<(ObjectId, ObjectId, u32)>,
+    /// Compact parsed `/Pages` nodes keyed by raw `node_id`.
+    pub(super) pages_nodes: HashMap<ObjectId, CachedPagesNode>,
+    /// Total cached kid `ObjectId`s across `pages_nodes` (bounds memory).
+    pub(super) total_cached_kid_refs: usize,
+    /// Lazily populated child counts for nested `/Pages` nodes (`!count_matches_kids`).
+    pub(super) nested_kid_counts: HashMap<ObjectId, Vec<Option<u64>>>,
     /// Verified `(verified_page_id, raw_ancestors)` per 1-based page number.
     pub(super) branches: HashMap<u32, (ObjectId, Vec<ObjectId>)>,
 }
@@ -44,10 +80,101 @@ impl PageTreeCache {
         self.branches.get(&page_number).cloned()
     }
 
-    pub(super) fn seed_tree_objects(&self, target: &mut lopdf::Document) {
-        for (&id, obj) in &self.tree_objects {
-            target.objects.entry(id).or_insert_with(|| obj.clone());
+    pub(super) fn seed_object_chain(
+        &self,
+        target: &mut lopdf::Document,
+        start_id: ObjectId,
+        branch_child: Option<ObjectId>,
+    ) {
+        let mut current = start_id;
+        for _ in 0..crate::types::PDF_REFERENCE_LIMIT {
+            let Some(obj) = self.inherited_objects.get(&current) else {
+                break;
+            };
+            let next = match obj {
+                Object::Reference(next_id) => Some(*next_id),
+                _ => None,
+            };
+            target
+                .objects
+                .entry(current)
+                .or_insert_with(|| match (obj, branch_child) {
+                    (Object::Dictionary(dict), Some(child_id)) => {
+                        let mut cloned = dict.clone();
+                        cloned.set("Kids", Object::Array(vec![Object::Reference(child_id)]));
+                        Object::Dictionary(cloned)
+                    }
+                    _ => obj.clone(),
+                });
+            match next {
+                Some(next_id) if next_id != current => current = next_id,
+                _ => break,
+            }
         }
+    }
+
+    pub(super) fn seed_branch_objects(
+        &self,
+        target: &mut lopdf::Document,
+        ancestors: &[ObjectId],
+        page_id: ObjectId,
+    ) {
+        if let Ok(root_id) = target.trailer.get(b"Root").and_then(Object::as_reference) {
+            self.seed_object_chain(target, root_id, None);
+        }
+        for (i, &ancestor_id) in ancestors.iter().enumerate() {
+            let child_id = ancestors.get(i + 1).copied().unwrap_or(page_id);
+            self.seed_object_chain(target, ancestor_id, Some(child_id));
+        }
+    }
+
+    pub(super) fn record_branch_only(
+        &mut self,
+        page_number: u32,
+        page_id: ObjectId,
+        ancestors: &[ObjectId],
+    ) {
+        if self.branches.len() < MAX_CACHED_PAGE_BRANCHES {
+            self.branches
+                .insert(page_number, (page_id, ancestors.to_vec()));
+        }
+    }
+
+    pub(super) fn record_pages_node(
+        &mut self,
+        raw_id: ObjectId,
+        resolved_id: ObjectId,
+        declared_count: u64,
+        kids: Vec<ObjectId>,
+        doc: &lopdf::Document,
+    ) -> CachedPagesNode {
+        self.record_inherited_chain(raw_id, doc, true);
+        if let Some(existing) = self.pages_nodes.get(&raw_id) {
+            return existing.clone();
+        }
+        let count_matches_kids = declared_count == u64::try_from(kids.len()).unwrap_or(u64::MAX);
+        let kid_len = kids.len();
+        let node = CachedPagesNode {
+            resolved_id,
+            declared_count,
+            kids: Rc::new(kids),
+            count_matches_kids,
+        };
+        if self.pages_nodes.len() < MAX_CACHED_PAGE_TREE_NODES
+            && self
+                .total_cached_kid_refs
+                .checked_add(kid_len)
+                .is_some_and(|total| total <= MAX_CACHED_PAGE_TREE_KID_REFS)
+        {
+            self.total_cached_kid_refs += kid_len;
+            if !count_matches_kids {
+                self.nested_kid_counts
+                    .entry(raw_id)
+                    .or_insert_with(|| vec![None; kid_len]);
+            }
+            self.pages_nodes.insert(raw_id, node.clone());
+        }
+        node
     }
 
     pub(super) fn record_branch(
@@ -55,29 +182,133 @@ impl PageTreeCache {
         page_number: u32,
         page_id: ObjectId,
         ancestors: &[ObjectId],
+        page_count: u32,
         doc: &lopdf::Document,
     ) {
-        if self.branches.len() < MAX_CACHED_PAGE_BRANCHES {
-            self.branches
-                .insert(page_number, (page_id, ancestors.to_vec()));
-        }
+        self.record_branch_only(page_number, page_id, ancestors);
         if let Ok(root_id) = doc.trailer.get(b"Root").and_then(Object::as_reference) {
-            self.record_tree_object(root_id, doc);
+            self.record_inherited_chain(root_id, doc, false);
+            if self.root_info.is_none() {
+                if let Some(&root_pages_id) = ancestors.first() {
+                    self.root_info = Some((root_id, root_pages_id, page_count));
+                }
+            }
         }
         for &ancestor_id in ancestors {
-            self.record_tree_object(ancestor_id, doc);
+            self.record_inherited_chain(ancestor_id, doc, true);
+            if !self.pages_nodes.contains_key(&ancestor_id)
+                && self.pages_nodes.len() < MAX_CACHED_PAGE_TREE_NODES
+            {
+                if let Some((resolved_id, dict)) = Self::resolve_dict_in_doc(doc, ancestor_id) {
+                    if let (Some(declared_count), Some(kids)) = (
+                        Self::extract_declared_count(doc, dict),
+                        Self::extract_direct_kid_refs(doc, dict),
+                    ) {
+                        let _ = self.record_pages_node(
+                            ancestor_id,
+                            resolved_id,
+                            declared_count,
+                            kids,
+                            doc,
+                        );
+                    }
+                }
+            }
         }
     }
 
-    fn record_tree_object(&mut self, id: ObjectId, doc: &lopdf::Document) {
-        if self.tree_objects.len() >= MAX_CACHED_PAGE_TREE_OBJECTS
-            || self.tree_objects.contains_key(&id)
-        {
-            return;
+    fn resolve_dict_in_doc(
+        doc: &lopdf::Document,
+        start_id: ObjectId,
+    ) -> Option<(ObjectId, &lopdf::Dictionary)> {
+        let mut current = start_id;
+        for _ in 0..crate::types::PDF_REFERENCE_LIMIT {
+            match doc.objects.get(&current)? {
+                Object::Reference(next) if *next != current => current = *next,
+                Object::Dictionary(dict) => return Some((current, dict)),
+                _ => return None,
+            }
         }
-        if let Some(obj) = doc.objects.get(&id) {
-            if !matches!(obj, Object::Stream(_)) {
-                self.tree_objects.insert(id, obj.clone());
+        None
+    }
+
+    fn extract_declared_count(doc: &lopdf::Document, dict: &lopdf::Dictionary) -> Option<u64> {
+        let mut obj = dict.get(b"Count").ok()?;
+        for _ in 0..crate::types::PDF_REFERENCE_LIMIT {
+            match obj {
+                Object::Reference(id) => obj = doc.objects.get(id)?,
+                Object::Integer(n) if *n >= 0 => return u64::try_from(*n).ok(),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn extract_direct_kid_refs(
+        doc: &lopdf::Document,
+        dict: &lopdf::Dictionary,
+    ) -> Option<Vec<ObjectId>> {
+        let mut obj = dict.get(b"Kids").ok()?;
+        for _ in 0..crate::types::PDF_REFERENCE_LIMIT {
+            match obj {
+                Object::Reference(id) => obj = doc.objects.get(id)?,
+                Object::Array(items) => {
+                    let mut kids = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Object::Reference(kid_id) = item else {
+                            return None;
+                        };
+                        kids.push(*kid_id);
+                    }
+                    return Some(kids);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    pub(super) fn record_inherited_chain(
+        &mut self,
+        start_id: ObjectId,
+        doc: &lopdf::Document,
+        strip_kids: bool,
+    ) {
+        let mut current = start_id;
+        for _ in 0..crate::types::PDF_REFERENCE_LIMIT {
+            if self.inherited_objects.len() >= MAX_CACHED_PAGE_TREE_OBJECTS * 2 {
+                return;
+            }
+            let Some(obj) = doc.objects.get(&current) else {
+                return;
+            };
+            match obj {
+                Object::Reference(next_id) => {
+                    self.inherited_objects
+                        .entry(current)
+                        .or_insert_with(|| Object::Reference(*next_id));
+                    if *next_id == current {
+                        return;
+                    }
+                    current = *next_id;
+                }
+                Object::Dictionary(dict) => {
+                    self.inherited_objects.entry(current).or_insert_with(|| {
+                        if strip_kids && dict.has(b"Kids") {
+                            Object::Dictionary(clone_dict_without_kids(dict))
+                        } else {
+                            Object::Dictionary(dict.clone())
+                        }
+                    });
+                    return;
+                }
+                Object::Stream(_) => return,
+                other => {
+                    self.inherited_objects
+                        .entry(current)
+                        .or_insert_with(|| other.clone());
+                    return;
+                }
             }
         }
     }

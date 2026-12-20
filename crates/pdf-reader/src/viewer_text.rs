@@ -346,7 +346,9 @@ fn read_page_text_with_limits_and_cache<S: ByteSource>(
             Ok(content) => content,
             Err(_) => return Ok(b"null".to_vec()),
         };
-    let mut output = BoundedPdfWriter::new(limits.max_output_json_bytes);
+    let capacity_hint = content.items.len().saturating_mul(160).clamp(256, 65_536);
+    let mut output =
+        BoundedPdfWriter::new_with_capacity(limits.max_output_json_bytes, capacity_hint);
     let result = serde_json::to_writer(&mut output, &content);
     if output.limit_exceeded {
         return Ok(b"null".to_vec());

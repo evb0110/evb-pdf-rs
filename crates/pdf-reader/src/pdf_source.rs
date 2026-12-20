@@ -5199,4 +5199,234 @@ mod tests {
             "strict verify must reject stream missing endobj"
         );
     }
+
+    #[test]
+    fn persistent_page_tree_cache_matches_uncached_across_flat_nested_and_edge_trees() {
+        let build_pdf = |objects: &[(u32, String)]| -> Vec<u8> {
+            let max_id = objects.iter().map(|(id, _)| *id).max().unwrap_or(0);
+            let mut offsets = vec![None; (max_id as usize) + 1];
+            let mut pdf = b"%PDF-1.4\n".to_vec();
+            for (id, body) in objects {
+                offsets[*id as usize] = Some(pdf.len());
+                pdf.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+            }
+            let xref = pdf.len();
+            pdf.extend_from_slice(
+                format!("xref\n0 {}\n0000000000 65535 f \n", max_id + 1).as_bytes(),
+            );
+            for offset in offsets.iter().skip(1) {
+                if let Some(off) = offset {
+                    pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+                } else {
+                    pdf.extend_from_slice(b"0000000000 65535 f \n");
+                }
+            }
+            pdf.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                    max_id + 1
+                )
+                .as_bytes(),
+            );
+            pdf
+        };
+
+        // 1. Flat 120-page tree with inherited /MediaBox, /Rotate, and /Resources,
+        //    plus a page-text stream on every page.
+        let mut flat_objs: Vec<(u32, String)> = Vec::new();
+        let mut kids = String::new();
+        for p in 0..120u32 {
+            let page_id = 10 + p * 2;
+            let content_id = page_id + 1;
+            kids.push_str(&format!("{page_id} 0 R "));
+            let stream = format!("BT /F1 12 Tf 72 700 Td (Page {}) Tj ET", p + 1);
+            flat_objs.push((
+                page_id,
+                format!("<< /Type /Page /Parent 2 0 R /Contents {content_id} 0 R >>"),
+            ));
+            flat_objs.push((
+                content_id,
+                format!(
+                    "<< /Length {} >>\nstream\n{stream}\nendstream",
+                    stream.len()
+                ),
+            ));
+        }
+        flat_objs.insert(0, (1, "<< /Type /Catalog /Pages 2 0 R >>".to_string()));
+        flat_objs.insert(
+            1,
+            (
+                2,
+                format!(
+                    "<< /Type /Pages /Kids [{kids}] /Count 120 /MediaBox [0 0 612 792] /Rotate 90 /Resources << /Font << /F1 3 0 R >> >> >>"
+                ),
+            ),
+        );
+        flat_objs.insert(
+            2,
+            (
+                3,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            ),
+        );
+        let flat_pdf = build_pdf(&flat_objs);
+        let flat_len = flat_pdf.len() as u64;
+        let mut persistent =
+            ViewerSourceSession::persistent(flat_pdf.as_slice(), flat_len).unwrap();
+        for page_number in [1u32, 2, 17, 60, 119, 120, 17] {
+            let page_q = format!(r#"{{"kind":"page","pageNumber":{page_number}}}"#);
+            let text_q = format!(r#"{{"kind":"text","pageNumber":{page_number},"options":{{}}}}"#);
+            let mut fresh = ViewerSourceSession::request(flat_pdf.as_slice(), flat_len).unwrap();
+            let got_page = persistent.read_viewer_data(page_q.as_bytes()).unwrap();
+            let exp_page = fresh.read_viewer_data(page_q.as_bytes()).unwrap();
+            assert_eq!(
+                got_page, exp_page,
+                "flat page {page_number} metadata mismatch"
+            );
+            let got_text = persistent.read_viewer_data(text_q.as_bytes()).unwrap();
+            let exp_text = fresh.read_viewer_data(text_q.as_bytes()).unwrap();
+            assert_eq!(got_text, exp_text, "flat page {page_number} text mismatch");
+            let got_slice = persistent
+                .read_viewer_slice_with_prefix(page_number, b"{}", 0)
+                .unwrap();
+            let exp_slice = fresh
+                .read_viewer_slice_with_prefix(page_number, b"{}", 0)
+                .unwrap();
+            assert_eq!(
+                got_slice, exp_slice,
+                "flat page {page_number} slice mismatch"
+            );
+        }
+        // Out-of-range queries must error identically on persistent and fresh sessions.
+        for bad_page in [0u32, 121] {
+            let q = format!(r#"{{"kind":"page","pageNumber":{bad_page}}}"#);
+            let mut fresh = ViewerSourceSession::request(flat_pdf.as_slice(), flat_len).unwrap();
+            assert_eq!(
+                persistent
+                    .read_viewer_data(q.as_bytes())
+                    .unwrap_err()
+                    .to_string(),
+                fresh
+                    .read_viewer_data(q.as_bytes())
+                    .unwrap_err()
+                    .to_string()
+            );
+        }
+
+        // 2. Nested 3-level tree with indirect /Kids + /Count, omitted /Type on
+        //    leaf and intermediate nodes, aliased page ref, and inherited attributes.
+        let nested_objs = vec![
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".to_string()),
+            (
+                2,
+                "<< /Type /Pages /Kids 4 0 R /Count 5 0 R /MediaBox [0 0 500 700] >>".to_string(),
+            ),
+            (3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string()),
+            (4, "[6 0 R 7 0 R 8 0 R]".to_string()),
+            (5, "5".to_string()),
+            // Kid 0: untyped /Pages node with 2 pages and inherited Rotate=180
+            (6, "<< /Parent 2 0 R /Kids [10 0 R 11 0 R] /Count 2 /Rotate 180 >>".to_string()),
+            // Kid 1: direct /Page (omitted /Type)
+            (7, "<< /Parent 2 0 R /MediaBox [0 0 400 600] /Contents 20 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_string()),
+            // Kid 2: /Pages node with 2 pages (one is an alias 12 -> 13)
+            (8, "<< /Type /Pages /Parent 2 0 R /Kids [12 0 R 14 0 R] /Count 2 /Rotate 270 >>".to_string()),
+            (10, "<< /Type /Page /Parent 6 0 R /Contents 21 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_string()),
+            (11, "<< /Type /Page /Parent 6 0 R /Contents 22 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_string()),
+            (12, "13 0 R".to_string()),
+            (13, "<< /Type /Page /Parent 8 0 R /Contents 23 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_string()),
+            (14, "<< /Type /Page /Parent 8 0 R /Contents 24 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_string()),
+            (20, "<< /Length 31 >>\nstream\nBT /F1 10 Tf 10 10 Td (P3) Tj ET\nendstream".to_string()),
+            (21, "<< /Length 31 >>\nstream\nBT /F1 10 Tf 10 10 Td (P1) Tj ET\nendstream".to_string()),
+            (22, "<< /Length 31 >>\nstream\nBT /F1 10 Tf 10 10 Td (P2) Tj ET\nendstream".to_string()),
+            (23, "<< /Length 31 >>\nstream\nBT /F1 10 Tf 10 10 Td (P4) Tj ET\nendstream".to_string()),
+            (24, "<< /Length 31 >>\nstream\nBT /F1 10 Tf 10 10 Td (P5) Tj ET\nendstream".to_string()),
+        ];
+        let nested_pdf = build_pdf(&nested_objs);
+        let nested_len = nested_pdf.len() as u64;
+        let mut nested_persistent =
+            ViewerSourceSession::persistent(nested_pdf.as_slice(), nested_len).unwrap();
+        for page_number in [1u32, 5, 3, 2, 4, 1, 4] {
+            let page_q = format!(r#"{{"kind":"page","pageNumber":{page_number}}}"#);
+            let text_q = format!(r#"{{"kind":"text","pageNumber":{page_number},"options":{{}}}}"#);
+            let mut fresh =
+                ViewerSourceSession::request(nested_pdf.as_slice(), nested_len).unwrap();
+            assert_eq!(
+                nested_persistent
+                    .read_viewer_data(page_q.as_bytes())
+                    .unwrap(),
+                fresh.read_viewer_data(page_q.as_bytes()).unwrap(),
+                "nested page {page_number} metadata mismatch"
+            );
+            assert_eq!(
+                nested_persistent
+                    .read_viewer_data(text_q.as_bytes())
+                    .unwrap(),
+                fresh.read_viewer_data(text_q.as_bytes()).unwrap(),
+                "nested page {page_number} text mismatch"
+            );
+            assert_eq!(
+                nested_persistent
+                    .read_viewer_slice_with_prefix(page_number, b"{}", 0)
+                    .unwrap(),
+                fresh
+                    .read_viewer_slice_with_prefix(page_number, b"{}", 0)
+                    .unwrap(),
+                "nested page {page_number} slice mismatch"
+            );
+        }
+
+        // 3. Tricky /Count == /Kids.len() node with empty /Pages(0) + /Page + /Pages(2).
+        let tricky_objs = vec![
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".to_string()),
+            (
+                2,
+                "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 100 100] >>"
+                    .to_string(),
+            ),
+            (
+                3,
+                "<< /Type /Pages /Parent 2 0 R /Kids [] /Count 0 >>".to_string(),
+            ),
+            (4, "<< /Type /Page /Parent 2 0 R >>".to_string()),
+            (
+                5,
+                "<< /Type /Pages /Parent 2 0 R /Kids [6 0 R 7 0 R] /Count 2 >>".to_string(),
+            ),
+            (6, "<< /Type /Page /Parent 5 0 R >>".to_string()),
+            (7, "<< /Type /Page /Parent 5 0 R >>".to_string()),
+        ];
+        let tricky_pdf = build_pdf(&tricky_objs);
+        let tricky_len = tricky_pdf.len() as u64;
+        let mut tricky_persistent =
+            ViewerSourceSession::persistent(tricky_pdf.as_slice(), tricky_len).unwrap();
+        for page_number in [1u32, 2, 3, 1, 3] {
+            let page_q = format!(r#"{{"kind":"page","pageNumber":{page_number}}}"#);
+            let mut fresh =
+                ViewerSourceSession::request(tricky_pdf.as_slice(), tricky_len).unwrap();
+            assert_eq!(
+                tricky_persistent
+                    .read_viewer_data(page_q.as_bytes())
+                    .unwrap(),
+                fresh.read_viewer_data(page_q.as_bytes()).unwrap(),
+                "tricky page {page_number} metadata mismatch"
+            );
+        }
+
+        // 4. Verify direct PageJson serialization matches serde_json::json! byte-for-byte.
+        let p1_bytes = persistent
+            .read_viewer_data(br#"{"kind":"page","pageNumber":1}"#)
+            .unwrap();
+        let expected_json = serde_json::to_vec(&serde_json::json!({
+            "kind": "page",
+            "pageNumber": 1,
+            "ref": {"num": 10, "gen": 0},
+            "view": [0.0, 0.0, 612.0, 792.0],
+            "rotation": 90,
+            "userUnit": 1.0,
+            "hasAnnotations": false,
+            "hasStructure": false
+        }))
+        .unwrap();
+        assert_eq!(p1_bytes, expected_json);
+    }
 }
