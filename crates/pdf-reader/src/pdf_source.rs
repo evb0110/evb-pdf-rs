@@ -460,13 +460,21 @@ impl<S: ByteSource> SourcePdf<S> {
         Ok(pdf)
     }
 
-    /// The effective trailer's non-null `/Encrypt` entry, read from the index alone.
-    pub fn trailer_encrypt_entry(bytes: &S, len: u64) -> Result<Option<Object>> {
+    /// The merged trailer, with the object number and `/Prev` offset an
+    /// appended revision would use.
+    pub(crate) fn trailer_for_append(bytes: &S, len: u64) -> Result<(Dictionary, u32, u64)> {
         let mut reader = Reader::new(bytes, len)?;
         reader.track_reals = false;
-        Ok(reader
-            .index()?
-            .trailer
+        let index = reader.index()?;
+        let free = index.max_number.checked_add(1);
+        let free = free.ok_or_else(|| corrupt("PDF has no free object number"))?;
+        Ok((index.trailer, free, index.start))
+    }
+
+    /// The effective trailer's non-null `/Encrypt` entry, read from the index alone.
+    pub fn trailer_encrypt_entry(bytes: &S, len: u64) -> Result<Option<Object>> {
+        Ok(Self::trailer_for_append(bytes, len)?
+            .0
             .get(b"Encrypt")
             .ok()
             .filter(|v| !matches!(v, Object::Null))

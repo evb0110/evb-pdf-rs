@@ -958,3 +958,92 @@ fn reader_request_runner_speaks_eppo_v6_for_op54_op55_close_and_rejects_other_op
         Some(NativeErrorCode::InvalidRequest)
     );
 }
+
+/// A one-page AES-256 (revision 6) file whose `/Encrypt` dictionary sits
+/// directly in the trailer, as MuPDF writes it.
+fn direct_encrypt_dictionary_pdf(user_password: &str) -> Vec<u8> {
+    use lopdf::encryption::crypt_filters::{Aes256CryptFilter, CryptFilter};
+    use lopdf::{
+        dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions, Stream,
+        StringFormat,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let mut document = Document::with_version("1.7");
+    let id = Object::String(vec![7; 16], StringFormat::Hexadecimal);
+    document.trailer.set("ID", vec![id.clone(), id]);
+    let content = document.add_object(Stream::new(dictionary! {}, b"0 0 10 10 re f".to_vec()));
+    let pages = document.new_object_id();
+    let page = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 100.into()],
+        "Contents" => content,
+    });
+    document.set_object(
+        pages,
+        dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 },
+    );
+    let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    document.trailer.set("Root", catalog);
+    let filters = BTreeMap::from([(
+        b"StdCF".to_vec(),
+        Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+    )]);
+    let state = EncryptionState::try_from(EncryptionVersion::V5 {
+        encrypt_metadata: true,
+        crypt_filters: filters,
+        file_encryption_key: &[9; 32],
+        stream_filter: b"StdCF".to_vec(),
+        string_filter: b"StdCF".to_vec(),
+        owner_password: "reader",
+        user_password,
+        permissions: Permissions::all(),
+    })
+    .unwrap();
+    document.encrypt(&state).unwrap();
+    let reference = document
+        .trailer
+        .get(b"Encrypt")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let dictionary = document.objects.remove(&reference).unwrap();
+    document.trailer.set("Encrypt", dictionary);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn a_direct_encrypt_dictionary_opens_with_either_password_only() {
+    use crate::decrypt::decrypt_source_to_vec;
+    use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
+
+    let bytes = direct_encrypt_dictionary_pdf("test");
+    let decrypt = |password| decrypt_source_to_vec(bytes.as_slice(), bytes.len() as u64, password);
+    for password in ["test", "reader"] {
+        let plain = decrypt(Some(password)).unwrap().unwrap();
+        let document = lopdf::Document::load_mem(&plain).unwrap();
+        assert!(!document.trailer.has(b"Encrypt"), "{password}");
+        let page = document.page_iter().next().unwrap();
+        assert_eq!(
+            document.get_page_content(page),
+            b"0 0 10 10 re f\n",
+            "{password}"
+        );
+    }
+    for password in [Some("Test"), Some(""), None] {
+        let error = decrypt(password).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<NativeError>().unwrap().code,
+            NativeErrorCode::NeedsPassword,
+            "{password:?}"
+        );
+    }
+
+    let restricted = direct_encrypt_dictionary_pdf("");
+    let opened = decrypt_source_to_vec(restricted.as_slice(), restricted.len() as u64, None);
+    assert!(opened.unwrap().is_some());
+}
