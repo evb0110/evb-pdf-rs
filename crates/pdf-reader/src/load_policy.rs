@@ -1,5 +1,6 @@
 use crate::decrypt::{preflight_declared_default_crypt_filters, preflight_decrypted_crypt_filters};
-use crate::pdf_source::IndirectStreamEnds;
+use crate::pdf_source::{IndirectStreamEnds, SourcePdf};
+use crate::pdf_writer::write_direct_dictionary;
 use crate::types::{
     domain_error, page_tree_damaged, PageTreeResolver, Result, PDF_REFERENCE_LIMIT,
 };
@@ -763,9 +764,29 @@ pub fn load_pdf_bytes_with_policy_and_password(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     ACTIVE_STREAM_LIMIT.store(policy.max_decompressed_stream_bytes, AtomicOrdering::SeqCst);
     OBJECT_STREAM_LIMIT_HIT.store(false, AtomicOrdering::SeqCst);
-    let mut options = policy.lopdf_options();
-    options.password = password.map(str::to_string);
-    let loaded = Document::load_mem_with_options(bytes, options);
+    let load = |input: &[u8]| {
+        let mut options = policy.lopdf_options();
+        options.password = password.map(str::to_string);
+        Document::load_mem_with_options(input, options)
+    };
+    let mut loaded = load(bytes);
+    // lopdf sees no encryption in a direct `/Encrypt` dictionary: it rejects
+    // every password, and without one returns the ciphertext as plaintext.
+    let unread_encryption = match &loaded {
+        Err(LopdfError::InvalidPassword) => true,
+        Ok(document) => matches!(document.trailer.get(b"Encrypt"), Ok(Object::Dictionary(_))),
+        Err(_) => false,
+    };
+    let rewritten = unread_encryption
+        .then(|| with_indirect_encrypt_dictionary(bytes))
+        .flatten();
+    let bytes = match &rewritten {
+        Some(rewritten) => {
+            loaded = load(rewritten);
+            rewritten.as_slice()
+        }
+        None => bytes,
+    };
     if OBJECT_STREAM_LIMIT_HIT.load(AtomicOrdering::SeqCst) {
         return Err(limit_error(format!(
             "PDF object stream exceeds the {}-byte decompression ceiling",
@@ -1913,6 +1934,39 @@ fn validate_page_count(page_count: u64, policy: PdfLoadPolicy) -> Result<()> {
 
 pub fn load_pdf_bytes_with_policy(bytes: &[u8], policy: PdfLoadPolicy) -> Result<Document> {
     load_pdf_bytes_with_policy_and_password(bytes, policy, None)
+}
+
+/// ISO 32000 allows the `/Encrypt` dictionary directly in the trailer (MuPDF
+/// writes it so), but lopdf reads only a reference. Returns `bytes` with an
+/// incremental section that names the same dictionary as an object, or `None`
+/// when the trailer holds no direct one.
+fn with_indirect_encrypt_dictionary(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (trailer, id, previous) = SourcePdf::trailer_for_append(&bytes, bytes.len() as u64).ok()?;
+    let Ok(Object::Dictionary(encrypt)) = trailer.get(b"Encrypt") else {
+        return None;
+    };
+    let header = bytes.windows(5).position(|window| window == b"%PDF-")?;
+
+    let mut section = Dictionary::new();
+    section.set("Size", i64::from(id) + 1);
+    section.set("Prev", i64::try_from(previous).ok()?);
+    section.set("Encrypt", Object::Reference((id, 0)));
+    for key in [b"Root".as_slice(), b"Info", b"ID"] {
+        if let Ok(value) = trailer.get(key) {
+            section.set(key, value.clone());
+        }
+    }
+    let mut out = bytes.to_vec();
+    out.push(b'\n');
+    let object = out.len() - header;
+    out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+    write_direct_dictionary(&mut out, encrypt).ok()?;
+    out.extend_from_slice(b"\nendobj\n");
+    let table = out.len() - header;
+    out.extend_from_slice(format!("xref\n{id} 1\n{object:010} 00000 n \ntrailer\n").as_bytes());
+    write_direct_dictionary(&mut out, &section).ok()?;
+    out.extend_from_slice(format!("\nstartxref\n{table}\n%%EOF\n").as_bytes());
+    Some(out)
 }
 
 /// Best-effort read of the `/Encrypt` dictionary's `/Filter` name for inputs
