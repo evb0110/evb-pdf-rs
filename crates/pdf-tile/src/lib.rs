@@ -57,7 +57,7 @@ pub const MAX_TILE_WIDTH: u32 = 65_408;
 /// The vertical span only needs rounding to a four-pixel tile in a u16.
 pub const MAX_TILE_HEIGHT: u32 = 65_532;
 
-/// General pixel limit for an Image XObject or mask. See MAX_FAX_PIXELS for single scans.
+/// General pixel limit for an Image XObject or mask. Some direct scans have separate limits.
 pub const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 /// One unmasked, single-use bilevel fax scan can stay in the renderer's
 /// one-channel path, including A3 pages scanned at 600 DPI.
@@ -165,8 +165,8 @@ impl SinglePageSlice {
         Self::open_data(pdf_data, ImageBudget::default())
     }
 
-    /// Parse an owned slice with a caller-supplied budget for large images.
-    /// The ordinary open methods and browser ABI keep their existing limits.
+    /// Parse an owned slice with a caller-supplied image work and cache budget.
+    /// The budget can also opt in to streaming large Flate images.
     pub fn open_with_image_budget(
         pdf_bytes: Vec<u8>,
         budget: ImageBudget,

@@ -4,9 +4,10 @@
 //! resolution, then apply the ordinary horizontal filter at the full phase.
 use evb_pdf_wasm_support::NativeError;
 use hayro_interpret::{hayro_syntax::object::Stream, RasterImage};
+use zune_jpeg::{JpegScale, ScanlineReadStatus};
 
 use super::{HermiteWeights, PRECISION, ROUNDING_CONST};
-use crate::bands::{Layout, Samples};
+use crate::bands::{jpeg, Layout, Samples};
 use crate::render::{image::ImagePlanes, GlobalState};
 use crate::validate::too_large;
 
@@ -16,6 +17,86 @@ pub(in crate::render) fn render(
     layout: Layout,
     size: (u32, u32),
     region: (u32, u32, u32, u32),
+) -> Result<Vec<u8>, NativeError> {
+    let bands = &global.bands;
+    let stream = image.stream();
+    if layout.is_jpeg() {
+        let data = stream.raw_data();
+        let mut decoder = jpeg::decoder(&data, layout)?;
+        for scale in [JpegScale::Eighth, JpegScale::Quarter, JpegScale::Half] {
+            let (width, height) = decoder
+                .scaled_dimensions(scale)
+                .ok_or_else(|| too_large("Invalid scaled JPEG dimensions"))?;
+            // The codec holds up to three padded i16 planes alongside the
+            // packed RGB output. Use rows if that would exceed about 180 MB.
+            if width >= size.0 as usize
+                && height >= size.1 as usize
+                && width.next_multiple_of(16) * height.next_multiple_of(16) <= 20_000_000
+            {
+                let reduced = layout.resized(width as u32, height as u32);
+                let stride = reduced.row();
+                let mut pixels = vec![0; stride * height];
+                decoder
+                    .decode_scaled_into(scale, &mut pixels)
+                    .map_err(jpeg::decode_error)?;
+                drop(decoder);
+                return resample(global, image, reduced, size, region, |y, row, _| {
+                    row.copy_from_slice(&pixels[y * stride..][..stride]);
+                    Ok(())
+                });
+            }
+        }
+
+        let mut scanlines = decoder.scanline_output();
+        scanlines.start().map_err(jpeg::decode_error)?;
+        return resample(global, image, layout, size, region, |y, row, _| {
+            while scanlines.output_scanline() < y {
+                bands.budget.check()?;
+                let skip = y - scanlines.output_scanline();
+                if !matches!(
+                    scanlines.skip_scanlines(skip).map_err(jpeg::decode_error)?,
+                    ScanlineReadStatus::RowsProcessed { rows: 1.. }
+                ) {
+                    return Err(jpeg::decode_error("Missing JPEG rows"));
+                }
+            }
+            match scanlines
+                .read_scanlines(row, row.len())
+                .map_err(jpeg::decode_error)?
+            {
+                ScanlineReadStatus::RowsProcessed { rows: 1 } => Ok(()),
+                _ => Err(jpeg::decode_error("Missing JPEG row")),
+            }
+        });
+    }
+
+    let mut input = bands.plane(stream);
+    let mut opacity = stream
+        .dict()
+        .get::<Stream<'_>>(b"SMask")
+        .as_ref()
+        .map(|mask| bands.plane(mask));
+    let mut next = 0;
+    resample(global, image, layout, size, region, |y, row, mask| {
+        while next <= y {
+            bands.budget.check()?;
+            input.read_row(layout, row)?;
+            if let Some(alpha) = &mut opacity {
+                alpha.read(mask)?;
+            }
+            next += 1;
+        }
+        Ok(())
+    })
+}
+
+fn resample(
+    global: &GlobalState,
+    image: &RasterImage<'_>,
+    layout: Layout,
+    size: (u32, u32),
+    region: (u32, u32, u32, u32),
+    mut read: impl FnMut(usize, &mut [u8], &mut [u8]) -> Result<(), NativeError>,
 ) -> Result<Vec<u8>, NativeError> {
     let bands = &global.bands;
     let weights = |input: u32, output: u32| {
@@ -52,13 +133,6 @@ pub(in crate::render) fn render(
     };
     let (left, right) = support(hw.as_deref(), x0, x1);
     let (top, bottom) = support(vw.as_deref(), y0, y1);
-    let stream = image.stream();
-    let mut input = bands.plane(stream);
-    let mut opacity = stream
-        .dict()
-        .get::<Stream<'_>>(b"SMask")
-        .as_ref()
-        .map(|mask| bands.plane(mask));
     let mut samples = vec![0; layout.row()];
     let mut converted = Vec::new();
     let mut mask = vec![0; layout.width as usize];
@@ -66,15 +140,9 @@ pub(in crate::render) fn render(
     let mut sums = [vec![ROUNDING_CONST; span], vec![ROUNDING_CONST; span]];
     let mut vertical = vec![0; span];
     let mut next = y0;
-    for sy in 0..bottom {
+    for sy in top..bottom {
         bands.budget.check()?;
-        input.read_row(layout, &mut samples)?;
-        if let Some(alpha) = &mut opacity {
-            alpha.read(&mut mask)?;
-        }
-        if sy < top {
-            continue;
-        }
+        read(sy, &mut samples, &mut mask)?;
         let cols = (right - left) as u32;
         let channels = layout.samples.channels();
         let cropped = || &samples[left * channels..right * channels];
