@@ -360,6 +360,15 @@ impl SinglePageSlice {
             + pictures
     }
 
+    /// While `hold` is true, the last picture too large for the cache budget
+    /// stays decoded between tiles, so a run of tiles decodes it once. The
+    /// caller ends the run with `false`, which frees the picture.
+    pub fn hold_oversized_picture(&self, hold: bool) {
+        self.pdf.with_dependent(|_, cache| {
+            cache.image_cache.borrow_mut().hold_oversized(hold);
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn pdf_data_ptr(&self) -> *const u8 {
         self.pdf.borrow_owner().data().as_ref().as_ptr()

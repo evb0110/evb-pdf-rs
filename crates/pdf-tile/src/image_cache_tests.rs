@@ -961,6 +961,51 @@ fn desktop_cache_retains_a_300_dpi_rgb_plane_across_tiles() {
 }
 
 #[test]
+fn a_held_oversized_picture_draws_the_same_tiles_and_is_freed_on_request() {
+    let (width, height) = (300usize, 400usize);
+    let gray: Vec<u8> = (0..width * height)
+        .map(|i| ((i * 37 + (i / width) * 13) & 0xff) as u8)
+        .collect();
+    let picture = stream(
+        &format!("/Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"),
+        &miniz_oxide::deflate::compress_to_vec_zlib(&gray, 1),
+    );
+    let pdf = page_pdf(
+        vec![picture],
+        (150.0, 200.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 150 0 0 200 0 0 cm /Im Do Q 1 0 0 rg 5.3 5.7 40 60 re f",
+    );
+    let open = || {
+        let mut slice = SinglePageSlice::open(pdf.clone()).unwrap();
+        slice.set_image_budget(1000);
+        slice
+    };
+    let (mut plain, mut held) = (open(), open());
+    held.hold_oversized_picture(true);
+    for matrix in [
+        [1.3, 0.0, 0.0, -1.3, 0.0, 260.0],
+        [3.1, 0.0, 0.0, -3.1, -40.25, 620.5],
+        [0.0, 1.7, 1.7, 0.0, 0.0, 0.0],
+    ] {
+        for (x, y) in [(0.0, 0.0), (64.0, 0.0), (128.0, 64.0)] {
+            let mut tile = matrix;
+            tile[4] -= x;
+            tile[5] -= y;
+            let bg = TileBackground::OpaqueWhite;
+            assert_eq!(
+                held.render_tile(64, 64, bg, tile).unwrap(),
+                plain.render_tile(64, 64, bg, tile).unwrap()
+            );
+            assert_eq!(plain.retained_bytes(), pdf.len());
+            assert_eq!(held.retained_bytes(), pdf.len() + gray.len());
+        }
+    }
+    held.hold_oversized_picture(false);
+    assert_eq!(held.retained_bytes(), pdf.len());
+}
+
+#[test]
 fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
     // Synthetic 10,000 × 16,000 PPM with red and blue halves, encoded using
     // cjpeg -quality 85. Compress the repeated JPEG blocks for the repository.
