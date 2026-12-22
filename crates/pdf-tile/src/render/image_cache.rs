@@ -20,8 +20,8 @@ use rustc_hash::FxHashMap;
 use vello_cpu::peniko::ImageQuality;
 use vello_cpu::Pixmap;
 
-/// Byte budget for everything one page slice retains here.
-pub(crate) const MAX_IMAGE_CACHE_BYTES: usize = 24 * 1024 * 1024;
+/// Default byte budget for everything one page slice retains here.
+const DEFAULT_IMAGE_CACHE_BYTES: usize = 24 * 1024 * 1024;
 /// Maximum byte size of a single whole RGBA8 pixmap built eagerly instead of
 /// cropping to the tile's visible region. Capping at 16 MiB keeps Retina 2x
 /// full-page scans (~8–12 MiB) cached across tiles while still avoiding a
@@ -237,14 +237,14 @@ pub(crate) struct ImageCache {
 }
 
 impl ImageCache {
-    pub(crate) fn new(page_sets_transfer_functions: bool) -> Self {
+    pub(crate) fn new(page_sets_transfer_functions: bool, cache_bytes: Option<usize>) -> Self {
         Self {
             decoded: FxHashMap::default(),
             decoded_stencils: FxHashMap::default(),
             drawn: FxHashMap::default(),
             jpx_dims: FxHashMap::default(),
             bytes: 0,
-            max_bytes: MAX_IMAGE_CACHE_BYTES,
+            max_bytes: cache_bytes.unwrap_or(DEFAULT_IMAGE_CACHE_BYTES),
             clock: 0,
             enabled: !page_sets_transfer_functions,
         }
@@ -733,7 +733,7 @@ mod tests {
 
     #[test]
     fn decoded_image_and_alpha_charge_their_allocations() {
-        let mut cache = ImageCache::new(false);
+        let mut cache = ImageCache::new(false, None);
         let mut raster = decoded(400);
         let DecodedRaster::Standard {
             image: ImageData::Luma(gray),
@@ -754,7 +754,7 @@ mod tests {
 
     #[test]
     fn retained_bytes_stay_within_the_budget_by_evicting_the_least_recently_used() {
-        let mut cache = ImageCache::new(false);
+        let mut cache = ImageCache::new(false, None);
         cache.set_budget(1000);
         cache.insert_decoded(key(1), decoded(400));
         cache.insert_decoded(key(2), decoded(400));

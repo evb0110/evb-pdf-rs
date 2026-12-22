@@ -199,13 +199,14 @@ impl<'a> RenderCache<'a> {
     /// Create a new render cache.
     // EVB: whether the page sets transfer functions decides if images may be cached.
     pub(crate) fn new(page_sets_transfer_functions: bool, bands: crate::bands::Bands) -> Self {
+        let image_cache = ImageCache::new(page_sets_transfer_functions, bands.budget.cache_bytes);
         Self {
             bands: Rc::new(bands),
             interpreter_cache: InterpreterCache::new(),
             outline_cache: Rc::new(RefCell::new(FxHashMap::default())),
             glyph_cache: Rc::new(RefCell::new(GlyphCache::default())),
             hinting_cache: HintingCache::new(),
-            image_cache: Rc::new(RefCell::new(ImageCache::new(page_sets_transfer_functions))),
+            image_cache: Rc::new(RefCell::new(image_cache)),
             hermite_cache: Rc::new(RefCell::new(resample::HermiteWeightsCache::default())),
             cover_image: RefCell::new(None),
         }

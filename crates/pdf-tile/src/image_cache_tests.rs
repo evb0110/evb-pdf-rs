@@ -922,3 +922,37 @@ fn compact_luma_cache_rotation_reuse_and_cover_image_fallbacks() {
         TileBackground::OpaqueWhite,
     );
 }
+
+#[test]
+fn desktop_cache_retains_a_300_dpi_rgb_plane_across_tiles() {
+    for (width, height) in [(2480, 3508), (2550, 3300)] {
+        let bytes = width * height * 3;
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&vec![91; bytes], 1);
+        let pdf = page_pdf(
+            vec![stream(
+                &format!("/Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode"),
+                &compressed,
+            )],
+            (width as f64, height as f64),
+            "/XObject << /Im 1 0 R >>",
+            &format!("q {width} 0 0 {height} 0 0 cm /Im Do Q"),
+        );
+        let mut standard = SinglePageSlice::open(pdf.clone()).unwrap();
+        let budget = super::ImageBudget::new(128 << 20, || false).with_cache_bytes(32 << 20);
+        let mut desktop = SinglePageSlice::open_with_image_budget(pdf, budget.clone()).unwrap();
+        for x in [0.0, -256.0] {
+            let matrix = [1.0, 0.0, 0.0, -1.0, x, height as f64];
+            let bg = TileBackground::OpaqueWhite;
+            let expected = standard.render_tile(256, 128, bg, matrix).unwrap();
+            let pixels = desktop.render_tile(256, 128, bg, matrix).unwrap();
+            assert_eq!(pixels, expected);
+            assert_eq!(&pixels[..4], &[91, 91, 91, 255]);
+            assert_eq!(standard.image_cache_stats(), (0, 0, 0));
+            let (retained, decoded, drawn) = desktop.image_cache_stats();
+            assert_eq!((decoded, drawn), (1, 0));
+            assert!((bytes..=32 << 20).contains(&retained));
+            assert!(desktop.reuse_with_image_budget(&budget));
+        }
+        assert!(!desktop.reuse_with_image_budget(&budget.with_cache_bytes(24 << 20)));
+    }
+}

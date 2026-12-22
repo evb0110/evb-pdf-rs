@@ -13,11 +13,12 @@ use zlib_rs::{Inflate, InflateFlush, Status};
 use crate::validate::too_large;
 use crate::{MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_PIXELS};
 
-/// Caller allowance for processing images a row at a time. The callback
+/// Caller limits on decoded image work and retention. The callback
 /// checks the current request, including when the parsed slice is reused.
 #[derive(Clone, Default)]
 pub struct ImageBudget {
     max_bytes: usize,
+    pub(crate) cache_bytes: Option<usize>,
     cancelled: Option<Rc<dyn Fn() -> bool>>,
 }
 
@@ -26,8 +27,17 @@ impl ImageBudget {
     pub fn new(max_bytes: usize, cancelled: impl Fn() -> bool + 'static) -> Self {
         Self {
             max_bytes,
+            cache_bytes: None,
             cancelled: Some(Rc::new(cancelled)),
         }
+    }
+
+    /// Set the LRU budget for decoded and drawn images in this page slice.
+    /// This never changes the limit on eager whole-image pixmaps or decoding.
+    #[must_use]
+    pub fn with_cache_bytes(mut self, bytes: usize) -> Self {
+        self.cache_bytes = Some(bytes);
+        self
     }
 
     pub(crate) fn check(&self) -> Result<(), NativeError> {
@@ -124,7 +134,9 @@ impl Bands {
 
     pub fn reuse(&mut self, budget: &ImageBudget) -> bool {
         // Keep the validation result only for the allowance that admitted it.
-        if self.budget.max_bytes != budget.max_bytes {
+        if self.budget.max_bytes != budget.max_bytes
+            || self.budget.cache_bytes != budget.cache_bytes
+        {
             return false;
         }
         self.budget.clone_from(budget);
