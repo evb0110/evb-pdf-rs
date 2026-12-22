@@ -546,7 +546,6 @@ impl ImageCache {
         self.max_bytes = max_bytes;
     }
 
-    #[cfg(test)]
     pub(crate) fn retained_bytes(&self) -> usize {
         self.bytes
     }

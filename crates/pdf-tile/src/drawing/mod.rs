@@ -40,6 +40,20 @@ pub(crate) struct Drawing {
     chunks: Vec<Vec<Segment>>,
 }
 
+impl Drawing {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.program.capacity()
+            + size_of_val(self.fills.as_slice())
+            + size_of_val(self.runs.as_slice())
+            + size_of_val(self.blocks.as_slice())
+            + self
+                .chunks
+                .iter()
+                .map(|chunk| size_of_val(chunk.as_slice()))
+                .sum::<usize>()
+    }
+}
+
 // Only self-contained, straight-edge fills qualify. Keep the original PDF
 // bytes, including the fill rule, for every polygon intersecting the tile.
 struct Polygon {

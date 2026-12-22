@@ -937,6 +937,7 @@ fn desktop_cache_retains_a_300_dpi_rgb_plane_across_tiles() {
             "/XObject << /Im 1 0 R >>",
             &format!("q {width} 0 0 {height} 0 0 cm /Im Do Q"),
         );
+        let pdf_bytes = pdf.len();
         let mut standard = SinglePageSlice::open(pdf.clone()).unwrap();
         let budget = super::ImageBudget::new(128 << 20, || false).with_cache_bytes(32 << 20);
         let mut desktop = SinglePageSlice::open_with_image_budget(pdf, budget.clone()).unwrap();
@@ -951,6 +952,8 @@ fn desktop_cache_retains_a_300_dpi_rgb_plane_across_tiles() {
             let (retained, decoded, drawn) = desktop.image_cache_stats();
             assert_eq!((decoded, drawn), (1, 0));
             assert!((bytes..=32 << 20).contains(&retained));
+            assert_eq!(desktop.retained_bytes(), pdf_bytes + retained);
+            assert_eq!(standard.retained_bytes(), pdf_bytes);
             assert!(desktop.reuse_with_image_budget(&budget));
         }
         assert!(!desktop.reuse_with_image_budget(&budget.with_cache_bytes(24 << 20)));

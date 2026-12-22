@@ -345,6 +345,21 @@ impl SinglePageSlice {
         Ok(pixels)
     }
 
+    /// Bytes this page keeps between tiles: its PDF, compiled drawing and
+    /// decoded pictures. The rasterizer's scratch state is not included.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        let pictures = self
+            .pdf
+            .with_dependent(|_, cache| cache.image_cache.borrow().retained_bytes());
+        self.pdf.borrow_owner().data().as_ref().len()
+            + self
+                .drawing
+                .as_ref()
+                .map_or(0, drawing::Drawing::retained_bytes)
+            + pictures
+    }
+
     #[cfg(test)]
     pub(crate) fn pdf_data_ptr(&self) -> *const u8 {
         self.pdf.borrow_owner().data().as_ref().as_ptr()
