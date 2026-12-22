@@ -418,6 +418,16 @@ impl<S: ByteSource> ViewerSourceSession<S> {
         )
     }
 
+    /// Opt in to bounded native viewer replies. File data and query JSON
+    /// cannot select this policy. New sessions use the browser limits.
+    #[cfg(not(any(target_family = "wasm", target_os = "android")))]
+    pub fn use_desktop_limits(&mut self) {
+        self.indexes.limits = crate::viewer_text::Limits::DESKTOP;
+        if let Some(indexes) = &mut self.decrypted_indexes {
+            indexes.limits = self.indexes.limits;
+        }
+    }
+
     /// Retention must not change which streams a read parses eagerly.
     pub fn finish_request(&mut self) {
         self.indexes
@@ -486,8 +496,9 @@ impl<S: ByteSource> ViewerSourceSession<S> {
                 else {
                     return Err(error);
                 };
-                let decrypted_indexes =
+                let mut decrypted_indexes =
                     ViewerIndexes::new(plaintext.as_slice(), plaintext.len() as u64)?;
+                decrypted_indexes.limits = self.indexes.limits;
                 self.decrypted = Some(plaintext);
                 self.decrypted_indexes = Some(decrypted_indexes);
                 self.was_encrypted = true;
@@ -563,6 +574,7 @@ impl<S: ByteSource> ByteSource for SessionOwnedBytes<S> {
 /// A source's cross-reference index for each header mode, built on first use,
 /// and the decoded object streams its loaders share.
 pub struct ViewerIndexes {
+    pub(super) limits: crate::viewer_text::Limits,
     base: u64,
     version: String,
     viewer: Option<XrefIndex>,
@@ -584,6 +596,7 @@ impl ViewerIndexes {
             object_streams: SharedObjectStreams::default(),
             page_tree: SharedPageTreeCache::default(),
             text_fonts: crate::viewer_text::SharedTextFontCache::default(),
+            limits: crate::viewer_text::Limits::PRODUCTION,
         })
     }
 

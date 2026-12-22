@@ -21,7 +21,7 @@ use super::pdf_helpers::{
     resolve_object, Matrix2D,
 };
 use super::vertical::{load_type0_cmap_font, Type0CMapFont};
-use super::{Decline, PdfTextStyle, MAX_CMAP_BYTES, MAX_DIFFERENCES_LEN, MAX_FONTS};
+use super::{Decline, Limits, PdfTextStyle, MAX_CMAP_BYTES, MAX_DIFFERENCES_LEN};
 use crate::font_metrics::{parse_font_metrics, FontMetrics};
 use crate::pdf_source::{ByteSource, SourcePdf};
 
@@ -953,6 +953,7 @@ pub(super) struct FontCache {
     by_id: HashMap<ObjectId, Rc<ResolvedFont>>,
     session: Option<SharedTextFontCache>,
     inline_count: usize,
+    max_fonts: usize,
     remaining_cmap_bytes: usize,
     remaining_font_program_bytes: usize,
     allow_unmapped_fonts: bool,
@@ -960,7 +961,7 @@ pub(super) struct FontCache {
 
 impl FontCache {
     pub(super) fn new(
-        max_total_cmap_bytes: usize,
+        limits: Limits,
         allow_unmapped_fonts: bool,
         session: Option<SharedTextFontCache>,
     ) -> Self {
@@ -968,7 +969,8 @@ impl FontCache {
             by_id: HashMap::new(),
             session,
             inline_count: 0,
-            remaining_cmap_bytes: max_total_cmap_bytes,
+            max_fonts: limits.max_fonts,
+            remaining_cmap_bytes: limits.max_total_cmap_bytes,
             remaining_font_program_bytes: MAX_TOTAL_FONT_PROGRAM_BYTES,
             allow_unmapped_fonts,
         }
@@ -993,7 +995,7 @@ impl FontCache {
                     .filter(|e| e.is_direct)
                     .map(|e| (Rc::clone(&e.font), e.cmap_bytes, e.font_program_bytes))
             }) {
-                if self.by_id.len() + self.inline_count >= MAX_FONTS {
+                if self.by_id.len() + self.inline_count >= self.max_fonts {
                     return Err(Decline::BudgetExceeded);
                 }
                 let (resolved, cmap_bytes, font_program_bytes) = session_hit;
@@ -1019,7 +1021,7 @@ impl FontCache {
         if let Some(cached) = obj_id.and_then(|id| self.by_id.get(&id)) {
             return Ok(Rc::clone(cached));
         }
-        if self.by_id.len() + self.inline_count >= MAX_FONTS {
+        if self.by_id.len() + self.inline_count >= self.max_fonts {
             return Err(Decline::BudgetExceeded);
         }
         if let Some(id) = obj_id {

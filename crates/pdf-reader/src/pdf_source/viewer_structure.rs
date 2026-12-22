@@ -4,7 +4,7 @@
 //! sparse `/ParentTree` lookups for this page and its annotations, and ancestor
 //! `/P` chains up to `/StructTreeRoot`. Stream payloads stay unread, unrelated
 //! pages are never walked, and work, cycles, depth, and serialized JSON output
-//! are bounded to `MAX_OUTPUT_JSON_BYTES` (1 MiB).
+//! are bounded by the session (1 MiB by default).
 use super::ViewerIndexes;
 use crate::pdf_source::{
     check_page_count_ceiling, written_real, ByteSource, ObjectHeaders, TargetedLoader,
@@ -12,7 +12,7 @@ use crate::pdf_source::{
 use crate::types::format_pdf_object_ref;
 use crate::types::pdf_string_to_text;
 use crate::types::{page_tree_damaged, PageTreeResolver, Result};
-use crate::viewer_text::MAX_OUTPUT_JSON_BYTES;
+use crate::viewer_text::Limits;
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use lopdf::{Dictionary, Object, ObjectId};
 use serde_json::{json, Map, Value};
@@ -22,7 +22,6 @@ use std::io;
 const MAX_NUMBER_TREE_DEPTH: usize = 32;
 const MAX_NUMBER_TREE_WORK: usize = 16_384;
 const MAX_PARENT_ARRAY_LEN: usize = 32_768;
-const MAX_PAGE_ANNOTS: usize = 4_096;
 const MAX_STRUCT_DEPTH: usize = 128;
 const MAX_STRUCT_NODES: usize = 16_384;
 const MAX_KIDS_SCAN: usize = 65_536;
@@ -51,13 +50,14 @@ fn unsupported() -> Value {
 /// - `{"kind": "structure", "tree": { "role": "Root", "children": [...] }}`
 ///   when structure extraction succeeds.
 /// - `{"kind": "unsupported"}` when the structure graph is ambiguous,
-///   incomplete, cyclic, malformed, or exceeds traversal or 1 MiB JSON bounds.
+///   incomplete, cyclic, malformed, or exceeds traversal or the caller's JSON budget.
 pub fn read_structure<B: ByteSource + ?Sized>(
     source: &B,
     len: u64,
     indexes: &mut ViewerIndexes,
     page_number: u32,
 ) -> Result<Value> {
+    let limits = indexes.limits;
     let (reader, index, object_streams) = indexes.reader(source, len, ObjectHeaders::Viewer)?;
     let mut target = TargetedLoader::sharing_object_streams(&reader, index, object_streams);
     let (sparse_page_id, _ancestors) = target.load_viewer_page_branch(page_number)?;
@@ -76,7 +76,13 @@ pub fn read_structure<B: ByteSource + ?Sized>(
     }
     let resolved_page_id = target.resolve_object_id(verified_page_id)?;
 
-    let tree = match StructureExtractor::new(&mut target, verified_page_id, resolved_page_id).run()
+    let tree = match StructureExtractor::new(
+        &mut target,
+        verified_page_id,
+        resolved_page_id,
+        limits,
+    )
+    .run()
     {
         Ok(tree) => tree,
         Err(ExtractError::Unsupported) => return Ok(unsupported()),
@@ -87,7 +93,7 @@ pub fn read_structure<B: ByteSource + ?Sized>(
         "kind": "structure",
         "tree": tree,
     });
-    let mut out = crate::pdf_writer::BoundedPdfWriter::new(MAX_OUTPUT_JSON_BYTES);
+    let mut out = crate::pdf_writer::BoundedPdfWriter::new(limits.max_output_json_bytes);
     let result = serde_json::to_writer(&mut out, &response);
     if out.limit_exceeded {
         return Ok(unsupported());
@@ -195,6 +201,7 @@ struct StructureExtractor<'t, 'r, 'a, S: ByteSource + ?Sized> {
     work: usize,
     emitted_nodes: usize,
     estimated_json_bytes: usize,
+    limits: Limits,
 }
 
 impl<'t, 'r, 'a, S: ByteSource + ?Sized> StructureExtractor<'t, 'r, 'a, S> {
@@ -202,6 +209,7 @@ impl<'t, 'r, 'a, S: ByteSource + ?Sized> StructureExtractor<'t, 'r, 'a, S> {
         target: &'t mut TargetedLoader<'r, 'a, S>,
         verified_page_id: ObjectId,
         resolved_page_id: ObjectId,
+        limits: Limits,
     ) -> Self {
         let page_id_prefix = format!("p{}", format_pdf_object_ref(verified_page_id));
         Self {
@@ -224,6 +232,7 @@ impl<'t, 'r, 'a, S: ByteSource + ?Sized> StructureExtractor<'t, 'r, 'a, S> {
             work: 0,
             emitted_nodes: 0,
             estimated_json_bytes: 0,
+            limits,
         }
     }
 
@@ -237,7 +246,7 @@ impl<'t, 'r, 'a, S: ByteSource + ?Sized> StructureExtractor<'t, 'r, 'a, S> {
 
     fn charge_json_bytes(&mut self, bytes: usize) -> ExtractResult<()> {
         self.estimated_json_bytes = self.estimated_json_bytes.saturating_add(bytes);
-        if self.estimated_json_bytes > MAX_OUTPUT_JSON_BYTES {
+        if self.estimated_json_bytes > self.limits.max_output_json_bytes {
             return Err(ExtractError::Unsupported);
         }
         Ok(())
@@ -496,7 +505,7 @@ impl<'t, 'r, 'a, S: ByteSource + ?Sized> StructureExtractor<'t, 'r, 'a, S> {
             Object::Array(items) => items,
             _ => return Err(ExtractError::Unsupported),
         };
-        if annots.len() > MAX_PAGE_ANNOTS {
+        if annots.len() > self.limits.max_annotations {
             return Err(ExtractError::Unsupported);
         }
 

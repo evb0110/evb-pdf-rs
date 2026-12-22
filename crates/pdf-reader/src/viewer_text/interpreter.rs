@@ -284,7 +284,6 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         intersector: Option<&'b mut LinkTextIntersector>,
     ) -> Self {
         let glyphs_left = context.limits.max_glyphs;
-        let max_total_cmap_bytes = context.limits.max_total_cmap_bytes;
         Self {
             pdf,
             options: context.options,
@@ -298,7 +297,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             visited_forms: 0,
             form_path: Vec::new(),
             fonts: FontCache::new(
-                max_total_cmap_bytes,
+                context.limits,
                 context.options.apply_actual_text || context.options.omit_unmapped_text,
                 context.session_fonts,
             ),

@@ -2169,3 +2169,102 @@ fn annotation_batches_preserve_complete_records_and_raw_array_indices() {
     assert_eq!(ids, expected);
     assert_eq!(read(82), unsupported());
 }
+
+#[cfg(not(any(target_family = "wasm", target_os = "android")))]
+#[test]
+fn paged_annotations_reach_every_link_past_the_unpaged_limit() {
+    let count = super::MAX_BATCH_ENTRIES + 1;
+    let links = (0..count)
+        .map(|i| {
+            let id = (10 + i as u32, 0);
+            let annotation = dictionary! {
+                "Subtype" => "Link",
+                "Rect" => vec![1.into(), 2.into(), 30.into(), 40.into()],
+                "A" => dictionary! {
+                    "S" => "URI",
+                    "URI" => Object::string_literal(format!("https://example.org/{i}"))
+                }
+            };
+            (id, Object::Dictionary(annotation))
+        })
+        .collect::<Vec<_>>();
+    let mut entries: Vec<_> = links.iter().map(|(id, _)| Object::Reference(*id)).collect();
+    entries.push(Object::Reference(links[0].0));
+    let bytes = build_single_page_pdf(entries, links, None);
+    let mut session =
+        ViewerSourceSession::persistent(bytes.as_slice(), bytes.len() as u64).unwrap();
+    let mut query = json!({"kind":"annotations","pageNumber":1,"intent":"display"});
+    let default = session
+        .read_viewer_data(
+            br#"{"kind":"annotations","pageNumber":1,"intent":"display","startIndex":0}"#,
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&default).unwrap(),
+        unsupported()
+    );
+    session.use_desktop_limits();
+    let whole = session
+        .read_viewer_data(&serde_json::to_vec(&query).unwrap())
+        .unwrap();
+    let whole: Value = serde_json::from_slice(&whole).unwrap();
+    assert_eq!(whole["annotations"].as_array().unwrap().len(), count);
+    assert!(whole.get("nextIndex").is_none());
+    let mut cursor = 0;
+    let mut received = 0;
+    loop {
+        query["startIndex"] = cursor.into();
+        let raw = session
+            .read_viewer_data(&serde_json::to_vec(&query).unwrap())
+            .unwrap();
+        assert!(raw.len() <= MAX_OUTPUT_JSON_BYTES);
+        let batch: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(batch["kind"], "annotations");
+        for link in batch["annotations"].as_array().unwrap() {
+            assert_eq!(link["id"], format!("{}R", received + 10));
+            assert_eq!(link["url"], format!("https://example.org/{received}"));
+            received += 1;
+        }
+        let Some(next) = batch["nextIndex"].as_u64() else {
+            break;
+        };
+        assert!(cursor < next && next <= count as u64);
+        cursor = next;
+    }
+    assert!(cursor > 0);
+    assert_eq!(received, count);
+    let unpaged =
+        read_annotations(bytes.as_slice(), bytes.len() as u64, 1, "display", false).unwrap();
+    assert_eq!(unpaged, unsupported());
+}
+
+#[cfg(not(any(target_family = "wasm", target_os = "android")))]
+#[test]
+fn paged_annotations_bound_even_an_empty_batch_by_raw_array_position() {
+    let mut entries = vec![Object::Null; super::MAX_BATCH_ENTRIES];
+    entries.push(Object::Dictionary(dictionary! {
+        "Subtype" => "Text", "Contents" => Object::string_literal("last"),
+        "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()]
+    }));
+    let bytes = build_single_page_pdf(entries, Vec::new(), None);
+    let query = |start| {
+        let request =
+            json!({"kind":"annotations","pageNumber":1,"intent":"display","startIndex":start});
+        let mut session =
+            ViewerSourceSession::request(bytes.as_slice(), bytes.len() as u64).unwrap();
+        session.use_desktop_limits();
+        let raw = session
+            .read_viewer_data(&serde_json::to_vec(&request).unwrap())
+            .unwrap();
+        serde_json::from_slice::<Value>(&raw).unwrap()
+    };
+    assert_eq!(
+        query(0),
+        json!({"kind":"annotations","annotations":[],"nextIndex":4096})
+    );
+    let last = query(4096);
+    assert_eq!(last["annotations"][0]["id"], "inline_1_4096");
+    assert_eq!(last["annotations"][0]["contentsObj"]["str"], "last");
+    assert!(last["nextIndex"].is_null());
+    assert_eq!(query(4098), unsupported());
+}

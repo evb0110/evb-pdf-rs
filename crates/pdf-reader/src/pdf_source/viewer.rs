@@ -310,6 +310,7 @@ fn read_page<B: ByteSource + ?Sized>(
     purpose: PageRead<'_>,
     cached_text_fonts: Option<&crate::viewer_text::SharedTextFontCache>,
 ) -> Result<(TargetedParts, ObjectId)> {
+    let max_annotations = indexes.limits.max_annotations;
     let (parts, verified_page_id) = {
         let headers = match purpose {
             PageRead::Geometry | PageRead::SourceDpi | PageRead::Text { .. } => {
@@ -386,7 +387,7 @@ fn read_page<B: ByteSource + ?Sized>(
                     target.load_viewer_page_text_objects(
                         resolved_page_id,
                         &ancestors,
-                        annotations,
+                        annotations.then_some(max_annotations),
                         cached_text_fonts,
                     )?;
                 }
@@ -1556,7 +1557,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
         &mut self,
         resolved_page_id: ObjectId,
         ancestors: &[ObjectId],
-        include_annotation_text: bool,
+        annotation_limit: Option<usize>,
         cached_text_fonts: Option<&crate::viewer_text::SharedTextFontCache>,
     ) -> Result<()> {
         if let Some(raw_contents) = self
@@ -1611,9 +1612,10 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
             }
         }
 
-        if include_annotation_text {
+        if let Some(limit) = annotation_limit {
             self.load_viewer_annotation_text_metadata(
                 resolved_page_id,
+                limit,
                 ancestors,
                 &mut visited_resources,
                 &mut visited_forms,
@@ -1634,6 +1636,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
     fn load_viewer_annotation_text_metadata(
         &mut self,
         resolved_page_id: ObjectId,
+        limit: usize,
         ancestors: &[ObjectId],
         visited_resources: &mut HashSet<ObjectId>,
         visited_forms: &mut HashSet<ObjectId>,
@@ -1657,7 +1660,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
         let Some(Object::Array(annots)) = self.try_resolve_object(annots_obj)? else {
             return Ok(());
         };
-        if annots.len() > crate::viewer_text::MAX_PAGE_ANNOTATIONS {
+        if annots.len() > limit {
             return Ok(());
         }
 
@@ -1900,7 +1903,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
             self.load_direct_keys(resolved_branch_id, PAGE_GEOMETRY_INHERITED_KEYS)?;
         }
 
-        self.load_viewer_page_text_objects(resolved_page_id, ancestors, false, None)
+        self.load_viewer_page_text_objects(resolved_page_id, ancestors, None, None)
     }
 
     fn load_contents_stream_skeletons(

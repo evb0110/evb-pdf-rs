@@ -158,7 +158,11 @@ pub fn read_viewer_data_decrypting<S: ByteSource>(
 }
 
 pub fn serialize_viewer_data_response(response: &Value) -> Result<Vec<u8>> {
-    let mut out = BoundedPdfWriter::new(MAX_OUTPUT_JSON_BYTES);
+    serialize_response(response, MAX_OUTPUT_JSON_BYTES)
+}
+
+fn serialize_response(response: &Value, limit: usize) -> Result<Vec<u8>> {
+    let mut out = BoundedPdfWriter::new(limit);
     let result = serde_json::to_writer(&mut out, response);
     if out.limit_exceeded {
         return Ok(UNSUPPORTED.to_vec());
@@ -168,6 +172,11 @@ pub fn serialize_viewer_data_response(response: &Value) -> Result<Vec<u8>> {
 }
 
 impl<S: ByteSource> ViewerSourceSession<S> {
+    /// Serialize a caller-specific query under the same bounded reply policy.
+    pub fn serialize_viewer_data(&self, response: &Value) -> Result<Vec<u8>> {
+        serialize_response(response, self.indexes.limits.max_output_json_bytes)
+    }
+
     /// Answers one standard read-only viewer data query (`OP_READ_VIEWER_DATA`).
     pub fn read_viewer_data(&mut self, tail: &[u8]) -> Result<Vec<u8>> {
         let envelope: ReaderQueryEnvelope<ReaderQuery> =
@@ -181,6 +190,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
         query: ReaderQuery,
         password: Option<&str>,
     ) -> Result<Vec<u8>> {
+        let limits = self.indexes.limits;
         let response = match query {
             ReaderQuery::Annotations {
                 page_number,
@@ -212,10 +222,12 @@ impl<S: ByteSource> ViewerSourceSession<S> {
                 self.prepare_backing(ObjectHeaders::Viewer, password)?;
                 let (pdf, id, text_fonts) =
                     self.page_for_text(page_number, options.include_annotation_text)?;
-                let content = read_page_text_with_cache(&pdf, id, &options, Some(text_fonts))?;
+                let content =
+                    read_page_text_with_cache(&pdf, id, &options, limits, Some(text_fonts))?;
                 const HEAD: &[u8] = br#"{"kind":"text","content":"#;
                 return Ok(
-                    if content == b"null" || HEAD.len() + content.len() + 1 > MAX_OUTPUT_JSON_BYTES
+                    if content == b"null"
+                        || HEAD.len() + content.len() + 1 > limits.max_output_json_bytes
                     {
                         UNSUPPORTED.to_vec()
                     } else {
@@ -317,7 +329,8 @@ impl<S: ByteSource> ViewerSourceSession<S> {
                                 json!({"kind":"pageIndex","pageIndex":index})
                             }
                             ReaderQuery::Labels => {
-                                let labels = target.viewer_labels(count)?;
+                                let labels =
+                                    target.viewer_labels(count, limits.max_output_json_bytes)?;
                                 json!({"kind":"labels","labels":labels})
                             }
                             ReaderQuery::Destination { name } => {
@@ -330,7 +343,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
                 }
             }
         };
-        serialize_viewer_data_response(&response)
+        self.serialize_viewer_data(&response)
     }
 }
 
@@ -496,7 +509,7 @@ impl<S: ByteSource + ?Sized> TargetedLoader<'_, '_, S> {
         Ok(None)
     }
 
-    fn viewer_labels(&mut self, count: u32) -> Result<Option<Vec<String>>> {
+    fn viewer_labels(&mut self, count: u32, limit: usize) -> Result<Option<Vec<String>>> {
         let Ok(labels) = self.document.catalog()?.get(b"PageLabels").cloned() else {
             return Ok(None);
         };
@@ -507,7 +520,7 @@ impl<S: ByteSource + ?Sized> TargetedLoader<'_, '_, S> {
             return Ok(None);
         }
         let ranges = read_page_label_ranges(&self.document, &labels, count)?;
-        Ok(Some(materialize_page_labels(&ranges, count)?))
+        Ok(Some(materialize_page_labels(&ranges, count, limit)?))
     }
 
     fn viewer_destination(&mut self, name: &str) -> Result<Option<Value>> {
@@ -635,8 +648,8 @@ impl<S: ByteSource + ?Sized> TargetedLoader<'_, '_, S> {
 fn materialize_page_labels(
     ranges: &[PdfCombinePageLabelRange],
     page_count: u32,
+    budget: usize,
 ) -> Result<Vec<String>> {
-    let budget = MAX_OUTPUT_JSON_BYTES;
     let mut labels = Vec::new();
     labels.try_reserve_exact(page_count as usize).map_err(|_| {
         domain_error(
@@ -752,3 +765,7 @@ fn format_page_label_number(
         )),
     }
 }
+
+#[cfg(all(test, not(any(target_family = "wasm", target_os = "android"))))]
+#[path = "viewer_data_tests.rs"]
+mod tests;

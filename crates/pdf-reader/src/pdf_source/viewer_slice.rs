@@ -15,7 +15,7 @@ use crate::pdf_source::{corrupt, ByteSource, ObjectHeaders, TargetedLoader};
 use crate::pdf_writer::write_document;
 use crate::pdf_writer::BoundedPdfWriter;
 use crate::types::{domain_error, PdfObjectSource, Result, PDF_REFERENCE_LIMIT};
-use evb_pdf_wasm_support::NativeErrorCode;
+use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -31,6 +31,8 @@ const SLICE_CATALOG_ID: ObjectId = (1, 0);
 const SLICE_PAGES_ID: ObjectId = (2, 0);
 const SLICE_PAGE_ID: ObjectId = (3, 0);
 const FIRST_COPIED_OBJECT_NUMBER: u32 = 4;
+// An upper bound on compressed input work, never an allocation size.
+const MAX_FILE_SCAN_BYTES: u64 = 320 << 20;
 
 /// Physical lower bound on bytes per emitted indirect object (header + body +
 /// endobj + 20-byte xref entry is >= 35 bytes); used as a fast DoS cap during
@@ -158,6 +160,26 @@ pub fn read_viewer_page_slice<S: ByteSource>(
     )
 }
 
+/// Byte range for the one image omitted from a desktop render-only slice.
+/// The range and renumbered object ID come from the reader's own graph walk.
+/// A PDF cannot supply a path, offset or external stream via a dictionary.
+#[derive(Debug, Clone, Copy)]
+pub struct FileScan {
+    pub object: u32,
+    pub offset: u64,
+    pub len: u64,
+}
+
+fn file_scan_candidate(dict: &Dictionary) -> bool {
+    let filter = match dict.get(b"Filter") {
+        Ok(Object::Array(filters)) if filters.len() == 1 => &filters[0],
+        Ok(filter) => filter,
+        Err(_) => return false,
+    };
+    dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Image".as_slice())
+        && filter.as_name().ok() == Some(b"FlateDecode".as_slice())
+}
+
 pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
     source: &B,
     len: u64,
@@ -175,6 +197,11 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
         return Err(slice_too_large(max_bytes));
     }
 
+    let file_scan = options.file_scan();
+    if let Some(output) = file_scan {
+        output.set(None);
+    }
+    let mut candidate = None;
     let (catalog_dict, page_dict, admitted, alias_map, forbidden_ids, parts) = {
         let page_tree = indexes.page_tree_cache();
         let (reader, index, object_streams) = indexes.reader(source, len, ObjectHeaders::Viewer)?;
@@ -349,11 +376,24 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
                         "PDF stream byte range exceeds source length",
                     ));
                 }
-                admitted_stream_bytes = admitted_stream_bytes
-                    .checked_add(stream_len)
-                    .ok_or_else(|| slice_too_large(max_bytes))?;
-                if admitted_stream_bytes > max_bytes as u64 {
-                    return Err(slice_too_large(max_bytes));
+                // Retain at most one large image range as a candidate. All
+                // other streams and the slice itself keep their normal bounds.
+                if file_scan.is_some()
+                    && candidate.is_none()
+                    && stream_len > (max_bytes / 2) as u64
+                    && stream_len <= MAX_FILE_SCAN_BYTES
+                    && file_scan_candidate(
+                        &target.document.get_object(terminal_id)?.as_stream()?.dict,
+                    )
+                {
+                    candidate = Some(terminal_id);
+                } else {
+                    admitted_stream_bytes = admitted_stream_bytes
+                        .checked_add(stream_len)
+                        .ok_or_else(|| slice_too_large(max_bytes))?;
+                    if admitted_stream_bytes > max_bytes as u64 {
+                        return Err(slice_too_large(max_bytes));
+                    }
                 }
             }
 
@@ -450,6 +490,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
         SLICE_PAGE_ID,
         &mut output_streams,
         max_bytes,
+        file_scan.is_some(),
     )?;
 
     options.apply_edits(&mut slice_doc, SLICE_PAGE_ID, max_bytes)?;
@@ -465,14 +506,37 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
 
     knockout::clip_knockout_fills(&source, &mut slice_doc, &mut output_streams);
 
-    write_slice(
-        &source,
-        &slice_doc,
-        &output_streams,
-        max_bytes,
-        prefix_len,
-        slice_too_large,
-    )
+    let write = |streams: &HashMap<_, _>| {
+        write_slice(
+            &source,
+            &slice_doc,
+            streams,
+            max_bytes,
+            prefix_len,
+            slice_too_large,
+        )
+    };
+    // Never divert an existing success. write_slice checks total payload
+    // before allocating the output, including for incompressible scans.
+    let result = write(&output_streams);
+    let (Some(output), Some(id)) = (file_scan, candidate.and_then(|id| id_map.get(&id))) else {
+        return result;
+    };
+    if !matches!(&result, Err(e) if e.downcast_ref::<NativeError>()
+        .is_some_and(|e| e.code == NativeErrorCode::TooLarge))
+    {
+        return result;
+    }
+    let Some((offset, len)) = output_streams.remove(id) else {
+        return result;
+    };
+    let bytes = write(&output_streams)?;
+    output.set(Some(FileScan {
+        object: id.0,
+        offset,
+        len,
+    }));
+    Ok(bytes)
 }
 
 fn decoded_stream<S: ByteSource>(
@@ -1576,3 +1640,7 @@ fn rewrite_dict_references<'a>(
         stack.push((value, depth + 1));
     }
 }
+
+#[cfg(all(test, not(any(target_family = "wasm", target_os = "android"))))]
+#[path = "viewer_file_scan_tests.rs"]
+mod file_scan_tests;

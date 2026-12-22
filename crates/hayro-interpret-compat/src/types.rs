@@ -94,6 +94,21 @@ impl RasterImage<'_> {
         self.0.stream()
     }
 
+    /// EVB: convert a band of already unpacked 8-bit components with the
+    /// same color transform used for a complete raster.
+    pub fn convert_samples_to_rgb(&self, input: &[u8], output: &mut [u8]) -> Option<()> {
+        use crate::color::ToRgb;
+        let space = self.0.color_space.as_ref()?;
+        let components = space.num_components() as usize;
+        if components == 0
+            || !input.len().is_multiple_of(components)
+            || (input.len() / components).checked_mul(3)? != output.len()
+        {
+            return None;
+        }
+        space.convert(input, output)
+    }
+
     /// Return whether the raster image requests interpolation.
     pub fn interpolate(&self) -> bool {
         self.0.interpolate

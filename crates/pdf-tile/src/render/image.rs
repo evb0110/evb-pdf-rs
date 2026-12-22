@@ -1176,8 +1176,7 @@ impl Renderer<'_> {
         } else {
             return Ok(());
         };
-        let pixels =
-            super::resample::bands::render(self.global, image.stream(), layout, plan.size, region)?;
+        let pixels = super::resample::bands::render(self.global, image, layout, plan.size, region)?;
         self.draw_rgba(&plan, region, pixels, key.map(|k| (k, Affine::IDENTITY)));
         Ok(())
     }

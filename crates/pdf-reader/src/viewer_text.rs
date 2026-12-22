@@ -124,11 +124,12 @@ pub struct TextOptions {
 
 /// Hard execution ceilings for one page extraction.
 #[derive(Clone, Copy, Debug)]
-struct Limits {
-    max_output_json_bytes: usize,
+pub(crate) struct Limits {
+    pub(crate) max_output_json_bytes: usize,
     max_total_content_bytes: usize,
     max_operations: usize,
     max_glyphs: usize,
+    max_fonts: usize,
     max_total_cmap_bytes: usize,
     max_graphics_state_depth: usize,
     max_marked_content_depth: usize,
@@ -138,16 +139,17 @@ struct Limits {
     max_tj_array_len: usize,
     max_output_items: usize,
     max_output_text_bytes: usize,
-    max_annotations: usize,
+    pub(crate) max_annotations: usize,
     max_annotation_appearances: usize,
 }
 
 impl Limits {
-    const PRODUCTION: Self = Self {
+    pub(crate) const PRODUCTION: Self = Self {
         max_output_json_bytes: MAX_OUTPUT_JSON_BYTES,
         max_total_content_bytes: MAX_TOTAL_CONTENT_BYTES,
         max_operations: MAX_OPERATIONS,
         max_glyphs: MAX_GLYPHS,
+        max_fonts: MAX_FONTS,
         max_total_cmap_bytes: MAX_TOTAL_CMAP_BYTES,
         max_graphics_state_depth: MAX_GRAPHICS_STATE_DEPTH,
         max_marked_content_depth: MAX_MARKED_CONTENT_DEPTH,
@@ -159,6 +161,21 @@ impl Limits {
         max_output_text_bytes: MAX_OUTPUT_TEXT_BYTES,
         max_annotations: MAX_PAGE_ANNOTATIONS,
         max_annotation_appearances: MAX_ANNOTATION_APPEARANCES,
+    };
+
+    // A native pipe carries a whole page. Keep its serialized response below
+    // the job envelope, and keep CMap, font-program and depth limits unchanged.
+    #[cfg(not(any(target_family = "wasm", target_os = "android")))]
+    pub(crate) const DESKTOP: Self = Self {
+        max_output_json_bytes: 16 << 20,
+        max_output_text_bytes: 4 << 20,
+        max_total_content_bytes: 16 << 20,
+        max_operations: 1_000_000,
+        max_glyphs: 1_000_000,
+        max_fonts: 1024,
+        max_visited_forms: 4096,
+        max_annotations: crate::pdf_source::viewer::appearances::MAX_ANNOTATIONS,
+        ..Self::PRODUCTION
     };
 }
 
@@ -266,15 +283,6 @@ pub fn read_page_text<S: ByteSource>(
     read_page_text_with_limits(pdf, page_id, options, Limits::PRODUCTION)
 }
 
-pub(crate) fn read_page_text_with_cache<S: ByteSource>(
-    pdf: &SourcePdf<S>,
-    page_id: ObjectId,
-    options: &TextOptions,
-    session_fonts: Option<SharedTextFontCache>,
-) -> Result<Vec<u8>> {
-    read_page_text_with_limits_and_cache(pdf, page_id, options, Limits::PRODUCTION, session_fonts)
-}
-
 /// Extracts bounded overlaid text captions for link annotation targets on
 /// `page_id` by reusing the page text interpreter with `TextBox::View`
 /// (`CropBox ∩ MediaBox`) clipping and no annotation appearance evaluation.
@@ -331,10 +339,10 @@ fn read_page_text_with_limits<S: ByteSource>(
     options: &TextOptions,
     limits: Limits,
 ) -> Result<Vec<u8>> {
-    read_page_text_with_limits_and_cache(pdf, page_id, options, limits, None)
+    read_page_text_with_cache(pdf, page_id, options, limits, None)
 }
 
-fn read_page_text_with_limits_and_cache<S: ByteSource>(
+pub(crate) fn read_page_text_with_cache<S: ByteSource>(
     pdf: &SourcePdf<S>,
     page_id: ObjectId,
     options: &TextOptions,

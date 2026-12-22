@@ -6762,7 +6762,7 @@ q 2 0 0 2 0 0 cm BT /F2 10 Tf 36 320 Td [(A)-200(B)-500(C)] TJ ET Q";
 #[test]
 fn session_text_font_cache_matches_uncached_and_enforces_per_page_budgets() {
     use super::fonts::SessionTextFontCache;
-    use super::{read_page_text_with_cache, read_page_text_with_limits_and_cache};
+    use super::read_page_text_with_cache;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -6834,8 +6834,14 @@ end";
     assert_eq!(page_ids.len(), 3);
     for &pid in &page_ids {
         let uncached = read_page_text(&source, pid, &opts).unwrap();
-        let cached =
-            read_page_text_with_cache(&source, pid, &opts, Some(Rc::clone(&cache))).unwrap();
+        let cached = read_page_text_with_cache(
+            &source,
+            pid,
+            &opts,
+            Limits::PRODUCTION,
+            Some(Rc::clone(&cache)),
+        )
+        .unwrap();
         assert_eq!(
             cached, uncached,
             "cached font JSON diverged on page {pid:?}"
@@ -6846,8 +6852,7 @@ end";
     tight.max_total_cmap_bytes = 16;
     let tight_uncached = read_page_text_with_limits(&source, page_ids[1], &opts, tight).unwrap();
     let tight_cached =
-        read_page_text_with_limits_and_cache(&source, page_ids[1], &opts, tight, Some(cache))
-            .unwrap();
+        read_page_text_with_cache(&source, page_ids[1], &opts, tight, Some(cache)).unwrap();
     assert_eq!(tight_uncached, b"null");
     assert_eq!(tight_cached, b"null");
 }

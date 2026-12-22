@@ -3,16 +3,16 @@
 //! at most two destination rows. Keep their sums at the original horizontal
 //! resolution, then apply the ordinary horizontal filter at the full phase.
 use evb_pdf_wasm_support::NativeError;
-use hayro_interpret::hayro_syntax::object::Stream;
+use hayro_interpret::{hayro_syntax::object::Stream, RasterImage};
 
 use super::{HermiteWeights, PRECISION, ROUNDING_CONST};
-use crate::bands::{Layout, Plane};
+use crate::bands::{Layout, Samples};
 use crate::render::{image::ImagePlanes, GlobalState};
 use crate::validate::too_large;
 
 pub(in crate::render) fn render(
     global: &GlobalState,
-    stream: &Stream<'_>,
+    image: &RasterImage<'_>,
     layout: Layout,
     size: (u32, u32),
     region: (u32, u32, u32, u32),
@@ -52,13 +52,15 @@ pub(in crate::render) fn render(
     };
     let (left, right) = support(hw.as_deref(), x0, x1);
     let (top, bottom) = support(vw.as_deref(), y0, y1);
-    let mut input = Plane::new(stream);
+    let stream = image.stream();
+    let mut input = bands.plane(stream);
     let mut opacity = stream
         .dict()
         .get::<Stream<'_>>(b"SMask")
         .as_ref()
-        .map(Plane::new);
-    let mut samples = vec![0; layout.width as usize * layout.channels];
+        .map(|mask| bands.plane(mask));
+    let mut samples = vec![0; layout.row()];
+    let mut converted = Vec::new();
     let mut mask = vec![0; layout.width as usize];
     let span = (right - left) * 4;
     let mut sums = [vec![ROUNDING_CONST; span], vec![ROUNDING_CONST; span]];
@@ -66,20 +68,50 @@ pub(in crate::render) fn render(
     let mut next = y0;
     for sy in 0..bottom {
         bands.budget.check()?;
-        input.read(&mut samples)?;
+        input.read_row(layout, &mut samples)?;
         if let Some(alpha) = &mut opacity {
             alpha.read(&mut mask)?;
         }
         if sy < top {
             continue;
         }
-        let pixels = match (layout.channels, layout.alpha) {
-            (3, false) => ImagePlanes::Rgb(&samples),
-            (3, true) => ImagePlanes::RgbAlpha(&samples, &mask),
-            (_, false) => ImagePlanes::Luma(&samples),
-            (_, true) => ImagePlanes::LumaAlpha(&samples, &mask),
+        let cols = (right - left) as u32;
+        let channels = layout.samples.channels();
+        let cropped = || &samples[left * channels..right * channels];
+        let pixels = match layout.samples {
+            Samples::Rgb if layout.alpha => ImagePlanes::RgbAlpha(cropped(), &mask[left..right]),
+            Samples::Rgb => ImagePlanes::Rgb(cropped()),
+            Samples::Gray8 if layout.alpha => ImagePlanes::LumaAlpha(cropped(), &mask[left..right]),
+            Samples::Gray8 => ImagePlanes::Luma(cropped()),
+            Samples::Gray1 => {
+                converted.clear();
+                converted.extend((left..right).map(|x| {
+                    if samples[x / 8] & (0x80 >> (x % 8)) == 0 {
+                        0
+                    } else {
+                        255
+                    }
+                }));
+                ImagePlanes::Luma(&converted)
+            }
+            Samples::Gray16 => {
+                converted.clear();
+                converted.extend(
+                    samples[2 * left..2 * right]
+                        .chunks_exact(2)
+                        .map(|v| ((u32::from(u16::from_be_bytes([v[0], v[1]])) + 128) / 257) as u8),
+                );
+                ImagePlanes::Luma(&converted)
+            }
+            Samples::Indexed | Samples::Cmyk => {
+                converted.resize(cols as usize * 3, 0);
+                image
+                    .convert_samples_to_rgb(cropped(), &mut converted)
+                    .ok_or_else(|| too_large("Cannot convert image samples to RGB"))?;
+                ImagePlanes::Rgb(&converted)
+            }
         }
-        .expand(global.level, layout.width, left as u32, 0, right as u32, 1);
+        .expand(global.level, cols, 0, 0, cols, 1);
         let mut emit = |y: usize, row: &[u8]| {
             let start = (y - y0) * stride;
             let dest = &mut out[start..start + stride];
