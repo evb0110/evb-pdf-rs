@@ -102,15 +102,14 @@ pub(super) fn read_and_decode_stream<S: ByteSource>(
     decode_stream_strict(&pdf.document, &loaded, decoded_limit).ok_or(Decline::StreamReadOrBudget)
 }
 
-/// Strictly parses a complete PDF content stream through EOF using the crate's
-/// inline-image preflight + `Content::decode_strict`.
-pub(super) fn parse_content_strict(bytes: &[u8]) -> Result<Vec<Operation>, Decline> {
-    let (parsed, _inline_images) =
-        crate::content_parse::parse_complete_content_with_inline_images(bytes)
-            .map_err(|_| Decline::IncompleteContentStream)?;
-    parsed
-        .map(|content| content.operations)
-        .map_err(|_| Decline::IncompleteContentStream)
+/// Strictly reads a complete PDF content stream through EOF, one operation at
+/// a time.
+pub(super) fn parse_content_strict(
+    bytes: &mut Vec<u8>,
+) -> Result<impl Iterator<Item = Result<Operation, Decline>> + '_, Decline> {
+    Ok(crate::content_parse::complete_content_operations(bytes)
+        .map_err(|_| Decline::IncompleteContentStream)?
+        .map(|operation| operation.map_err(|_| Decline::IncompleteContentStream)))
 }
 
 /// 2D affine transform in PDF row-vector convention `[a b c d e f]`.

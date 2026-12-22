@@ -248,3 +248,54 @@ fn desktop_reads_a_large_structure_tree() {
     assert_eq!(result["kind"], "structure");
     assert!(serde_json::to_vec(&result).unwrap().len() > MAX_OUTPUT_JSON_BYTES);
 }
+
+#[test]
+fn desktop_text_bounds_the_operands_of_an_ignored_graphics_operation() {
+    // A tiny number can occupy hundreds of bytes as a lopdf operand. The
+    // interpreter ignores path operands, so its operation count cannot help.
+    let page = |content: String| {
+        document(1, |doc, page, _| {
+            let id = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+            doc.get_dictionary_mut(page).unwrap().set("Contents", id);
+        })
+    };
+    for content in [
+        format!("{} m", "0 ".repeat(150_000)),
+        format!("[{}] 0 d", "0 ".repeat(150_000)),
+        format!("<< /Inner [{}] >> scn", "0 ".repeat(150_000)),
+    ] {
+        assert_eq!(reply(&page(content), TEXT, true)["kind"], "unsupported");
+    }
+}
+
+#[test]
+fn desktop_text_keeps_its_state_through_a_long_page_and_rejects_an_unread_tail() {
+    let page = |tail: &str| {
+        document(1, |doc, page, _| {
+            let font = doc.add_object(dictionary!{
+                "Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica","Encoding"=>"WinAnsiEncoding"
+            });
+            let content = format!(
+                "q BT /F 8 Tf 8 10 Td (one) Tj {} (two) Tj ET {} Q {tail}",
+                "0 Tc % (q) BI\n".repeat(6000),
+                "q Q ".repeat(126_000),
+            );
+            let id = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+            let page = doc.get_dictionary_mut(page).unwrap();
+            page.set("Resources", dictionary! {"Font"=>dictionary!{"F"=>font}});
+            page.set("Contents", id);
+        })
+    };
+    let result = reply(&page(""), TEXT, true);
+    let marks = result["content"]["items"].as_array().unwrap();
+    assert_eq!(
+        marks
+            .iter()
+            .filter_map(|v| v["str"].as_str())
+            .collect::<String>(),
+        "onetwo"
+    );
+    for tail in ["(unterminated", "123", "[(no)]", "q"] {
+        assert_eq!(reply(&page(tail), TEXT, true)["kind"], "unsupported");
+    }
+}

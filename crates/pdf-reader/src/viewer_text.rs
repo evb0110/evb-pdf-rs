@@ -1,7 +1,7 @@
 //! Bounded, PDF.js-free text extraction for a single PDF page from `SourcePdf<S>`.
 //!
 //! Emits JSON matching EVB Viewer's `IPdfTextContent` TypeScript contract
-//! (`app/types/pdfDocument.ts`) bounded to 1 MiB via `BoundedPdfWriter`, or
+//! (`app/types/pdfDocument.ts`) bounded by the session (1 MiB by default), or
 //! `b"null"` on unsupported, malformed or over-budget pages. Only an explicit
 //! viewer request may skip measurable, unmapped glyphs and reports that omission.
 
@@ -23,7 +23,7 @@ mod vertical;
 
 use std::collections::{BTreeMap, HashSet};
 
-use lopdf::{content::Operation, Dictionary, Document, Object, ObjectId, Stream};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use serde::{Deserialize, Serialize};
 
 use crate::pdf_source::{ByteSource, SourcePdf};
@@ -417,11 +417,23 @@ fn extract_page_content_inner<S: ByteSource>(
         });
     }
 
-    let operations = if parts.is_empty() {
-        Vec::new()
-    } else {
-        parse_page_content_parts(&parts)?
-    };
+    let (mut bytes, mut alternate) = page_content_parts(parts);
+    let mut primary = parse_content_strict(&mut bytes)?;
+    let mut alternate = alternate.as_mut().map(parse_content_strict).transpose()?;
+    // Compare both readings of ambiguous boundaries in lockstep, including
+    // EOF. No text is returned until the entire logical page has succeeded.
+    let operations = std::iter::from_fn(move || {
+        let op = primary.next();
+        if let Some(other) = &mut alternate {
+            match (&op, other.next()) {
+                (None, None) => {}
+                (Some(Ok(a)), Some(Ok(b)))
+                    if a.operator == b.operator && a.operands == b.operands => {}
+                _ => return Some(Err(Decline::IncompleteContentStream)),
+            }
+        }
+        op
+    });
     let page_id_prefix = if options.include_marked_content && intersector.is_none() {
         format!("p{}", crate::types::format_pdf_object_ref(page_id))
     } else {
@@ -438,7 +450,7 @@ fn extract_page_content_inner<S: ByteSource>(
     };
     extract_text(
         pdf,
-        &operations,
+        operations,
         &resources,
         &annotation_appearances,
         context,
@@ -586,32 +598,17 @@ fn join_content_parts(parts: &[Vec<u8>], sep: u8) -> Vec<u8> {
     out
 }
 
-fn parse_page_content_parts(parts: &[Vec<u8>]) -> std::result::Result<Vec<Operation>, Decline> {
-    if parts.len() == 1 {
-        return parse_content_strict(&parts[0]);
+fn page_content_parts(mut parts: Vec<Vec<u8>>) -> (Vec<u8>, Option<Vec<u8>>) {
+    if parts.len() <= 1 {
+        return (parts.pop().unwrap_or_default(), None);
     }
-    let newline_joined = join_content_parts(parts, b'\n');
-    let newline_ops = parse_content_strict(&newline_joined)?;
-    // If any non-final stream lacks a trailing line break, a trailing `%`
-    // comment is reader-dependent (`\n` terminates it while PDF.js's `' '`
-    // separator swallows the next stream's first line). Decline honestly if
-    // the two interpretations diverge.
-    let needs_boundary_check = parts[..parts.len() - 1]
+    // A final % comment ends at a newline separator. PDF.js's space
+    // separator could instead swallow the first line of the next stream.
+    let ambiguous = parts[..parts.len() - 1]
         .iter()
         .any(|part| !matches!(part.last(), Some(b'\n' | b'\r')));
-    if needs_boundary_check {
-        let space_joined = join_content_parts(parts, b' ');
-        let space_ops = parse_content_strict(&space_joined)?;
-        if !operations_equal(&space_ops, &newline_ops) {
-            return Err(Decline::IncompleteContentStream);
-        }
-    }
-    Ok(newline_ops)
-}
-
-fn operations_equal(a: &[Operation], b: &[Operation]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b.iter())
-            .all(|(x, y)| x.operator == y.operator && x.operands == y.operands)
+    (
+        join_content_parts(&parts, b'\n'),
+        ambiguous.then(|| join_content_parts(&parts, b' ')),
+    )
 }

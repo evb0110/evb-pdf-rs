@@ -233,7 +233,7 @@ pub(super) struct ExtractionContext<'a> {
 
 pub(super) fn extract_text<S: ByteSource>(
     pdf: &SourcePdf<S>,
-    operations: &[Operation],
+    operations: impl Iterator<Item = Result<Operation, Decline>>,
     resources: &LoadedResources,
     annotation_appearances: &[AnnotationAppearance<'_>],
     context: ExtractionContext<'_>,
@@ -315,7 +315,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
 
     fn run_root(
         &mut self,
-        operations: &[Operation],
+        operations: impl Iterator<Item = Result<Operation, Decline>>,
         resources: &LoadedResources,
         annotation_appearances: &[AnnotationAppearance<'_>],
     ) -> Result<PdfTextContent, Decline> {
@@ -354,7 +354,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         // Materialize one scope at a time, even if many appearances refer
         // to the same large dictionary.
         let local = resolve_appearance_resources(&self.pdf.document, &appearance.stream.dict)?;
-        let bytes = read_and_decode_stream(
+        let mut bytes = read_and_decode_stream(
             self.pdf,
             appearance.stream_id,
             appearance.stream,
@@ -365,8 +365,8 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             .remaining_content_bytes
             .checked_sub(bytes.len())
             .ok_or(Decline::BudgetExceeded)?;
-        let operations = parse_content_strict(&bytes)?;
-        if operations.is_empty() {
+        let mut operations = parse_content_strict(&mut bytes)?.peekable();
+        if operations.peek().is_none() {
             return Ok(());
         }
 
@@ -376,7 +376,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         if let Some(id) = appearance.stream_id {
             self.form_path.push(id);
         }
-        let result = self.eval_stream(&operations, ap_resources, initial_state, None);
+        let result = self.eval_stream(operations, ap_resources, initial_state, None);
         if appearance.stream_id.is_some() {
             self.form_path.pop();
         }
@@ -459,7 +459,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
 
     fn eval_stream(
         &mut self,
-        operations: &[Operation],
+        operations: impl Iterator<Item = Result<Operation, Decline>>,
         resources: &LoadedResources,
         mut state: TextState,
         mut parent_actual_text: Option<&mut ActualTextFrame>,
@@ -479,6 +479,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         let mut scoped_font_cache: HashMap<Vec<u8>, Rc<ResolvedFont>> = HashMap::new();
 
         for operation in operations {
+            let operation = operation?;
             self.operations_executed += 1;
             if self.operations_executed > self.limits.max_operations {
                 return Err(Decline::BudgetExceeded);
@@ -1004,7 +1005,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             }
         };
 
-        let bytes = read_and_decode_stream(
+        let mut bytes = read_and_decode_stream(
             self.pdf,
             object_id,
             stream,
@@ -1016,7 +1017,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             .checked_sub(bytes.len())
             .ok_or(Decline::BudgetExceeded)?;
 
-        let operations = parse_content_strict(&bytes)?;
+        let operations = parse_content_strict(&mut bytes)?;
 
         let mut child_state = parent_state.clone();
         child_state.ctm = form_matrix.concat_onto(parent_state.ctm)?;
@@ -1030,12 +1031,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         if let Some(id) = object_id {
             self.form_path.push(id);
         }
-        let result = self.eval_stream(
-            &operations,
-            child_resources,
-            child_state,
-            parent_actual_text,
-        );
+        let result = self.eval_stream(operations, child_resources, child_state, parent_actual_text);
         if object_id.is_some() {
             self.form_path.pop();
         }
