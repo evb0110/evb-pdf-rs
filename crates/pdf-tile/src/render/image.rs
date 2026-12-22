@@ -709,7 +709,17 @@ impl Renderer<'_> {
                 None => return,
             }
         };
-        let mut rgba_data = planes.expand(self.global.level, img_width, x0, y0, x1, y1);
+        let rgba_data = planes.expand(self.global.level, img_width, x0, y0, x1, y1);
+        self.draw_rgba(plan, (x0, y0, x1, y1), rgba_data, drawn_key);
+    }
+
+    fn draw_rgba(
+        &mut self,
+        plan: &ImagePlan,
+        (x0, y0, x1, y1): (u32, u32, u32, u32),
+        mut rgba_data: Vec<u8>,
+        drawn_key: Option<(DrawnKey, Affine)>,
+    ) {
         let (mut pixmap_width, mut pixmap_height) = (x1 - x0, y1 - y0);
 
         if plan.padded {
@@ -741,6 +751,7 @@ impl Renderer<'_> {
         if !plan.whole {
             // EVB: a partial pixmap starts at the crop corner.
             let crop = Affine::translate((f64::from(x0), f64::from(y0)));
+            let image_transform = plan.cur_transform * plan.additional_transform;
             self.draw_pixmap(pixmap, plan.quality, image_transform * crop);
             return;
         }
@@ -1070,6 +1081,14 @@ impl Renderer<'_> {
                 let drawn_key = key.map(|key| DrawnKey::new(key, transform, self.in_type3_glyph));
                 let drawn =
                     drawn_key.and_then(|key| self.global.image_cache.borrow_mut().drawn(key));
+                if let Some(layout) = self.global.bands.layout(r.stream()) {
+                    if let Err(error) = self.draw_bands(&r, layout, drawn_key, drawn.as_deref()) {
+                        self.global.bands.fail(error);
+                    }
+                    self.ctx
+                        .set_aliasing_threshold(self.global.aliasing_threshold);
+                    return;
+                }
                 if let Some(drawn) = drawn {
                     self.draw_drawn_image(&drawn, transform);
                     self.ctx
@@ -1105,6 +1124,62 @@ impl Renderer<'_> {
 
         self.ctx
             .set_aliasing_threshold(self.global.aliasing_threshold);
+    }
+
+    // EVB: the same pixel geometry and two-pixel sampling halo as the
+    // ordinary path. A small preview can live in the existing image cache.
+    fn draw_bands(
+        &mut self,
+        image: &hayro_interpret::RasterImage<'_>,
+        layout: crate::bands::Layout,
+        key: Option<DrawnKey>,
+        drawn: Option<&DrawnImage>,
+    ) -> Result<(), evb_pdf_wasm_support::NativeError> {
+        if self.in_type3_glyph || self.inside_pattern {
+            return Err(crate::validate::too_large(
+                "Streamed image in a repeated resource",
+            ));
+        }
+        self.global.bands.charge(layout)?;
+        if let Some(drawn) = drawn {
+            self.draw_drawn_image(drawn, *self.ctx.transform());
+            return Ok(());
+        }
+        let mut plan = plan_raster(
+            self.global,
+            *self.ctx.transform(),
+            false,
+            (layout.width, layout.height),
+            image.interpolate() || self.global.force_image_interpolation,
+            layout.alpha,
+            4,
+        );
+        // A reduction along one axis need not enlarge the other in memory.
+        // Leave magnification to the ordinary pixmap sampler.
+        if plan.size.0 > layout.width || plan.size.1 > layout.height {
+            plan.size = (
+                plan.size.0.min(layout.width),
+                plan.size.1.min(layout.height),
+            );
+            plan.additional_transform = Affine::scale_non_uniform(
+                f64::from(layout.width) / f64::from(plan.size.0),
+                f64::from(layout.height) / f64::from(plan.size.1),
+            );
+        }
+        let (w, h) = plan.size;
+        let region = if plan.whole {
+            (0, 0, w, h)
+        } else if let Some(region) =
+            self.visible_image_region(plan.cur_transform * plan.additional_transform, w, h)
+        {
+            region
+        } else {
+            return Ok(());
+        };
+        let pixels =
+            super::resample::bands::render(self.global, image.stream(), layout, plan.size, region)?;
+        self.draw_rgba(&plan, region, pixels, key.map(|k| (k, Affine::IDENTITY)));
+        Ok(())
     }
 
     /// EVB: hand off a cached `DrawnImage` to `vello_cpu` after `TileDevice`
@@ -1296,12 +1371,6 @@ pub(super) fn plan_image_at(
     image_data: &RenderImageData<'_>,
     alpha_data: Option<&LumaData>,
 ) -> Option<ImagePlan> {
-    let mut additional_transform = Affine::IDENTITY;
-
-    let (x_scale, y_scale) = {
-        let (x, y) = x_y_advances(&cur_transform);
-        (x.length() as f32, y.length() as f32)
-    };
     let img_width = image_data.width();
     let img_height = image_data.height();
     let interpolate = image_data.interpolate() || global.force_image_interpolation;
@@ -1314,13 +1383,39 @@ pub(super) fn plan_image_at(
         return None;
     }
 
+    let candidate_bpp = match image_data {
+        RenderImageData::Luma(_) => 1,
+        RenderImageData::Rgb(_) => 3,
+        RenderImageData::Solid(_) => 4,
+    };
+    Some(plan_raster(
+        global,
+        cur_transform,
+        in_type3_glyph,
+        (img_width, img_height),
+        interpolate,
+        alpha_data.is_some(),
+        candidate_bpp,
+    ))
+}
+
+fn plan_raster(
+    global: &GlobalState,
+    cur_transform: Affine,
+    in_type3_glyph: bool,
+    (img_width, img_height): (u32, u32),
+    interpolate: bool,
+    mut may_have_transparency: bool,
+    candidate_bpp: usize,
+) -> ImagePlan {
+    let mut additional_transform = Affine::IDENTITY;
+    let (x, y) = x_y_advances(&cur_transform);
+    let (x_scale, y_scale) = (x.length() as f32, y.length() as f32);
     let mut quality = if interpolate {
         ImageQuality::Medium
     } else {
         ImageQuality::Low
     };
-
-    let mut may_have_transparency = alpha_data.is_some();
     let needs_resize = x_scale < 1.0 || y_scale < 1.0;
     let (new_width, new_height) = if needs_resize {
         let w = (img_width as f32 * x_scale)
@@ -1356,11 +1451,6 @@ pub(super) fn plan_image_at(
     let (whole, compact_bpp) = if padded || cache.fits(rgba_bytes) {
         (true, 4)
     } else if !may_have_transparency && needs_resize {
-        let candidate_bpp = match image_data {
-            RenderImageData::Luma(_) => 1,
-            RenderImageData::Rgb(_) => 3,
-            RenderImageData::Solid(_) => 4,
-        };
         let compact_bytes = (new_width as usize + 4) * (new_height as usize + 4) * candidate_bpp;
         if candidate_bpp < 4 && cache.fits(compact_bytes) {
             (true, candidate_bpp)
@@ -1372,7 +1462,7 @@ pub(super) fn plan_image_at(
     };
     drop(cache);
 
-    Some(ImagePlan {
+    ImagePlan {
         cur_transform,
         additional_transform,
         quality,
@@ -1383,7 +1473,7 @@ pub(super) fn plan_image_at(
         padded,
         whole,
         compact_bpp,
-    })
+    }
 }
 
 /// EVB: visible image pixel region `x0..x1, y0..y1` padded by 2 pixels.

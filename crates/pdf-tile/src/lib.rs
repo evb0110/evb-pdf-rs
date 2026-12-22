@@ -5,12 +5,14 @@
 
 #![deny(unsafe_code)]
 
+mod bands;
 mod drawing;
 mod render;
 mod validate;
 #[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
 mod wasm;
 
+pub use bands::ImageBudget;
 use std::fmt;
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
@@ -160,6 +162,19 @@ impl SinglePageSlice {
 
     /// Parse and validate a shared single-page PDF slice buffer without copying its bytes.
     pub(crate) fn open_pdf_data(pdf_data: PdfData) -> Result<Self, NativeError> {
+        Self::open_data(pdf_data, ImageBudget::default())
+    }
+
+    /// Parse an owned slice with a caller-supplied budget for large images.
+    /// The ordinary open methods and browser ABI keep their existing limits.
+    pub fn open_with_image_budget(
+        pdf_bytes: Vec<u8>,
+        budget: ImageBudget,
+    ) -> Result<Self, NativeError> {
+        Self::open_data(PdfData::from(pdf_bytes), budget)
+    }
+
+    fn open_data(pdf_data: PdfData, budget: ImageBudget) -> Result<Self, NativeError> {
         let len = pdf_data.as_ref().len();
         if len == 0 {
             return Err(invalid_request("Single-page PDF slice must be non-empty"));
@@ -198,15 +213,27 @@ impl SinglePageSlice {
             )));
         }
 
-        let resources = validate::validate_page_resources(&pdf.pages()[0])?;
+        let resources = validate::validate_page_resources(&pdf.pages()[0], budget)?;
 
         Ok(Self {
+            // Avoid pinning cropped pixmaps or large decoded sources across tiles.
+            reuse_context: resources.bands.is_empty()
+                && resources.max_image_pixels <= 4 * u64::from(MAX_TILE_PIXELS),
             drawing: resources.drawing,
-            pdf: CachedPdf::new(pdf, |_| RenderCache::new(resources.sets_transfer_functions)),
-            // Avoid pinning source pixmaps larger than four output tiles.
-            reuse_context: resources.max_image_pixels <= 4 * u64::from(MAX_TILE_PIXELS),
+            pdf: CachedPdf::new(pdf, |_| {
+                RenderCache::new(resources.sets_transfer_functions, resources.bands)
+            }),
             cached_linear_transforms: Vec::with_capacity(MAX_CACHED_LINEAR_TRANSFORMS),
             scratch: RenderScratch::default(),
+        })
+    }
+
+    /// Rebind a cached page to the next request's cancellation check. A changed
+    /// allowance requires reopening the page and validating it under the new limit.
+    #[must_use]
+    pub fn reuse_with_image_budget(&mut self, budget: &ImageBudget) -> bool {
+        self.pdf.with_dependent_mut(|_, cache| {
+            std::rc::Rc::get_mut(&mut cache.bands).is_some_and(|bands| bands.reuse(budget))
         })
     }
 
@@ -262,20 +289,25 @@ impl SinglePageSlice {
             glyph_caching: false,
         };
 
-        let output = self.pdf.with_dependent(|pdf, cache| {
-            render_tile_into(
-                &pdf.pages()[0],
-                cache,
-                &interp_settings,
-                &render_settings,
-                &mut scratch.ctx,
-                w,
-                h,
-                background,
-                transform,
-                self.drawing.as_ref(),
-            )
-        });
+        let output = self
+            .pdf
+            .with_dependent(|pdf, cache| {
+                cache.bands.begin_tile();
+                let output = render_tile_into(
+                    &pdf.pages()[0],
+                    cache,
+                    &interp_settings,
+                    &render_settings,
+                    &mut scratch.ctx,
+                    w,
+                    h,
+                    background,
+                    transform,
+                    self.drawing.as_ref(),
+                );
+                cache.bands.finish_tile().map(|()| output)
+            })
+            .inspect_err(|_| scratch.ctx = None)?;
         let pixels = match output {
             TileRenderOutput::Direct(rgba) => rgba,
             TileRenderOutput::Vello { complete } => {

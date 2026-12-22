@@ -808,6 +808,7 @@ impl<'a> TileDevice<'a> {
             || props.soft_mask.is_some()
             || props.blend_mode != BlendMode::Normal
             || !axis_aligned
+            || self.global.bands.layout(r.stream()).is_some()
         {
             self.with_renderer(|renderer| {
                 renderer.draw_pdf_image(hayro_interpret::Image::Raster(r), props);

@@ -63,6 +63,8 @@ pub(crate) fn validate_matrix(matrix: [f64; 6]) -> Result<Affine, NativeError> {
 }
 
 struct ResourceBudget {
+    bands: crate::bands::Bands,
+    device_overrides: bool,
     visited_streams: HashSet<ObjectIdentifier>,
     visited_dicts: HashSet<usize>,
     visited_nodes: usize,
@@ -78,8 +80,10 @@ struct ResourceBudget {
 }
 
 impl ResourceBudget {
-    fn new() -> Self {
+    fn new(images: crate::ImageBudget) -> Self {
         Self {
+            bands: crate::bands::Bands::new(images),
+            device_overrides: false,
             visited_streams: HashSet::new(),
             visited_dicts: HashSet::new(),
             visited_nodes: 0,
@@ -164,6 +168,7 @@ impl ResourceBudget {
 
 /// What the renderer needs to know about a validated page.
 pub(crate) struct PageResources {
+    pub(crate) bands: crate::bands::Bands,
     pub(crate) drawing: Option<crate::drawing::Drawing>,
     /// The largest image area, to guide rasterizer scratch reuse.
     pub(crate) max_image_pixels: u64,
@@ -172,8 +177,11 @@ pub(crate) struct PageResources {
     pub(crate) sets_transfer_functions: bool,
 }
 
-pub(crate) fn validate_page_resources(page: &Page<'_>) -> Result<PageResources, NativeError> {
-    let mut budget = ResourceBudget::new();
+pub(crate) fn validate_page_resources(
+    page: &Page<'_>,
+    images: crate::ImageBudget,
+) -> Result<PageResources, NativeError> {
+    let mut budget = ResourceBudget::new(images);
     let streams = page_content_streams(page.raw())?;
     // Page::page_stream concatenates every occurrence, including repeated
     // references. Count them all, even when an early one needs streaming.
@@ -201,7 +209,13 @@ pub(crate) fn validate_page_resources(page: &Page<'_>) -> Result<PageResources, 
             "High-resolution scan requires one direct image draw on a bounded page",
         ));
     }
+    if !budget.bands.is_empty() && (budget.device_overrides || budget.sets_transfer_functions) {
+        return Err(too_large(
+            "Streamed images require unmodified device colors",
+        ));
+    }
     Ok(PageResources {
+        bands: budget.bands,
         drawing,
         max_image_pixels: budget.max_image_pixels,
         sets_transfer_functions: budget.sets_transfer_functions,
@@ -427,7 +441,7 @@ fn scan_xobjects(
     ResourceBudget::enter_depth(depth)?;
     for name in xobjects.keys() {
         if let Some(stream) = xobjects.get::<Stream<'_>>(name) {
-            scan_xobject_stream(&stream, depth + 1, page_color_spaces, budget)?;
+            scan_xobject_stream(&stream, depth + 1, page_color_spaces, true, budget)?;
         }
     }
     Ok(())
@@ -437,9 +451,13 @@ fn scan_xobject_stream(
     stream: &Stream<'_>,
     depth: u32,
     page_colors: Option<&Dict<'_>>,
+    xobject: bool,
     budget: &mut ResourceBudget,
 ) -> Result<(), NativeError> {
     ResourceBudget::enter_depth(depth)?;
+    if !xobject && budget.bands.layout(stream).is_some() {
+        return Err(too_large("Streamed image reused as a mask"));
+    }
     if !budget.enter_stream(stream)? {
         return Ok(());
     }
@@ -448,6 +466,17 @@ fn scan_xobject_stream(
     let subtype = dict.get::<Name<'_>>(b"Subtype");
     match subtype.as_deref() {
         Some(b"Image") => {
+            // A placed picture lives in an appearance Form. Keep the existing
+            // direct-scan and ordinary mask paths unchanged.
+            if xobject && depth > 1 && budget.bands.admit(stream)? {
+                // Admission validated the mask itself. It still counts towards
+                // the same resource and depth limits as any other image.
+                if dict.contains_key(b"SMask") {
+                    ResourceBudget::enter_depth(depth + 1)?;
+                    budget.visit_node()?;
+                }
+                return Ok(());
+            }
             budget.max_image_pixels = budget.max_image_pixels.max(check_image_dict(dict, depth)?);
             let limit = if depth == 1 && budget.large_flate_scan.is_none() {
                 page_colors
@@ -473,10 +502,10 @@ fn scan_xobject_stream(
             }
             budget.charge_image_decoded(decoded_len)?;
             if let Some(smask) = dict.get::<Stream<'_>>(b"SMask") {
-                scan_xobject_stream(&smask, depth + 1, None, budget)?;
+                scan_xobject_stream(&smask, depth + 1, None, false, budget)?;
             }
             if let Some(mask) = dict.get::<Stream<'_>>(b"Mask") {
-                scan_xobject_stream(&mask, depth + 1, None, budget)?;
+                scan_xobject_stream(&mask, depth + 1, None, false, budget)?;
             }
             if let Some(cs) = dict.get::<Object<'_>>(b"ColorSpace") {
                 scan_color_space_object(&cs, depth + 1, budget)?;
@@ -566,7 +595,7 @@ fn scan_ext_g_states(
             }
             if let Some(smask) = gs.get::<Dict<'_>>(b"SMask") {
                 if let Some(group_form) = smask.get::<Stream<'_>>(b"G") {
-                    scan_xobject_stream(&group_form, depth + 1, None, budget)?;
+                    scan_xobject_stream(&group_form, depth + 1, None, false, budget)?;
                 }
             }
         }
@@ -681,6 +710,8 @@ fn scan_color_spaces(
     budget: &mut ResourceBudget,
 ) -> Result<(), NativeError> {
     ResourceBudget::enter_depth(depth)?;
+    budget.device_overrides |=
+        color_spaces.contains_key(b"DefaultRGB") || color_spaces.contains_key(b"DefaultGray");
     for name in color_spaces.keys() {
         if let Some(cs) = color_spaces.get::<Object<'_>>(name) {
             scan_color_space_object(&cs, depth + 1, budget)?;

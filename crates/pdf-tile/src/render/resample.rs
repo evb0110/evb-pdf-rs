@@ -10,6 +10,8 @@
 //! than `Luma8`), and evaluating horizontal Hermite taps directly from packed
 //! bits with zero multiplications.
 
+pub(super) mod bands;
+
 use std::cell::RefCell;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
