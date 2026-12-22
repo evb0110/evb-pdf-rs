@@ -26,7 +26,8 @@ use std::io;
 
 const MAX_RANGE_BYTES: u64 = 1024 * 1024;
 const MAX_LINK_TEXT_RANGE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_PAGE_ANNOTATIONS: usize = 4_096;
+/// Per request, including hidden and null entries in the raw /Annots array.
+const MAX_BATCH_ENTRIES: usize = crate::viewer_text::MAX_PAGE_ANNOTATIONS;
 const MAX_WORK_STEPS: usize = 32_768;
 const MAX_STRING_BYTES: usize = 64 * 1024;
 const MAX_URL_BYTES: usize = 8 * 1024;
@@ -390,21 +391,48 @@ pub fn read_annotations<S: ByteSource + ?Sized>(
     };
     indexes.ensure(source, len, ObjectHeaders::Viewer)?;
     let source = RangeCacheSource::new(source);
-    let bounded = BoundedByteSource::new(&source, MAX_RANGE_BYTES);
-    match read_annotations_inner(
-        &bounded,
-        len,
-        indexes,
-        page_number,
-        intent,
-        include_link_text,
-        start_index,
-        MAX_LINK_TEXT_RANGE_BYTES,
-    ) {
-        Ok(value) => Ok(value),
-        Err(_) if bounded.exceeded.get() => Ok(unsupported()),
-        Err(error) => Err(error),
+    let max_bytes = indexes.limits.max_output_json_bytes;
+    let mut batch = |start_index| {
+        let bounded = BoundedByteSource::new(&source, MAX_RANGE_BYTES);
+        match read_annotations_inner(
+            &bounded,
+            len,
+            indexes,
+            page_number,
+            intent,
+            include_link_text,
+            start_index,
+            MAX_LINK_TEXT_RANGE_BYTES,
+        ) {
+            Ok(value) => Ok(value),
+            Err(_) if bounded.exceeded.get() => Ok(unsupported()),
+            Err(error) => Err(error),
+        }
+    };
+    if start_index.is_some() || max_bytes == MAX_OUTPUT_JSON_BYTES {
+        return batch(start_index);
     }
+    // An unpaged desktop caller needs the complete array. Use the same
+    // bounded range reads as a cursor client. Limit aggregate reads and work,
+    // including runs of hidden or null entries, before retaining another batch.
+    let mut annotations = Vec::new();
+    let mut start = 0;
+    for _ in 0..max_bytes / MAX_OUTPUT_JSON_BYTES {
+        let mut response = batch(Some(start))?;
+        let Some(entries) = response
+            .get_mut("annotations")
+            .and_then(Value::as_array_mut)
+        else {
+            return Ok(unsupported());
+        };
+        annotations.append(entries);
+        let Some(next) = response.get("nextIndex").and_then(Value::as_u64) else {
+            response["annotations"] = Value::Array(annotations);
+            return Ok(response);
+        };
+        start = next as usize;
+    }
+    Ok(unsupported())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -418,6 +446,7 @@ fn read_annotations_inner<S: ByteSource + ?Sized>(
     start_index: Option<usize>,
     link_text_range_budget: u64,
 ) -> Result<Value> {
+    let max_annotations = indexes.limits.max_annotations;
     let mut annotations;
     let mut next_index = None;
     let resolved_page_id;
@@ -455,9 +484,8 @@ fn read_annotations_inner<S: ByteSource + ?Sized>(
             _ => return Ok(unsupported()),
         };
 
-        if annots_items.len() > MAX_PAGE_ANNOTATIONS
-            || start_index.unwrap_or(0) > annots_items.len()
-        {
+        let start = start_index.unwrap_or(0);
+        if start > annots_items.len() || annots_items.len() > max_annotations {
             return Ok(unsupported());
         }
         if annots_items.is_empty() {
@@ -467,19 +495,33 @@ fn read_annotations_inner<S: ByteSource + ?Sized>(
         let mut work = WorkBudget::for_page();
         let mut uri_base_cache: Option<Option<String>> = None;
         let mut acroform_da_cache: Option<Option<DefaultAppearanceData>> = None;
+        let desktop = max_annotations > MAX_BATCH_ENTRIES;
         let mut seen_ids = HashSet::new();
+        if desktop {
+            // The cursor is a raw array position. Repeated references must
+            // not reappear just because a batch ended between occurrences.
+            seen_ids.extend(
+                annots_items[..start]
+                    .iter()
+                    .filter_map(|item| item.as_reference().ok()),
+            );
+        }
         annotations = Vec::with_capacity(annots_items.len().min(64));
 
         // Charge exact escaped UTF-8 bytes before retaining the next item. Leave
         // space for the response envelope and its bounded /Annots array index.
         let mut budget = BoundedPdfWriter::new(MAX_OUTPUT_JSON_BYTES - 64);
-        for (entry_index, item) in annots_items
-            .into_iter()
-            .enumerate()
-            .skip(start_index.unwrap_or(0))
-        {
-            if !work.take(1) {
-                return Ok(unsupported());
+        for (entry_index, item) in annots_items.into_iter().enumerate().skip(start) {
+            // Cursors count consumed entries, even when none was visible.
+            let can_resume = start_index.is_some()
+                && entry_index > start
+                && (desktop || !annotations.is_empty());
+            if entry_index - start == MAX_BATCH_ENTRIES || !work.take(1) {
+                if !desktop || !can_resume {
+                    return Ok(unsupported());
+                }
+                next_index = Some(entry_index);
+                break;
             }
             let (id, dict) = match item {
                 Object::Null => continue,
@@ -488,11 +530,7 @@ fn read_annotations_inner<S: ByteSource + ?Sized>(
                         return Ok(unsupported());
                     }
                     let resolved_id = match target.resolve_object_id(raw_id) {
-                        Err(_)
-                            if source.exceeded.get()
-                                && start_index.is_some()
-                                && !annotations.is_empty() =>
-                        {
+                        Err(_) if source.exceeded.get() && can_resume => {
                             next_index = Some(entry_index);
                             source.clear_exceeded();
                             break;
@@ -526,7 +564,7 @@ fn read_annotations_inner<S: ByteSource + ?Sized>(
                 &mut uri_base_cache,
                 &mut acroform_da_cache,
             );
-            if source.exceeded.get() && start_index.is_some() && !annotations.is_empty() {
+            if source.exceeded.get() && can_resume {
                 next_index = Some(entry_index);
                 source.clear_exceeded();
                 break;
@@ -537,7 +575,7 @@ fn read_annotations_inner<S: ByteSource + ?Sized>(
                     if budget.limit_exceeded {
                         // Never split a record, return an incomplete unpaged
                         // response or issue a cursor that makes no progress.
-                        if start_index.is_none() || annotations.is_empty() {
+                        if !can_resume {
                             return Ok(unsupported());
                         }
                         next_index = Some(entry_index);
@@ -548,6 +586,10 @@ fn read_annotations_inner<S: ByteSource + ?Sized>(
                     annotations.push(annotation);
                 }
                 Step::Ok(None) => {}
+                Step::Unsupported if desktop && work.remaining == 0 && can_resume => {
+                    next_index = Some(entry_index);
+                    break;
+                }
                 Step::Unsupported => return Ok(unsupported()),
             }
         }

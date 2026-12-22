@@ -1,7 +1,7 @@
 //! Bounded, PDF.js-free text extraction for a single PDF page from `SourcePdf<S>`.
 //!
 //! Emits JSON matching EVB Viewer's `IPdfTextContent` TypeScript contract
-//! (`app/types/pdfDocument.ts`) bounded to 1 MiB via `BoundedPdfWriter`, or
+//! (`app/types/pdfDocument.ts`) bounded by the session (1 MiB by default), or
 //! `b"null"` on unsupported, malformed or over-budget pages. Only an explicit
 //! viewer request may skip measurable, unmapped glyphs and reports that omission.
 
@@ -23,7 +23,7 @@ mod vertical;
 
 use std::collections::{BTreeMap, HashSet};
 
-use lopdf::{content::Operation, Dictionary, Document, Object, ObjectId, Stream};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use serde::{Deserialize, Serialize};
 
 use crate::pdf_source::{ByteSource, SourcePdf};
@@ -124,11 +124,12 @@ pub struct TextOptions {
 
 /// Hard execution ceilings for one page extraction.
 #[derive(Clone, Copy, Debug)]
-struct Limits {
-    max_output_json_bytes: usize,
+pub(crate) struct Limits {
+    pub(crate) max_output_json_bytes: usize,
     max_total_content_bytes: usize,
     max_operations: usize,
     max_glyphs: usize,
+    max_fonts: usize,
     max_total_cmap_bytes: usize,
     max_graphics_state_depth: usize,
     max_marked_content_depth: usize,
@@ -138,16 +139,17 @@ struct Limits {
     max_tj_array_len: usize,
     max_output_items: usize,
     max_output_text_bytes: usize,
-    max_annotations: usize,
+    pub(crate) max_annotations: usize,
     max_annotation_appearances: usize,
 }
 
 impl Limits {
-    const PRODUCTION: Self = Self {
+    pub(crate) const PRODUCTION: Self = Self {
         max_output_json_bytes: MAX_OUTPUT_JSON_BYTES,
         max_total_content_bytes: MAX_TOTAL_CONTENT_BYTES,
         max_operations: MAX_OPERATIONS,
         max_glyphs: MAX_GLYPHS,
+        max_fonts: MAX_FONTS,
         max_total_cmap_bytes: MAX_TOTAL_CMAP_BYTES,
         max_graphics_state_depth: MAX_GRAPHICS_STATE_DEPTH,
         max_marked_content_depth: MAX_MARKED_CONTENT_DEPTH,
@@ -159,6 +161,21 @@ impl Limits {
         max_output_text_bytes: MAX_OUTPUT_TEXT_BYTES,
         max_annotations: MAX_PAGE_ANNOTATIONS,
         max_annotation_appearances: MAX_ANNOTATION_APPEARANCES,
+    };
+
+    // A native pipe carries a whole page. Keep its serialized response below
+    // the job envelope, and keep CMap, font-program and depth limits unchanged.
+    #[cfg(not(any(target_family = "wasm", target_os = "android")))]
+    pub(crate) const DESKTOP: Self = Self {
+        max_output_json_bytes: 16 << 20,
+        max_output_text_bytes: 4 << 20,
+        max_total_content_bytes: 16 << 20,
+        max_operations: 1_000_000,
+        max_glyphs: 1_000_000,
+        max_fonts: 1024,
+        max_visited_forms: 4096,
+        max_annotations: crate::pdf_source::viewer::appearances::MAX_ANNOTATIONS,
+        ..Self::PRODUCTION
     };
 }
 
@@ -266,15 +283,6 @@ pub fn read_page_text<S: ByteSource>(
     read_page_text_with_limits(pdf, page_id, options, Limits::PRODUCTION)
 }
 
-pub(crate) fn read_page_text_with_cache<S: ByteSource>(
-    pdf: &SourcePdf<S>,
-    page_id: ObjectId,
-    options: &TextOptions,
-    session_fonts: Option<SharedTextFontCache>,
-) -> Result<Vec<u8>> {
-    read_page_text_with_limits_and_cache(pdf, page_id, options, Limits::PRODUCTION, session_fonts)
-}
-
 /// Extracts bounded overlaid text captions for link annotation targets on
 /// `page_id` by reusing the page text interpreter with `TextBox::View`
 /// (`CropBox ∩ MediaBox`) clipping and no annotation appearance evaluation.
@@ -331,10 +339,10 @@ fn read_page_text_with_limits<S: ByteSource>(
     options: &TextOptions,
     limits: Limits,
 ) -> Result<Vec<u8>> {
-    read_page_text_with_limits_and_cache(pdf, page_id, options, limits, None)
+    read_page_text_with_cache(pdf, page_id, options, limits, None)
 }
 
-fn read_page_text_with_limits_and_cache<S: ByteSource>(
+pub(crate) fn read_page_text_with_cache<S: ByteSource>(
     pdf: &SourcePdf<S>,
     page_id: ObjectId,
     options: &TextOptions,
@@ -409,11 +417,23 @@ fn extract_page_content_inner<S: ByteSource>(
         });
     }
 
-    let operations = if parts.is_empty() {
-        Vec::new()
-    } else {
-        parse_page_content_parts(&parts)?
-    };
+    let (mut bytes, mut alternate) = page_content_parts(parts);
+    let mut primary = parse_content_strict(&mut bytes)?;
+    let mut alternate = alternate.as_mut().map(parse_content_strict).transpose()?;
+    // Compare both readings of ambiguous boundaries in lockstep, including
+    // EOF. No text is returned until the entire logical page has succeeded.
+    let operations = std::iter::from_fn(move || {
+        let op = primary.next();
+        if let Some(other) = &mut alternate {
+            match (&op, other.next()) {
+                (None, None) => {}
+                (Some(Ok(a)), Some(Ok(b)))
+                    if a.operator == b.operator && a.operands == b.operands => {}
+                _ => return Some(Err(Decline::IncompleteContentStream)),
+            }
+        }
+        op
+    });
     let page_id_prefix = if options.include_marked_content && intersector.is_none() {
         format!("p{}", crate::types::format_pdf_object_ref(page_id))
     } else {
@@ -430,7 +450,7 @@ fn extract_page_content_inner<S: ByteSource>(
     };
     extract_text(
         pdf,
-        &operations,
+        operations,
         &resources,
         &annotation_appearances,
         context,
@@ -578,32 +598,17 @@ fn join_content_parts(parts: &[Vec<u8>], sep: u8) -> Vec<u8> {
     out
 }
 
-fn parse_page_content_parts(parts: &[Vec<u8>]) -> std::result::Result<Vec<Operation>, Decline> {
-    if parts.len() == 1 {
-        return parse_content_strict(&parts[0]);
+fn page_content_parts(mut parts: Vec<Vec<u8>>) -> (Vec<u8>, Option<Vec<u8>>) {
+    if parts.len() <= 1 {
+        return (parts.pop().unwrap_or_default(), None);
     }
-    let newline_joined = join_content_parts(parts, b'\n');
-    let newline_ops = parse_content_strict(&newline_joined)?;
-    // If any non-final stream lacks a trailing line break, a trailing `%`
-    // comment is reader-dependent (`\n` terminates it while PDF.js's `' '`
-    // separator swallows the next stream's first line). Decline honestly if
-    // the two interpretations diverge.
-    let needs_boundary_check = parts[..parts.len() - 1]
+    // A final % comment ends at a newline separator. PDF.js's space
+    // separator could instead swallow the first line of the next stream.
+    let ambiguous = parts[..parts.len() - 1]
         .iter()
         .any(|part| !matches!(part.last(), Some(b'\n' | b'\r')));
-    if needs_boundary_check {
-        let space_joined = join_content_parts(parts, b' ');
-        let space_ops = parse_content_strict(&space_joined)?;
-        if !operations_equal(&space_ops, &newline_ops) {
-            return Err(Decline::IncompleteContentStream);
-        }
-    }
-    Ok(newline_ops)
-}
-
-fn operations_equal(a: &[Operation], b: &[Operation]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b.iter())
-            .all(|(x, y)| x.operator == y.operator && x.operands == y.operands)
+    (
+        join_content_parts(&parts, b'\n'),
+        ambiguous.then(|| join_content_parts(&parts, b' ')),
+    )
 }

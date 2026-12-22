@@ -41,6 +41,12 @@ pub enum PageBox {
 /// 100% of `evb-pdf-reader`'s slice extraction, layer freezing, bilevel scan
 /// tiling, knockout clipping, and JPX handling.
 pub trait SliceHooks {
+    /// Only an in-process tile consumer can retain a validated source range.
+    /// Standalone slices must always include every stream.
+    fn file_scan(&self) -> Option<&std::cell::Cell<Option<super::slice::FileScan>>> {
+        None
+    }
+
     fn print(&self) -> bool;
 
     fn has_edits(&self) -> bool {

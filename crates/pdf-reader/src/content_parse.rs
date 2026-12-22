@@ -13,7 +13,10 @@ use crate::types::{
     domain_error, is_unread_base_stream, PdfObjectSource, Result, StructuralSource,
 };
 use evb_pdf_wasm_support::NativeErrorCode;
-use lopdf::{content::Content, DecompressError, Error as LopdfError};
+use lopdf::{
+    content::{Content, Operation},
+    DecompressError, Error as LopdfError,
+};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use std::collections::HashSet;
 use std::error::Error;
@@ -62,6 +65,7 @@ pub fn scan_content_tokens(bytes: &[u8], max_bytes: usize) -> Result<Vec<Content
             .len()
             .saturating_mul(STEPS_PER_BYTE)
             .saturating_add(STEP_FLOOR),
+        values_left: usize::MAX,
         inline_images: Vec::new(),
     };
     reader.scan_tokens()
@@ -122,7 +126,7 @@ pub fn parse_content_with_completeness(bytes: &[u8]) -> Result<lopdf::Result<(Co
 pub fn parse_complete_content_with_inline_images(
     bytes: &[u8],
 ) -> Result<(lopdf::Result<Content>, Vec<TInlineImageFacts>)> {
-    let inline_images = walk_inline_images(bytes)?;
+    let inline_images = walk_inline_images(bytes, usize::MAX)?;
     Ok((Content::decode_strict(bytes), inline_images))
 }
 
@@ -130,7 +134,7 @@ pub fn parse_complete_content_with_inline_images(
 pub fn parse_content_with_inline_images(
     bytes: &[u8],
 ) -> Result<(lopdf::Result<Content>, Vec<TInlineImageFacts>)> {
-    let inline_images = walk_inline_images(bytes)?;
+    let inline_images = walk_inline_images(bytes, usize::MAX)?;
     // SAFETY(bounds): `walk_inline_images` validated inline-image dimensions and step
     // budget above before invoking lopdf's permissive content-stream decoder.
     #[allow(clippy::disallowed_methods)]
@@ -149,10 +153,40 @@ fn contains_bi_sequence(bytes: &[u8]) -> bool {
     false
 }
 
-fn walk_inline_images(bytes: &[u8]) -> Result<Vec<TInlineImageFacts>> {
+/// The operator [`complete_content_operations`] appends to find the end.
+const END_OF_CONTENT: &str = "EvbEndOfContent";
+/// Operands of one operation, counting every nested value. A `TJ` array may
+/// hold 65,536.
+const MAX_OPERATION_VALUES: usize = 131_072;
+
+/// The operations of [`parse_complete_content_with_inline_images`], decoded one
+/// at a time so a large page never holds all of them. An incomplete stream
+/// yields an error in place of its end.
+///
+/// lopdf's iterator does not tell the end of the stream from a tail it cannot
+/// read. An operator appended to `bytes` does: it arrives alone only when all
+/// the content before it was read. Its line break also ends a final comment.
+pub(crate) fn complete_content_operations(
+    bytes: &mut Vec<u8>,
+) -> Result<impl Iterator<Item = Result<Operation>> + '_> {
+    walk_inline_images(bytes, MAX_OPERATION_VALUES)?;
+    bytes.reserve_exact(END_OF_CONTENT.len() + 1);
+    bytes.push(b'\n');
+    bytes.extend_from_slice(END_OF_CONTENT.as_bytes());
+    let mut operations = Content::decode_iter(bytes);
+    Ok(std::iter::from_fn(move || match operations.next() {
+        Some(Ok(operation)) if operation.operator != END_OF_CONTENT => Some(Ok(operation)),
+        Some(Ok(end)) if end.operands.is_empty() => None,
+        _ => Some(Err(content_refusal("is incomplete"))),
+    }))
+}
+
+/// Also refuses an operation of more than `max_values` operands, which lopdf
+/// would hold at once.
+fn walk_inline_images(bytes: &[u8], max_values: usize) -> Result<Vec<TInlineImageFacts>> {
     // Fast path: if the stream contains no `BI` byte pair anywhere, no inline
-    // image operator can exist in it.
-    if !contains_bi_sequence(bytes) {
+    // image operator can exist in it. A value takes at least one byte.
+    if bytes.len() <= max_values && !contains_bi_sequence(bytes) {
         return Ok(Vec::new());
     }
     let mut reader = CandidateReader {
@@ -161,6 +195,7 @@ fn walk_inline_images(bytes: &[u8]) -> Result<Vec<TInlineImageFacts>> {
             .len()
             .saturating_mul(STEPS_PER_BYTE)
             .saturating_add(STEP_FLOOR),
+        values_left: max_values,
         inline_images: Vec::new(),
     };
     // Walk the stream token by token, as lopdf does, so a `BI` inside a
@@ -170,6 +205,7 @@ fn walk_inline_images(bytes: &[u8]) -> Result<Vec<TInlineImageFacts>> {
         let rest = reader.rest(position);
         position = if rest.starts_with(b"BI") && !rest.get(2).is_some_and(|byte| is_regular(*byte))
         {
+            reader.values_left = max_values;
             match reader.check_inline_image(position + 2)? {
                 Some(after_data) => after_data,
                 None => position + 2,
@@ -184,6 +220,7 @@ fn walk_inline_images(bytes: &[u8]) -> Result<Vec<TInlineImageFacts>> {
                 .count()
                 .max(1);
             reader.charge(operator)?;
+            reader.values_left = max_values;
             position + operator
         };
         position = reader.space(position)?;
@@ -741,6 +778,7 @@ fn scan_graphics_state_internal(
             .len()
             .saturating_mul(STEPS_PER_BYTE)
             .saturating_add(STEP_FLOOR),
+        values_left: usize::MAX,
         inline_images: Vec::new(),
     };
     let mut depth = 0usize;
@@ -895,6 +933,7 @@ fn is_regular(byte: u8) -> bool {
 struct CandidateReader<'a> {
     bytes: &'a [u8],
     steps: usize,
+    values_left: usize,
     inline_images: Vec<TInlineImageFacts>,
 }
 
@@ -1055,6 +1094,10 @@ impl<'a> CandidateReader<'a> {
     /// A direct object and the `space` after it.
     fn value(&mut self, position: usize, nesting: usize) -> Result<Option<(Value, usize)>> {
         self.charge(1)?;
+        self.values_left = self
+            .values_left
+            .checked_sub(1)
+            .ok_or_else(|| budget_refusal("exceeds the operand budget of one operation"))?;
         let rest = self.rest(position);
         let parsed = if nesting > MAX_NESTING || rest.is_empty() {
             None
@@ -2263,6 +2306,76 @@ mod tests {
         // Ordinary drawing with many numeric operands stays within it too.
         let path = format!("0 0 m\n{}S\n", "0 0 0 0 0 0 c\n".repeat(10_000));
         assert!(matches!(parse_content(path.as_bytes()), Ok(Ok(_))));
+    }
+
+    #[test]
+    fn reads_operations_one_at_a_time_exactly_as_a_whole_stream() {
+        let read = |content: &[u8]| {
+            // lopdf's whole parser wants a line end after a final comment.
+            let line = [content, b"\n"].concat();
+            let whole = parse_complete_content_with_inline_images(&line)
+                .ok()
+                .and_then(|(parsed, _)| parsed.ok())
+                .map(|parsed| format!("{:?}", parsed.operations));
+            let each = complete_content_operations(&mut content.to_vec())
+                .and_then(|operations| operations.collect::<Result<Vec<_>>>())
+                .ok()
+                .map(|operations| format!("{operations:?}"));
+            assert_eq!(whole, each, "{:?}", String::from_utf8_lossy(content));
+            whole.is_some()
+        };
+        for complete in [
+            "",
+            " \n",
+            "% only a comment",
+            "q Q",
+            "q Q % a comment",
+            "q1 0 0 1 0 0 cm Q",
+            "BT /F 8 Tf [(a) -20 (b % c)] TJ (d) ' ET\0",
+            "/P << /MCID 0 /A [1 [2]] >> BDC EMC",
+            "0 0 1000 0 0 0 d1 0 0 m",
+            "BI /W 1 /H 1 /BPC 8 /CS /G ID X EI 0 0 m",
+            "BI /W 1 /H 1 /BPC 8 /CS /G ID X EI",
+            "BI /W 4 /H 1 /BPC 8 /CS /G ID EI q EI Q",
+            "BI /W 1 /H 1 /BPC 8 /CS /G /F /A85 ID z~> EI Q",
+        ] {
+            assert!(read(complete.as_bytes()), "{complete}");
+        }
+        for incomplete in [
+            "q 1",
+            "q /Name",
+            "q (no operator)",
+            "q (unterminated",
+            "q [1 2",
+            "q << /A 1",
+            "q <41",
+            "q ) Q",
+            "q } % comment",
+            "q BI /W 1 /H 1 /BPC 8 /CS /G ID X",
+            "q BI /W 9 /H 9 /BPC 8 /CS /G ID X",
+            "q BI /W 1",
+        ] {
+            assert!(!read(incomplete.as_bytes()), "{incomplete}");
+        }
+    }
+
+    #[test]
+    fn bounds_the_operands_of_each_operation() {
+        let read = |content: String| {
+            complete_content_operations(&mut content.into_bytes())
+                .and_then(|operations| operations.collect::<Result<Vec<_>>>())
+                .map(|operations| operations.len())
+        };
+        let half = "0 ".repeat(MAX_OPERATION_VALUES / 2 + 1);
+        assert_eq!(read(format!("{half} m [{half}] 0 d")).unwrap(), 2);
+        for operands in [
+            format!("{half}{half}"),
+            format!("[{half}{half}]"),
+            format!("<< /Inner [{half} [{half}]] >>"),
+        ] {
+            assert!(read(format!("{operands} m")).is_err());
+            assert!(read(operands).is_err());
+        }
     }
 
     #[test]

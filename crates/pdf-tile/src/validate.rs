@@ -209,6 +209,7 @@ pub(crate) fn validate_page_resources(
             "High-resolution scan requires one direct image draw on a bounded page",
         ));
     }
+    budget.bands.check_file_scan()?;
     if !budget.bands.is_empty() && (budget.device_overrides || budget.sets_transfer_functions) {
         return Err(too_large(
             "Streamed images require unmodified device colors",
@@ -466,9 +467,31 @@ fn scan_xobject_stream(
     let subtype = dict.get::<Name<'_>>(b"Subtype");
     match subtype.as_deref() {
         Some(b"Image") => {
-            // A placed picture lives in an appearance Form. Keep the existing
-            // direct-scan and ordinary mask paths unchanged.
-            if xobject && depth > 1 && budget.bands.admit(stream)? {
+            // Preserve the renderer and sampling of scans it already accepts.
+            // A larger direct scan must also pass the single-draw page check.
+            let direct = depth == 1;
+            let legacy = if direct
+                && budget.large_flate_scan.is_none()
+                && !budget.bands.is_file_scan(dict)
+            {
+                page_colors.and_then(|colors| flate_scan_bytes(dict, colors))
+            } else {
+                None
+            };
+            let direct_allowed = !direct
+                || budget.large_flate_scan.is_none()
+                    && page_colors.is_some_and(|colors| {
+                        !colors.contains_key(b"DefaultCMYK")
+                            || dict.get::<Name<'_>>(b"ColorSpace").as_deref() != Some(b"DeviceCMYK")
+                    });
+            if xobject
+                && direct_allowed
+                && legacy.is_none()
+                && budget.bands.admit(stream, direct)?
+            {
+                if direct {
+                    budget.large_flate_scan = dict.obj_id();
+                }
                 // Admission validated the mask itself. It still counts towards
                 // the same resource and depth limits as any other image.
                 if dict.contains_key(b"SMask") {
@@ -478,16 +501,11 @@ fn scan_xobject_stream(
                 return Ok(());
             }
             budget.max_image_pixels = budget.max_image_pixels.max(check_image_dict(dict, depth)?);
-            let limit = if depth == 1 && budget.large_flate_scan.is_none() {
-                page_colors
-                    .and_then(|colors| flate_scan_bytes(dict, colors))
-                    .filter(|len| {
-                        *len <= MAX_TOTAL_IMAGE_DECODED_BYTES - budget.total_image_decoded_bytes
-                    })
-                    .unwrap_or(MAX_IMAGE_DECODED_BYTES)
-            } else {
-                MAX_IMAGE_DECODED_BYTES
-            };
+            let limit = legacy
+                .filter(|len| {
+                    *len <= MAX_TOTAL_IMAGE_DECODED_BYTES - budget.total_image_decoded_bytes
+                })
+                .unwrap_or(MAX_IMAGE_DECODED_BYTES);
             let decoded_len = validate_stream_decompression(stream, limit, true, budget)?;
             if decoded_len > MAX_IMAGE_DECODED_BYTES {
                 if decoded_len != limit {
@@ -811,7 +829,12 @@ const DISALLOWED_SCAN_KEYS: &[&[u8]] = &[
     b"H",
 ];
 
-fn has_unit_pairs(dict: &Dict<'_>, key: &[u8], channels: usize, allow_inverted: bool) -> bool {
+pub(crate) fn has_unit_pairs(
+    dict: &Dict<'_>,
+    key: &[u8],
+    channels: usize,
+    allow_inverted: bool,
+) -> bool {
     let Some(obj) = dict.get::<Object<'_>>(key) else {
         return !dict.contains_key(key);
     };
@@ -903,6 +926,19 @@ fn flate_scan_bytes(dict: &Dict<'_>, colors: &Dict<'_>) -> Option<usize> {
     {
         return None;
     }
+    let predictor = flate_predictor(dict, w, ch, 8)?;
+    let row_bytes = match predictor {
+        1 | 2 => u64::from(w) * channels,
+        10..=15 => u64::from(w) * channels + 1,
+        _ => return None,
+    };
+    let expected = usize::try_from(u64::from(h) * row_bytes).ok()?;
+    (expected > MAX_IMAGE_DECODED_BYTES).then_some(expected)
+}
+
+/// A single Flate stream, including the array spelling, with parameters
+/// describing exactly the rows the image dictionary declares.
+pub(crate) fn flate_predictor(dict: &Dict<'_>, w: u32, ch: u32, bits: u32) -> Option<u32> {
     let filter = dict.get::<Object<'_>>(b"Filter")?;
     let params = if dict.contains_key(b"DecodeParms") {
         Some(dict.get::<Object<'_>>(b"DecodeParms")?)
@@ -935,18 +971,12 @@ fn flate_scan_bytes(dict: &Dict<'_>, colors: &Dict<'_>) -> Option<usize> {
     let predictor = param(b"Predictor", 1)?;
     let (def_c, def_cols) = if predictor == 1 { (ch, w) } else { (1, 1) };
     if param(b"Colors", def_c)? != ch
-        || param(b"BitsPerComponent", 8)? != 8
+        || param(b"BitsPerComponent", if predictor == 1 { bits } else { 8 })? != bits
         || param(b"Columns", def_cols)? != w
     {
         return None;
     }
-    let row_bytes = match predictor {
-        1 | 2 => u64::from(w) * channels,
-        10..=15 => u64::from(w) * channels + 1,
-        _ => return None,
-    };
-    let expected = usize::try_from(u64::from(h) * row_bytes).ok()?;
-    (expected > MAX_IMAGE_DECODED_BYTES).then_some(expected)
+    Some(predictor)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

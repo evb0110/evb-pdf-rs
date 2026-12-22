@@ -4,22 +4,33 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::io;
 use std::rc::Rc;
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
-use hayro_interpret::hayro_syntax::object::{Dict, Name, ObjectIdentifier, Stream};
+use hayro_interpret::hayro_syntax::object::{Dict, Name, Object, ObjectIdentifier, Stream};
 use zlib_rs::{Inflate, InflateFlush, Status};
 
-use crate::validate::too_large;
+use crate::validate::{flate_predictor, has_unit_pairs, too_large};
 use crate::{MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_PIXELS};
+
+type ReadRange = dyn Fn(u64, &mut [u8]) -> io::Result<()>;
+
+struct FileImage {
+    id: ObjectIdentifier,
+    len: usize,
+    read: Box<ReadRange>,
+}
 
 /// Caller limits on decoded image work and retention. The callback
 /// checks the current request, including when the parsed slice is reused.
 #[derive(Clone, Default)]
 pub struct ImageBudget {
     max_bytes: usize,
+    scan_bytes: usize,
     pub(crate) cache_bytes: Option<usize>,
     cancelled: Option<Rc<dyn Fn() -> bool>>,
+    file: Option<Rc<FileImage>>,
 }
 
 impl ImageBudget {
@@ -27,9 +38,24 @@ impl ImageBudget {
     pub fn new(max_bytes: usize, cancelled: impl Fn() -> bool + 'static) -> Self {
         Self {
             max_bytes,
+            scan_bytes: 0,
             cache_bytes: None,
             cancelled: Some(Rc::new(cancelled)),
+            file: None,
         }
+    }
+
+    /// Opt in to streaming one direct scan with its own sample-work bound.
+    /// A single direct draw cannot replay a plane through arbitrary Forms.
+    #[must_use]
+    pub fn with_scan_bytes(mut self, bytes: usize) -> Self {
+        self.scan_bytes = bytes;
+        self
+    }
+
+    /// Whether the host supports preparing scans from a bounded file range.
+    pub fn accepts_file_scans(&self) -> bool {
+        !cfg!(any(target_family = "wasm", target_os = "android")) && self.scan_bytes != 0
     }
 
     /// Set the LRU budget for decoded and drawn images in this page slice.
@@ -37,6 +63,25 @@ impl ImageBudget {
     #[must_use]
     pub fn with_cache_bytes(mut self, bytes: usize) -> Self {
         self.cache_bytes = Some(bytes);
+        self
+    }
+
+    /// Bind a single omitted stream to a host-owned range. Only the host
+    /// supplies its identity and contents, never names or offsets in the PDF.
+    /// The callback must read exactly the requested bytes relative to the
+    /// start of this range from the same revision until the page is dropped.
+    #[must_use]
+    pub fn with_file_scan(
+        mut self,
+        object: u32,
+        len: usize,
+        read: impl Fn(u64, &mut [u8]) -> io::Result<()> + 'static,
+    ) -> Self {
+        self.file = Some(Rc::new(FileImage {
+            id: ObjectIdentifier::new(object, 0),
+            len,
+            read: Box::new(read),
+        }));
         self
     }
 
@@ -51,32 +96,101 @@ impl ImageBudget {
     }
 }
 
-/// Only direct device samples with an unambiguous layout can take this
-/// path. A producer-specific annotation marker is never an admission check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Samples {
+    Gray1,
+    Gray8,
+    Gray16,
+    Indexed,
+    Rgb,
+    Cmyk,
+}
+
+impl Samples {
+    fn from_dict(dict: &Dict<'_>) -> Option<Self> {
+        let bits = dict.get::<u32>(b"BitsPerComponent")?;
+        match dict.get::<Object<'_>>(b"ColorSpace")? {
+            Object::Name(name) => match (name.as_ref(), bits) {
+                (b"DeviceGray", 1) => Some(Self::Gray1),
+                (b"DeviceGray", 8) => Some(Self::Gray8),
+                (b"DeviceGray", 16) => Some(Self::Gray16),
+                (b"DeviceRGB", 8) => Some(Self::Rgb),
+                (b"DeviceCMYK", 8) => Some(Self::Cmyk),
+                _ => None,
+            },
+            Object::Array(array) if bits == 8 => {
+                // Never decompress a lookup stream to discover the palette.
+                let mut entries = array.iter::<Object<'_>>();
+                let (
+                    Some(Object::Name(kind)),
+                    Some(Object::Name(base)),
+                    Some(Object::Number(n)),
+                    Some(Object::String(table)),
+                    None,
+                ) = (
+                    entries.next(),
+                    entries.next(),
+                    entries.next(),
+                    entries.next(),
+                    entries.next(),
+                )
+                else {
+                    return None;
+                };
+                let last = n.as_f32();
+                (kind.as_ref() == b"Indexed"
+                    && base.as_ref() == b"DeviceRGB"
+                    && (0.0..=255.0).contains(&last)
+                    && last.fract() == 0.0
+                    && table.len() == (last as usize + 1) * 3)
+                    .then_some(Self::Indexed)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn channels(self) -> usize {
+        match self {
+            Self::Rgb => 3,
+            Self::Cmyk => 4,
+            _ => 1,
+        }
+    }
+
+    fn bits(self) -> usize {
+        match self {
+            Self::Gray1 => 1,
+            Self::Gray16 => 16,
+            _ => 8,
+        }
+    }
+}
+
+/// Only unambiguous device samples can take this path. Keep the original
+/// placed-picture rules for Forms and their opacity masks.
 #[derive(Clone, Copy)]
 pub(crate) struct Layout {
     pub width: u32,
     pub height: u32,
-    pub channels: usize,
+    pub samples: Samples,
     pub alpha: bool,
+    direct: bool,
+    predictor: u32,
+    invert: bool,
 }
 
 impl Layout {
-    fn plane(dict: &Dict<'_>) -> Option<Self> {
+    fn plane(dict: &Dict<'_>, direct: bool) -> Option<Self> {
         let width = dict.get::<u32>(b"Width")?;
         let height = dict.get::<u32>(b"Height")?;
         if width.min(height) == 0
             || width.max(height) > u32::from(u16::MAX)
             || dict.get::<Name<'_>>(b"Subtype").as_deref() != Some(b"Image")
-            || dict.get::<Name<'_>>(b"Filter").as_deref() != Some(b"FlateDecode")
-            || dict.get::<u32>(b"BitsPerComponent") != Some(8)
             || [
                 b"ImageMask".as_slice(),
                 b"Mask",
                 b"SMaskInData",
                 b"Matte",
-                b"Decode",
-                b"DecodeParms",
                 b"F",
                 b"IM",
                 b"I",
@@ -92,23 +206,55 @@ impl Layout {
         {
             return None;
         }
-        let channels = match dict.get::<Name<'_>>(b"ColorSpace")?.as_ref() {
-            b"DeviceRGB" => 3,
-            b"DeviceGray" => 1,
-            _ => return None,
-        };
+        let samples = Samples::from_dict(dict)?;
+        let alpha = dict.contains_key(b"SMask");
+        if direct {
+            if alpha
+                || samples == Samples::Indexed && dict.contains_key(b"Decode")
+                || !has_unit_pairs(dict, b"Decode", samples.channels(), true)
+            {
+                return None;
+            }
+        } else if !matches!(samples, Samples::Gray8 | Samples::Rgb)
+            || dict.contains_key(b"Decode")
+            || dict.contains_key(b"DecodeParms")
+            || dict.get::<Name<'_>>(b"Filter").as_deref() != Some(b"FlateDecode")
+        {
+            return None;
+        }
+        let predictor = flate_predictor(
+            dict,
+            width,
+            samples.channels() as u32,
+            samples.bits() as u32,
+        )?;
+        if !(matches!(predictor, 1 | 10..=15) || predictor == 2 && samples.bits() == 8) {
+            return None;
+        }
         Some(Self {
             width,
             height,
-            channels,
-            alpha: dict.contains_key(b"SMask"),
+            samples,
+            alpha,
+            direct,
+            predictor,
+            invert: !has_unit_pairs(dict, b"Decode", samples.channels(), false),
         })
     }
 
+    pub fn row(self) -> usize {
+        (self.width as usize * self.samples.channels() * self.samples.bits()).div_ceil(8)
+    }
+
+    fn encoded_row(self) -> usize {
+        self.row() + usize::from(self.predictor >= 10)
+    }
+
+    // Charge at least one byte per expanded sample on packed scans.
     pub fn bytes(self) -> Option<usize> {
-        (self.width as usize)
-            .checked_mul(self.height as usize)?
-            .checked_mul(self.channels + usize::from(self.alpha))
+        (self.encoded_row().max(self.width as usize)
+            + usize::from(self.alpha) * self.width as usize)
+            .checked_mul(self.height as usize)
     }
 }
 
@@ -116,6 +262,7 @@ pub(crate) struct Bands {
     pub budget: ImageBudget,
     layouts: HashMap<ObjectIdentifier, Layout>,
     remaining: Cell<usize>,
+    scan_remaining: Cell<usize>,
     // Vello holds pixmaps until the tile has been flushed, even on LRU eviction.
     pixmap_bytes: Cell<usize>,
     error: Cell<Option<NativeError>>,
@@ -125,6 +272,7 @@ impl Bands {
     pub fn new(budget: ImageBudget) -> Self {
         Self {
             remaining: Cell::new(budget.max_bytes),
+            scan_remaining: Cell::new(budget.scan_bytes),
             pixmap_bytes: Cell::new(0),
             budget,
             layouts: HashMap::new(),
@@ -134,13 +282,44 @@ impl Bands {
 
     pub fn reuse(&mut self, budget: &ImageBudget) -> bool {
         // Keep the validation result only for the allowance that admitted it.
-        if self.budget.max_bytes != budget.max_bytes
+        if budget.file.is_some()
+            || self.budget.max_bytes != budget.max_bytes
+            || self.budget.scan_bytes != budget.scan_bytes
             || self.budget.cache_bytes != budget.cache_bytes
         {
             return false;
         }
-        self.budget.clone_from(budget);
+        // The range belongs to the prepared page. Refresh only request state.
+        self.budget.cancelled.clone_from(&budget.cancelled);
         true
+    }
+
+    pub fn is_file_scan(&self, dict: &Dict<'_>) -> bool {
+        self.budget
+            .file
+            .as_ref()
+            .is_some_and(|file| Some(file.id) == dict.obj_id())
+    }
+
+    pub fn check_file_scan(&self) -> Result<(), NativeError> {
+        if self
+            .budget
+            .file
+            .as_ref()
+            .is_some_and(|file| !self.layouts.contains_key(&file.id))
+        {
+            return Err(too_large("Unvalidated file-backed scan"));
+        }
+        Ok(())
+    }
+
+    pub fn plane<'a>(&'a self, stream: &Stream<'a>) -> Plane<'a> {
+        let file = self
+            .budget
+            .file
+            .as_deref()
+            .filter(|file| Some(file.id) == stream.dict().obj_id());
+        Plane::new(stream, file, &self.budget)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -156,6 +335,7 @@ impl Bands {
 
     pub fn begin_tile(&self) {
         self.remaining.set(self.budget.max_bytes);
+        self.scan_remaining.set(self.budget.scan_bytes);
         self.pixmap_bytes.set(0);
     }
 
@@ -173,6 +353,7 @@ impl Bands {
     pub fn fail(&self, error: NativeError) {
         self.error.set(Some(self.error.take().unwrap_or(error)));
         self.remaining.set(0);
+        self.scan_remaining.set(0);
     }
 
     pub fn finish_tile(&self) -> Result<(), NativeError> {
@@ -184,8 +365,13 @@ impl Bands {
         let bytes = layout
             .bytes()
             .ok_or_else(|| too_large("Image byte count overflowed"))?;
-        self.remaining.set(
-            self.remaining
+        let remaining = if layout.direct {
+            &self.scan_remaining
+        } else {
+            &self.remaining
+        };
+        remaining.set(
+            remaining
                 .get()
                 .checked_sub(bytes)
                 .ok_or_else(|| too_large("Image work exceeds the caller's byte budget"))?,
@@ -195,44 +381,76 @@ impl Bands {
 
     /// Check both streams through their ends. Rendering can then stop at the
     /// last contributing row, even when that is near the top of the image.
-    pub fn admit(&mut self, stream: &Stream<'_>) -> Result<bool, NativeError> {
-        if cfg!(target_family = "wasm") || self.budget.max_bytes == 0 {
+    pub fn admit(&mut self, stream: &Stream<'_>, direct: bool) -> Result<bool, NativeError> {
+        let enabled = if direct {
+            self.budget.accepts_file_scans()
+        } else {
+            self.budget.max_bytes != 0
+        };
+        if cfg!(target_family = "wasm") || !enabled {
             return Ok(false);
         }
         let dict = stream.dict();
-        let Some(layout) = Layout::plane(dict) else {
+        let Some(layout) = Layout::plane(dict, direct) else {
             return Ok(false);
         };
         let Some(id) = dict.obj_id() else {
             return Ok(false);
         };
         let pixels = u64::from(layout.width) * u64::from(layout.height);
-        if pixels <= MAX_IMAGE_PIXELS
-            && pixels * layout.channels as u64 <= MAX_IMAGE_DECODED_BYTES as u64
+        if direct {
+            // Bound expanded-pixel work independently of packed storage and
+            // of a large host's aggregate byte allowance.
+            let limit = if layout.samples == Samples::Gray1 {
+                160_000_000
+            } else {
+                80_000_000
+            };
+            if pixels > limit {
+                return Err(too_large("Direct scan exceeds its expanded pixel budget"));
+            }
+        }
+        let external = self.is_file_scan(dict);
+        if external
+            && (!direct
+                || !stream.raw_data().is_empty()
+                || self
+                    .budget
+                    .file
+                    .as_ref()
+                    .is_some_and(|file| file.len > self.budget.scan_bytes))
+        {
+            return Err(too_large("Invalid file-backed scan"));
+        }
+        if !external
+            && pixels <= MAX_IMAGE_PIXELS
+            && layout.encoded_row() as u64 * u64::from(layout.height)
+                <= MAX_IMAGE_DECODED_BYTES as u64
         {
             return Ok(false);
         }
         self.charge(layout)?;
-        let mut scratch = vec![0; 64 * 1024];
-        let mut validate = |source: &Stream<'_>, bytes: usize| {
-            let mut input = Plane::new(source);
-            for length in (0..bytes).step_by(scratch.len()) {
+        let mut scratch = vec![0; layout.encoded_row()];
+        let mut validate = |source: &Stream<'_>, len: usize, png: bool| {
+            let mut input = self.plane(source);
+            for _ in 0..layout.height {
                 self.budget.check()?;
-                let n = scratch.len().min(bytes - length);
-                input.read(&mut scratch[..n])?;
+                input.read(&mut scratch[..len])?;
+                if png && scratch[0] > 4 {
+                    return Err(too_large("Invalid PNG image predictor"));
+                }
             }
             input.finish()
         };
-        let pixels = pixels as usize;
-        validate(stream, pixels * layout.channels)?;
+        validate(stream, layout.encoded_row(), layout.predictor >= 10)?;
         if layout.alpha {
             let mask = dict
                 .get::<Stream<'_>>(b"SMask")
                 .ok_or_else(|| too_large("Missing image opacity plane"))?;
-            if !Layout::plane(mask.dict()).is_some_and(|m| {
+            if !Layout::plane(mask.dict(), false).is_some_and(|m| {
                 m.width == layout.width
                     && m.height == layout.height
-                    && m.channels == 1
+                    && m.samples == Samples::Gray8
                     && !m.alpha
                     && mask.dict().get::<bool>(b"Interpolate").unwrap_or(false)
                         == dict.get::<bool>(b"Interpolate").unwrap_or(false)
@@ -241,7 +459,7 @@ impl Bands {
                     "Image opacity plane does not match its color plane",
                 ));
             }
-            validate(&mask, pixels)?;
+            validate(&mask, layout.width as usize, false)?;
         }
         self.layouts.insert(id, layout);
         Ok(true)
@@ -251,25 +469,50 @@ impl Bands {
 /// A fixed-size output window over a single Flate stream.
 pub(crate) struct Plane<'a> {
     data: Cow<'a, [u8]>,
+    file: Option<&'a FileImage>,
+    budget: &'a ImageBudget,
+    start: usize,
     inflater: Inflate,
     done: bool,
+    previous: Vec<u8>,
 }
 
 impl<'a> Plane<'a> {
-    pub fn new(stream: &Stream<'a>) -> Self {
+    fn new(stream: &Stream<'a>, file: Option<&'a FileImage>, budget: &'a ImageBudget) -> Self {
         Self {
             data: stream.raw_data(),
+            file,
+            budget,
+            start: 0,
             inflater: Inflate::new(true, 15),
             done: false,
+            previous: Vec::new(),
         }
     }
 
     fn fill(&mut self, dst: &mut [u8]) -> Result<usize, NativeError> {
         let start = self.inflater.total_in() as usize;
+        if let Some(file) = &self.file {
+            if start == self.start + self.data.len() && start < file.len {
+                // The decoder can span an input window boundary at any point,
+                // including in a predictor row or the final Adler checksum.
+                // Even input that yields no samples must remain cancellable.
+                self.budget.check()?;
+                self.start = start;
+                let buffer = self.data.to_mut();
+                buffer.resize((file.len - start).min(64 * 1024), 0);
+                (file.read)(start as u64, buffer).map_err(|e| {
+                    NativeError::new(
+                        NativeErrorCode::Io,
+                        format!("Reading scan range failed: {e}"),
+                    )
+                })?;
+            }
+        }
         let before = self.inflater.total_out();
         let result = self
             .inflater
-            .decompress(&self.data[start..], dst, InflateFlush::NoFlush)
+            .decompress(&self.data[start - self.start..], dst, InflateFlush::NoFlush)
             .map_err(|_| too_large("Invalid Flate image data"))?;
         self.done = result == Status::StreamEnd;
         let written = (self.inflater.total_out() - before) as usize;
@@ -290,15 +533,84 @@ impl<'a> Plane<'a> {
         Ok(())
     }
 
+    /// Undo a single TIFF/PNG predictor. A cropped tile still needs the
+    /// preceding *unfiltered* row, including the part above the visible band.
+    pub fn read_row(&mut self, layout: Layout, row: &mut [u8]) -> Result<(), NativeError> {
+        let mut tag = [0];
+        let png = layout.predictor >= 10;
+        if png {
+            self.read(&mut tag)?;
+        } else if layout.predictor == 2 {
+            tag[0] = 1;
+        }
+        self.read(row)?;
+        let step = (layout.samples.channels() * layout.samples.bits()).div_ceil(8);
+        if png {
+            self.previous.resize(row.len(), 0);
+        }
+        match tag[0] {
+            0 => {}
+            1 => {
+                for i in step..row.len() {
+                    row[i] = row[i].wrapping_add(row[i - step]);
+                }
+            }
+            2 => {
+                for (v, &up) in row.iter_mut().zip(&self.previous) {
+                    *v = v.wrapping_add(up);
+                }
+            }
+            3 | 4 => {
+                for i in 0..row.len() {
+                    let left = if i < step { 0 } else { row[i - step] };
+                    let up = self.previous[i];
+                    let prediction = if tag[0] == 3 {
+                        ((u16::from(left) + u16::from(up)) / 2) as u8
+                    } else {
+                        let corner = if i < step { 0 } else { self.previous[i - step] };
+                        paeth(left, up, corner)
+                    };
+                    row[i] = row[i].wrapping_add(prediction);
+                }
+            }
+            _ => return Err(too_large("Invalid PNG image predictor")),
+        }
+        if png {
+            self.previous.copy_from_slice(row);
+        }
+        if layout.invert {
+            for v in row {
+                *v = !*v;
+            }
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<(), NativeError> {
         while !self.done {
             if self.fill(&mut [0])? != 0 {
                 return Err(too_large("Flate image exceeds its declared rows"));
             }
         }
-        if self.inflater.total_in() as usize != self.data.len() {
+        if self.inflater.total_in() as usize
+            != self.file.as_ref().map_or(self.data.len(), |file| file.len)
+        {
             return Err(too_large("Trailing data after the Flate image"));
         }
         Ok(())
+    }
+}
+
+fn paeth(left: u8, up: u8, corner: u8) -> u8 {
+    let p = i16::from(left) + i16::from(up) - i16::from(corner);
+    let a = p.abs_diff(i16::from(left));
+    let b = p.abs_diff(i16::from(up));
+    let c = p.abs_diff(i16::from(corner));
+    if a <= b && a <= c {
+        left
+    } else if b <= c {
+        up
+    } else {
+        corner
     }
 }

@@ -1270,16 +1270,23 @@ fn scan_image(dictionary: &str, data: &[u8]) -> Vec<u8> {
 
 // Generate these compressible images one row at a time, including malformed
 // files with partial rows. No complete decoded image is needed in the test.
-fn flate_rows(len: usize, mut fill: impl FnMut(usize, &mut [u8])) -> Vec<u8> {
+fn flate_rows(len: usize, fill: impl FnMut(usize, &mut [u8])) -> Vec<u8> {
+    compressed_rows(len, 6000 * 3, fill)
+}
+
+fn compressed_rows(len: usize, stride: usize, mut fill: impl FnMut(usize, &mut [u8])) -> Vec<u8> {
     use zlib_rs::{Deflate, DeflateFlush, Status};
 
     let mut encoder = Deflate::new(1, true, 15);
-    let mut row = [0; 6000 * 3];
+    let mut row = vec![0; stride];
     let mut data = vec![0; 1 << 20];
     for (y, offset) in (0..len).step_by(row.len()).enumerate() {
         let n = row.len().min(len - offset);
         fill(y, &mut row[..n]);
         let start = encoder.total_out() as usize;
+        if data.len() - start < (128 << 10) {
+            data.resize(data.len() + (1 << 20), 0);
+        }
         encoder
             .compress(&row[..n], &mut data[start..], DeflateFlush::NoFlush)
             .unwrap();
@@ -1944,4 +1951,326 @@ fn direct_font_descriptors_have_their_own_resource_identity() {
     let err =
         SinglePageSlice::open(finish_drawing(b, &format!("{content} 0 R"), &res)).unwrap_err();
     assert_eq!(err.code, NativeErrorCode::TooLarge);
+}
+
+const SCAN_DRAW: &str = "q 100 0 0 100 0 0 cm /Scan Do Q";
+fn direct_scan(dict: &str, data: &[u8], draw: &str) -> Vec<u8> {
+    scan_pdf(
+        &[&scan_image(dict, data)],
+        &[draw],
+        "/XObject << /Scan 1 0 R >>",
+    )
+}
+
+#[test]
+fn desktop_direct_scans_decode_oversized_pages_in_rows() {
+    use evb_pdf_tile::ImageBudget;
+    for (w, h, cs, bits, value, expected) in [
+        (4961, 7016, "/DeviceRGB", 8, 91, [91, 91, 91]),
+        (7016, 9920, "/DeviceGray", 8, 103, [103, 103, 103]),
+        (7016, 9920, "/DeviceRGB", 8, 145, [145, 145, 145]),
+        (4960, 7016, "/DeviceGray", 16, 81, [81, 81, 81]),
+        (4960, 7016, "/DeviceCMYK", 8, 0, [255, 255, 255]),
+        (
+            7016,
+            9920,
+            "[/Indexed /DeviceRGB 1 <0000002155ac>]",
+            8,
+            1,
+            [33, 85, 172],
+        ),
+        (9921, 14031, "/DeviceGray", 1, 0x55, [0, 0, 0]),
+    ] {
+        let channels = match cs {
+            "/DeviceRGB" => 3,
+            "/DeviceCMYK" => 4,
+            _ => 1,
+        };
+        let row = (w * channels * bits as usize).div_ceil(8);
+        let dict = format!(
+            "/Width {w} /Height {h} /ColorSpace {cs} /BitsPerComponent {bits} /Filter /FlateDecode"
+        );
+        let pdf = direct_scan(&dict, &flate_plane(row * h, value), SCAN_DRAW);
+        assert_eq!(
+            SinglePageSlice::open(pdf.clone()).unwrap_err().code,
+            NativeErrorCode::TooLarge
+        );
+        let mut slice = SinglePageSlice::open_with_image_budget(
+            pdf,
+            ImageBudget::new(128 << 20, || false).with_scan_bytes(256 << 20),
+        )
+        .unwrap_or_else(|e| panic!("{dict}: {e}"));
+        let matrix = [w as f64 / 100., 0., 0., -(h as f64) / 100., -256., 32.];
+        let rgba = slice
+            .render_tile(128, 32, TileBackground::OpaqueWhite, matrix)
+            .unwrap();
+        assert_eq!(&rgba[..3], &expected, "{dict}");
+        if bits == 1 {
+            assert_eq!(&rgba[4..7], &[255; 3]);
+        }
+    }
+}
+
+#[test]
+fn desktop_direct_scans_check_dimensions_end_of_stream_and_each_draw() {
+    use evb_pdf_tile::ImageBudget;
+    const DICT: &str =
+        "/Width 5000 /Height 6500 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+    const LEN: usize = 5000 * 6500 * 3;
+    let open = |dict: &str, data: &[u8], draw: &str, limit| {
+        SinglePageSlice::open_with_image_budget(
+            direct_scan(dict, data, draw),
+            ImageBudget::new(128 << 20, || false).with_scan_bytes(limit),
+        )
+    };
+    let bad = |dict: &str, data: &[u8], draw: &str, limit| {
+        assert_eq!(
+            open(dict, data, draw, limit).unwrap_err().code,
+            NativeErrorCode::TooLarge
+        );
+    };
+    let mut good = flate_plane(LEN, 0);
+    open(DICT, &good, SCAN_DRAW, LEN).unwrap();
+    bad(DICT, &good, SCAN_DRAW, LEN - 1);
+    bad(DICT, &good, "/Scan Do /Scan Do", 2 * LEN);
+    bad(DICT, &good, "", LEN);
+    for extra in [
+        "/Mask [0 0 0 0 0 0]",
+        "/ImageMask true",
+        "/W 10",
+        "/DecodeParms << /Predictor 15 /Columns 5000 /Colors 2 >>",
+    ] {
+        bad(&format!("{DICT} {extra}"), &good, SCAN_DRAW, LEN);
+    }
+    for n in [LEN - 1, LEN + 1] {
+        bad(DICT, &flate_plane(n, 0), SCAN_DRAW, LEN);
+    }
+    good.push(0);
+    bad(DICT, &good, SCAN_DRAW, LEN);
+    good.truncate(good.len() - 2);
+    bad(DICT, &good, SCAN_DRAW, LEN);
+}
+
+#[test]
+fn desktop_direct_scans_preserve_png_history_and_reject_bad_predictors() {
+    use evb_pdf_tile::ImageBudget;
+    const ROW: usize = 4000 * 3 + 1;
+    const LEN: usize = ROW * 8050;
+    let dict = "/Width 4000 /Height 8050 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/FlateDecode] /DecodeParms [<< /Predictor 15 /Colors 3 /Columns 4000 >>]";
+    let png = |last| {
+        compressed_rows(LEN, ROW, |y, row| {
+            row[0] = if y == 0 {
+                0
+            } else if y == 8049 {
+                last
+            } else {
+                2
+            };
+            row[1..].fill(if y == 0 { 96 } else { 1 });
+        })
+    };
+    let mut slice = SinglePageSlice::open_with_image_budget(
+        direct_scan(dict, &png(2), SCAN_DRAW),
+        ImageBudget::new(128 << 20, || false).with_scan_bytes(LEN),
+    )
+    .unwrap();
+    // Render the last rows first. The Up predictor depends on every earlier row.
+    let rgba = slice
+        .render_tile(
+            32,
+            32,
+            TileBackground::OpaqueWhite,
+            [40., 0., 0., -80.5, -128., 32.],
+        )
+        .unwrap();
+    for y in 0..32 {
+        let expected = (96 + 8050 - 32 + y) as u8;
+        assert_eq!(
+            pixel_at(&rgba, 32, 4, y),
+            [expected, expected, expected, 255]
+        );
+    }
+    let invalid = SinglePageSlice::open_with_image_budget(
+        direct_scan(dict, &png(5), SCAN_DRAW),
+        ImageBudget::new(128 << 20, || false).with_scan_bytes(LEN),
+    )
+    .unwrap_err();
+    assert_eq!(invalid.code, NativeErrorCode::TooLarge);
+}
+
+#[test]
+fn desktop_scan_reads_only_the_bound_range_and_reuses_it_across_tiles() {
+    use evb_pdf_tile::ImageBudget;
+    use std::{cell::Cell, rc::Rc};
+
+    const DICT: &str =
+        "/Width 5000 /Height 6500 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
+    let data = Rc::new(flate_plane(5000 * 6500 * 3, 53));
+    let reads = Rc::new(Cell::new(0));
+    let limit = || ImageBudget::new(128 << 20, || false).with_scan_bytes(128 << 20);
+    let source = |object, len| {
+        let data = data.clone();
+        let reads = reads.clone();
+        limit().with_file_scan(object, len, move |offset, buf| {
+            assert!(!buf.is_empty() && buf.len() <= 64 * 1024);
+            let pos = offset as usize;
+            buf.copy_from_slice(&data[pos..pos + buf.len()]);
+            reads.set(reads.get() + 1);
+            Ok(())
+        })
+    };
+    let pdf = direct_scan(DICT, &[], SCAN_DRAW);
+    let open = |budget| SinglePageSlice::open_with_image_budget(pdf.clone(), budget);
+    let mut page = open(source(1, data.len())).unwrap();
+    assert!(!page.reuse_with_image_budget(&ImageBudget::new(128 << 20, || false)));
+    assert!(reads.get() > 1);
+    for x in [0., -512.] {
+        assert!(page.reuse_with_image_budget(&limit()));
+        let rgba = page
+            .render_tile(
+                32,
+                32,
+                TileBackground::OpaqueWhite,
+                [50., 0., 0., -65., x, 32.],
+            )
+            .unwrap();
+        assert!(rgba.chunks_exact(4).all(|p| p == [53, 53, 53, 255]));
+    }
+    assert_eq!(reads.get(), data.len().div_ceil(64 * 1024) * 3);
+    assert_eq!(
+        open(source(2, data.len())).unwrap_err().code,
+        NativeErrorCode::TooLarge
+    );
+    assert_eq!(
+        open(source(1, data.len() - 1)).unwrap_err().code,
+        NativeErrorCode::TooLarge
+    );
+    let fail = limit().with_file_scan(1, data.len(), |_, _| {
+        Err(std::io::ErrorKind::UnexpectedEof.into())
+    });
+    assert_eq!(open(fail).unwrap_err().code, NativeErrorCode::Io);
+    let cancelled = ImageBudget::new(128 << 20, || true).with_scan_bytes(128 << 20);
+    assert!(page.reuse_with_image_budget(&cancelled));
+    assert_eq!(
+        page.render_tile(
+            32,
+            32,
+            TileBackground::OpaqueWhite,
+            [50., 0., 0., -65., 0., 32.]
+        )
+        .unwrap_err()
+        .code,
+        NativeErrorCode::Timeout
+    );
+    let replacement = source(1, data.len());
+    assert!(!page.reuse_with_image_budget(&replacement));
+}
+
+#[test]
+fn desktop_direct_scans_bound_hostile_file_ranges_before_reading() {
+    use evb_pdf_tile::ImageBudget;
+    for (w, h, len) in [
+        (u32::MAX, 2, 1024),
+        (65_535, 65_535, 1024),
+        (5000, 6500, (320 << 20) + 1),
+    ] {
+        let dict = format!("/Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode");
+        let budget = ImageBudget::new(128 << 20, || false)
+            .with_scan_bytes(320 << 20)
+            .with_file_scan(1, len, |_, _| panic!("read a refused range"));
+        let error =
+            SinglePageSlice::open_with_image_budget(direct_scan(&dict, &[], SCAN_DRAW), budget)
+                .unwrap_err();
+        assert_eq!(error.code, NativeErrorCode::TooLarge);
+    }
+}
+
+#[test]
+fn desktop_scan_predictors_use_the_same_samples_for_every_filter() {
+    use evb_pdf_tile::ImageBudget;
+    // Exercise the actual streaming decoder using small synthetic file
+    // ranges. The first pixel and first row have no left or upper neighbor.
+    let w = 93;
+    let h = 89;
+    let stride = w * 3;
+    let samples: Vec<u8> = (0..stride * h)
+        .map(|i| ((i * 73) ^ (i / 5)) as u8)
+        .collect();
+    let mut reference = None;
+    for predictor in [1, 2, 15] {
+        let png = predictor == 15;
+        let row = stride + usize::from(png);
+        let data = compressed_rows(row * h, row, |y, line| {
+            let tag = if png { y % 5 } else { predictor - 1 };
+            if png {
+                line[0] = tag as u8;
+            }
+            for x in 0..stride {
+                let i = y * stride + x;
+                let a = if x < 3 { 0 } else { samples[i - 3] };
+                let b = if y == 0 { 0 } else { samples[i - stride] };
+                let c = if x < 3 || y == 0 {
+                    0
+                } else {
+                    samples[i - stride - 3]
+                };
+                let predicted = match tag {
+                    0 => 0,
+                    1 => a,
+                    2 => b,
+                    3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                    4 => {
+                        let target = i32::from(a) + i32::from(b) - i32::from(c);
+                        [a, b, c]
+                            .into_iter()
+                            .min_by_key(|&v| target.abs_diff(i32::from(v)))
+                            .unwrap()
+                    }
+                    _ => unreachable!(),
+                };
+                line[x + usize::from(png)] = samples[i].wrapping_sub(predicted);
+            }
+        });
+        let dict = format!("/Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /DecodeParms << /Predictor {predictor} /Columns {w} /Colors 3 >>");
+        let budget = ImageBudget::new(128 << 20, || false)
+            .with_scan_bytes(320 << 20)
+            .with_file_scan(1, data.len(), move |pos, dst| {
+                let start = pos as usize;
+                dst.copy_from_slice(&data[start..start + dst.len()]);
+                Ok(())
+            });
+        let mut scan =
+            SinglePageSlice::open_with_image_budget(direct_scan(&dict, &[], SCAN_DRAW), budget)
+                .unwrap();
+        let pixels = scan
+            .render_tile(
+                41,
+                37,
+                TileBackground::OpaqueWhite,
+                [0.7, 0., 0., -0.72, -9., 47.],
+            )
+            .unwrap();
+        if let Some(expected) = &reference {
+            assert_eq!(&pixels, expected);
+        } else {
+            let mut ordinary = SinglePageSlice::open(direct_scan(
+                &dict,
+                &compressed_rows(samples.len(), stride, |y, out| {
+                    out.copy_from_slice(&samples[y * stride..(y + 1) * stride])
+                }),
+                SCAN_DRAW,
+            ))
+            .unwrap();
+            let control = ordinary
+                .render_tile(
+                    41,
+                    37,
+                    TileBackground::OpaqueWhite,
+                    [0.7, 0., 0., -0.72, -9., 47.],
+                )
+                .unwrap();
+            assert_eq!(pixels, control);
+            reference = Some(pixels);
+        }
+    }
 }

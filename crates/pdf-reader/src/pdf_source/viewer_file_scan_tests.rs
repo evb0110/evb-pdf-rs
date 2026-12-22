@@ -1,0 +1,188 @@
+use super::{appearances, layers, read_selected_page_slice, FileScan, ViewerSourceSession};
+use crate::pdf_source::{ByteSource, TargetedLoader};
+use crate::types::Result;
+use lopdf::{dictionary, Dictionary, Document, ObjectId, Stream};
+use std::cell::Cell;
+
+#[derive(Default)]
+struct Tile(Cell<Option<FileScan>>);
+
+impl appearances::SliceHooks for Tile {
+    fn file_scan(&self) -> Option<&Cell<Option<FileScan>>> {
+        Some(&self.0)
+    }
+
+    fn print(&self) -> bool {
+        false
+    }
+
+    fn layer_config(&self) -> layers::LayerConfig {
+        appearances::ReaderSliceOptions::default().layer_config()
+    }
+
+    fn select<S: ByteSource + ?Sized>(
+        &self,
+        _: &mut TargetedLoader<'_, '_, S>,
+        _: ObjectId,
+        _: u32,
+        _: &mut Dictionary,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn pdf(image: Stream) -> Vec<u8> {
+    let mut doc = Document::with_version("1.7");
+    let scan = doc.add_object(image);
+    let content = doc.add_object(Stream::new(
+        dictionary! {},
+        b"q 100 0 0 100 0 0 cm /Scan Do Q".to_vec(),
+    ));
+    let pages = doc.new_object_id();
+    let page = doc.add_object(dictionary! {
+        "Type"=>"Page","Parent"=>pages,"MediaBox"=>vec![0.into(),0.into(),100.into(),100.into()],
+        "Resources"=>dictionary!{"XObject"=>dictionary!{"Scan"=>scan}},"Contents"=>content,
+    });
+    doc.set_object(
+        pages,
+        dictionary! {"Type"=>"Pages","Count"=>1,"Kids"=>vec![page.into()]},
+    );
+    let root = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+    doc.trailer.set("Root", root);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+fn slice(bytes: &[u8], max_bytes: usize, hooks: &impl appearances::SliceHooks) -> Result<Vec<u8>> {
+    let mut session = ViewerSourceSession::request(bytes, bytes.len() as u64)?;
+    read_selected_page_slice(
+        &session.source,
+        session.len,
+        &mut session.indexes,
+        1,
+        max_bytes,
+        0,
+        hooks,
+    )
+}
+
+#[test]
+fn file_scan_is_only_detached_when_the_complete_slice_would_overflow() {
+    // Slice extraction does not inflate image bytes. The tile engine does
+    // that against the checked range before it admits the page.
+    let mut raw = vec![0x9b; 128 * 1024];
+    raw[..8].copy_from_slice(b"abcdefgh");
+    let bytes = pdf(Stream::new(
+        dictionary! {
+            "Type"=>"XObject","Subtype"=>"Image","Width"=>4961,"Height"=>7016,
+            "ColorSpace"=>"DeviceRGB","BitsPerComponent"=>8,"Filter"=>"FlateDecode",
+        },
+        raw.clone(),
+    ));
+    let standalone = appearances::ReaderSliceOptions::default();
+    let tile = Tile::default();
+    assert!(slice(&bytes, 64 * 1024, &standalone).is_err());
+    let small = slice(&bytes, 64 * 1024, &tile).unwrap();
+    let range = tile.0.get().unwrap();
+    assert_eq!(range.len, raw.len() as u64);
+    assert_eq!(
+        &bytes[range.offset as usize..(range.offset + range.len) as usize],
+        raw
+    );
+    let doc = Document::load_mem(&small).unwrap();
+    let image = doc
+        .get_object((range.object, 0))
+        .unwrap()
+        .as_stream()
+        .unwrap();
+    assert!(image.content.is_empty());
+    assert_eq!(image.dict.get(b"Width").unwrap().as_i64().unwrap(), 4961);
+    let ordinary = slice(&bytes, 192 * 1024, &standalone).unwrap();
+    assert_eq!(slice(&bytes, 192 * 1024, &tile).unwrap(), ordinary);
+    assert!(tile.0.get().is_none());
+}
+
+#[test]
+fn packed_fax_over_120mp_is_desktop_only_and_requires_every_row() {
+    let fax = |w: i64, h: i64, count: usize| {
+        let mut bits = vec![0xff; count];
+        // Group 4 white rows are one V(0) bit each, followed by EOFB.
+        bits.extend_from_slice(&[0, 16, 1]);
+        pdf(Stream::new(
+            dictionary! {
+                "Type"=>"XObject","Subtype"=>"Image","Width"=>w,"Height"=>h,
+                "ColorSpace"=>"DeviceGray","BitsPerComponent"=>1,"Filter"=>"CCITTFaxDecode",
+                "DecodeParms"=>dictionary!{"K"=>-1,"Columns"=>w,"Rows"=>h},
+            },
+            bits,
+        ))
+    };
+    let is_tiled = |bytes: &[u8], desktop| {
+        let bytes = if desktop {
+            slice(bytes, 1 << 20, &Tile::default())
+        } else {
+            slice(bytes, 1 << 20, &appearances::ReaderSliceOptions::default())
+        }
+        .unwrap();
+        Document::load_mem(&bytes)
+            .unwrap()
+            .objects
+            .values()
+            .any(|obj| {
+                obj.as_stream().is_ok_and(|stream| {
+                    stream.dict.get(b"Subtype").and_then(|o| o.as_name()).ok()
+                        == Some(b"Form".as_slice())
+                })
+            })
+    };
+    let good = fax(9921, 14032, 1754);
+    assert!(!is_tiled(&good, false));
+    assert!(is_tiled(&good, true));
+    assert!(!is_tiled(&fax(9921, 14032, 1753), true));
+    assert!(!is_tiled(&fax(12000, 14032, 1754), true));
+}
+
+#[test]
+fn desktop_jbig2_uses_packed_rows_and_checks_its_own_dimensions() {
+    // A single all-white MMR generic region in an embedded JBIG2 page.
+    let width = 9921u32;
+    let height = 14032u32;
+    let mut data = Vec::new();
+    let mut segment = |id: u32, ty: u8, body: &[u8]| {
+        data.extend(id.to_be_bytes());
+        data.extend([ty, 0, 1]);
+        data.extend((body.len() as u32).to_be_bytes());
+        data.extend(body);
+    };
+    let mut info = [0; 19];
+    info[..4].copy_from_slice(&width.to_be_bytes());
+    info[4..8].copy_from_slice(&height.to_be_bytes());
+    info[16] = 1;
+    segment(0, 48, &info);
+    let mut region = vec![0; 18];
+    region[..8].copy_from_slice(&info[..8]);
+    region[17] = 1;
+    region.resize(18 + height as usize / 8, 0xff);
+    region.extend([0, 16, 1]);
+    segment(1, 39, &region);
+    segment(2, 49, &[]);
+    for declared in [width, width + 1] {
+        let bytes = pdf(Stream::new(
+            dictionary! {
+                "Type"=>"XObject","Subtype"=>"Image","Width"=>declared,"Height"=>height,
+                "ColorSpace"=>"DeviceGray","BitsPerComponent"=>1,"Filter"=>"JBIG2Decode",
+            },
+            data.clone(),
+        ));
+        let raw = slice(&bytes, 1 << 20, &Tile::default()).unwrap();
+        let doc = Document::load_mem(&raw).unwrap();
+        let tiled = doc.objects.values().any(|obj| {
+            obj.as_stream().is_ok_and(|stream| {
+                stream.dict.get(b"Subtype").and_then(|o| o.as_name()).ok()
+                    == Some(b"Form".as_slice())
+            })
+        });
+        assert_eq!(tiled, declared == width);
+    }
+}
