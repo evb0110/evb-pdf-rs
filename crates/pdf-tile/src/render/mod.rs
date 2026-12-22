@@ -46,6 +46,7 @@ pub(crate) use direct::{render_tile_into, TileRenderOutput};
 type OutlineCache = FxHashMap<(u128, u32), glyph::OutlineCacheEntry>;
 
 pub(crate) struct GlobalState {
+    bands: Rc<crate::bands::Bands>,
     level: Level,
     outline_cache: Rc<RefCell<OutlineCache>>,
     glyph_cache: Rc<RefCell<GlyphCache>>,
@@ -65,6 +66,7 @@ impl GlobalState {
     pub(crate) fn new(cache: &RenderCache<'_>, settings: &RenderSettings) -> Self {
         Self {
             level: Level::new(),
+            bands: cache.bands.clone(),
             outline_cache: cache.outline_cache.clone(),
             glyph_cache: cache.glyph_cache.clone(),
             image_cache: cache.image_cache.clone(),
@@ -181,6 +183,7 @@ impl<'a, 'r> Device<'a> for Renderer<'r> {
 
 /// A cache shared across renders of pages from the same PDF.
 pub(crate) struct RenderCache<'a> {
+    pub(crate) bands: Rc<crate::bands::Bands>,
     pub(crate) interpreter_cache: InterpreterCache<'a>,
     pub(crate) outline_cache: Rc<RefCell<OutlineCache>>,
     pub(crate) glyph_cache: Rc<RefCell<GlyphCache>>,
@@ -195,8 +198,9 @@ pub(crate) struct RenderCache<'a> {
 impl<'a> RenderCache<'a> {
     /// Create a new render cache.
     // EVB: whether the page sets transfer functions decides if images may be cached.
-    pub(crate) fn new(page_sets_transfer_functions: bool) -> Self {
+    pub(crate) fn new(page_sets_transfer_functions: bool, bands: crate::bands::Bands) -> Self {
         Self {
+            bands: Rc::new(bands),
             interpreter_cache: InterpreterCache::new(),
             outline_cache: Rc::new(RefCell::new(FxHashMap::default())),
             glyph_cache: Rc::new(RefCell::new(GlyphCache::default())),

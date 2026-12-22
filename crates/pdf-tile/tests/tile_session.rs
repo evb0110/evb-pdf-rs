@@ -1232,6 +1232,10 @@ fn scan_page(
     streams: &[&str],
     resources: &str,
 ) -> Result<SinglePageSlice, NativeError> {
+    SinglePageSlice::open(scan_pdf(objects, streams, resources))
+}
+
+fn scan_pdf(objects: &[&[u8]], streams: &[&str], resources: &str) -> Vec<u8> {
     let mut pdf = MiniPdfBuilder::new();
     for object in objects {
         pdf.add_obj(object);
@@ -1254,7 +1258,7 @@ fn scan_page(
     ));
     let pages = pdf.add_obj(format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"));
     let catalog = pdf.add_obj(format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
-    SinglePageSlice::open(pdf.finish(catalog))
+    pdf.finish(catalog)
 }
 
 fn scan_image(dictionary: &str, data: &[u8]) -> Vec<u8> {
@@ -1262,6 +1266,233 @@ fn scan_image(dictionary: &str, data: &[u8]) -> Vec<u8> {
         &format!("/Type /XObject /Subtype /Image {dictionary}"),
         data,
     )
+}
+
+// Generate these compressible images one row at a time, including malformed
+// files with partial rows. No complete decoded image is needed in the test.
+fn flate_rows(len: usize, mut fill: impl FnMut(usize, &mut [u8])) -> Vec<u8> {
+    use zlib_rs::{Deflate, DeflateFlush, Status};
+
+    let mut encoder = Deflate::new(1, true, 15);
+    let mut row = [0; 6000 * 3];
+    let mut data = vec![0; 1 << 20];
+    for (y, offset) in (0..len).step_by(row.len()).enumerate() {
+        let n = row.len().min(len - offset);
+        fill(y, &mut row[..n]);
+        let start = encoder.total_out() as usize;
+        encoder
+            .compress(&row[..n], &mut data[start..], DeflateFlush::NoFlush)
+            .unwrap();
+        assert_eq!(encoder.total_in() as usize, offset + n);
+    }
+    let start = encoder.total_out() as usize;
+    assert_eq!(
+        encoder
+            .compress(&[], &mut data[start..], DeflateFlush::Finish)
+            .unwrap(),
+        Status::StreamEnd
+    );
+    data.truncate(encoder.total_out() as usize);
+    data
+}
+
+fn flate_plane(len: usize, value: u8) -> Vec<u8> {
+    flate_rows(len, |_, row| row.fill(value))
+}
+
+fn placed_photo(plane: &[u8], mask: Option<&[u8]>) -> Vec<u8> {
+    photo_page(plane, mask, "q 1 0 0 1 5 20 cm /Appearance Do Q")
+}
+
+fn photo_page(plane: &[u8], mask: Option<&[u8]>, draw: &str) -> Vec<u8> {
+    let smask = if mask.is_some() { " /SMask 3 0 R" } else { "" };
+    let image = scan_image(
+        &format!("/Width 6000 /Height 4000 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode{smask}"),
+        plane,
+    );
+    let form = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 90 60] /Resources << /XObject << /Photo 1 0 R >> >>",
+        b"q 90 0 0 60 0 0 cm /Photo Do Q",
+    );
+    let mut objects = vec![image.as_slice(), form.as_slice()];
+    let opacity;
+    if let Some(mask) = mask {
+        opacity = scan_image(
+            "/Width 6000 /Height 4000 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+            mask,
+        );
+        objects.push(&opacity);
+    }
+    scan_pdf(&objects, &[draw], "/XObject << /Appearance 2 0 R >>")
+}
+
+#[test]
+fn desktop_reopens_a_24mp_photo_in_an_appearance_form() {
+    let plane = flate_plane(6000 * 4000 * 3, 0);
+    let pdf = placed_photo(&plane, None);
+    assert_eq!(
+        SinglePageSlice::open(pdf.clone()).unwrap_err().code,
+        NativeErrorCode::TooLarge
+    );
+    let mut slice = SinglePageSlice::open_with_image_budget(
+        pdf,
+        evb_pdf_tile::ImageBudget::new(96_000_000, || false),
+    )
+    .unwrap();
+    let rgba = slice
+        .render_tile(
+            100,
+            100,
+            TileBackground::OpaqueWhite,
+            [1., 0., 0., -1., 0., 100.],
+        )
+        .unwrap();
+    assert_eq!(pixel_at(&rgba, 100, 50, 50), [0, 0, 0, 255]);
+    assert_eq!(pixel_at(&rgba, 100, 50, 10), [255; 4]);
+}
+
+#[test]
+fn desktop_photo_mask_and_cancellation_survive_tile_reuse() {
+    use std::{cell::Cell, rc::Rc};
+    let plane = flate_plane(72_000_000, 0);
+    let mask = flate_plane(24_000_000, 128);
+    let pdf = placed_photo(&plane, Some(&mask));
+    let cancelled = Rc::new(Cell::new(false));
+    let flag = cancelled.clone();
+    let mut slice = SinglePageSlice::open_with_image_budget(
+        pdf,
+        evb_pdf_tile::ImageBudget::new(96_000_000, move || flag.get()),
+    )
+    .unwrap();
+    let render = |slice: &mut SinglePageSlice, x: f64| {
+        slice.render_tile(
+            32,
+            32,
+            TileBackground::Transparent,
+            [60., 0., 0., -60., -x, 3000.],
+        )
+    };
+    let left = render(&mut slice, 2968.).unwrap();
+    assert_eq!(pixel_at(&left, 32, 31, 16), [0, 0, 0, 128]);
+    cancelled.set(true);
+    assert_eq!(
+        render(&mut slice, 3000.).unwrap_err().code,
+        NativeErrorCode::Timeout
+    );
+    // The old request remains cancelled. A new one at the same budget can use the page.
+    assert!(!slice.reuse_with_image_budget(&evb_pdf_tile::ImageBudget::default()));
+    assert!(slice.reuse_with_image_budget(&evb_pdf_tile::ImageBudget::new(96_000_000, || false)));
+    assert_eq!(render(&mut slice, 3000.).unwrap(), left);
+}
+
+#[test]
+fn desktop_photo_uses_full_image_filter_phase_across_tiles_and_zooms() {
+    let plane = flate_rows(72_000_000, |y, row| {
+        let (left, right) = row.split_at_mut(9000);
+        let (l, r) = if y < 2000 { (0, 80) } else { (160, 240) };
+        left.fill(l);
+        right.fill(r);
+    });
+    let mut slice = SinglePageSlice::open_with_image_budget(
+        placed_photo(&plane, None),
+        evb_pdf_tile::ImageBudget::new(72_000_000, || false),
+    )
+    .unwrap();
+    // First cache a reduction, then request two crops at a larger, non-integral scale.
+    let mut tile = |zoom: f64, dx: f64, width| {
+        slice
+            .render_tile(
+                width,
+                32,
+                TileBackground::OpaqueWhite,
+                [zoom, 0., 0., -zoom, dx - zoom * 50., zoom * 50. + 16.],
+            )
+            .unwrap()
+    };
+    let preview = tile(1., 32., 64);
+    assert_eq!(pixel_at(&preview, 64, 12, 8), [0, 0, 0, 255]);
+    assert_eq!(pixel_at(&preview, 64, 48, 24), [240, 240, 240, 255]);
+    for zoom in [52.137, 80.] {
+        let both = tile(zoom, 32., 64);
+        let left = tile(zoom, 32., 32);
+        let right = tile(zoom, 0., 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                assert_eq!(pixel_at(&both, 64, x, y), pixel_at(&left, 32, x, y));
+                assert_eq!(pixel_at(&both, 64, x + 32, y), pixel_at(&right, 32, x, y));
+            }
+        }
+        assert_eq!(pixel_at(&both, 64, 16, 8), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(&both, 64, 48, 8), [80, 80, 80, 255]);
+        assert_eq!(pixel_at(&both, 64, 16, 24), [160, 160, 160, 255]);
+        assert_eq!(pixel_at(&both, 64, 48, 24), [240, 240, 240, 255]);
+    }
+}
+
+#[test]
+fn desktop_repeated_draw_of_a_cached_picture_counts_against_the_tile_budget() {
+    let plane = flate_plane(72_000_000, 0);
+    let pdf = photo_page(&plane, None, "/Appearance Do /Appearance Do");
+    let mut slice = SinglePageSlice::open_with_image_budget(
+        pdf,
+        evb_pdf_tile::ImageBudget::new(72_000_000, || false),
+    )
+    .unwrap();
+    let error = slice
+        .render_tile(
+            100,
+            100,
+            TileBackground::OpaqueWhite,
+            [1., 0., 0., -1., 0., 100.],
+        )
+        .unwrap_err();
+    assert_eq!(error.code, NativeErrorCode::TooLarge);
+}
+
+#[test]
+fn desktop_rejects_wrong_rows_truncated_streams_and_excess_aggregate_work() {
+    let open = |plane: &[u8], mask: Option<&[u8]>| {
+        let pdf = placed_photo(plane, mask);
+        SinglePageSlice::open_with_image_budget(
+            pdf,
+            evb_pdf_tile::ImageBudget::new(95_999_999, || false),
+        )
+        .unwrap_err()
+        .code
+    };
+    let mut exact = flate_plane(72_000_000, 0);
+    let alpha = flate_plane(24_000_000, 128);
+    assert_eq!(open(&exact, Some(&alpha)), NativeErrorCode::TooLarge);
+    let malformed_mask = placed_photo(&exact, Some(&flate_plane(23_999_999, 128)));
+    assert_eq!(
+        SinglePageSlice::open_with_image_budget(
+            malformed_mask,
+            evb_pdf_tile::ImageBudget::new(96_000_000, || false)
+        )
+        .unwrap_err()
+        .code,
+        NativeErrorCode::TooLarge
+    );
+    let checks = std::cell::Cell::new(0);
+    assert_eq!(
+        SinglePageSlice::open_with_image_budget(
+            placed_photo(&exact, None),
+            evb_pdf_tile::ImageBudget::new(72_000_000, move || {
+                checks.set(checks.get() + 1);
+                checks.get() > 3
+            }),
+        )
+        .unwrap_err()
+        .code,
+        NativeErrorCode::Timeout
+    );
+    for n in [71_999_999, 72_000_001] {
+        assert_eq!(open(&flate_plane(n, 0), None), NativeErrorCode::TooLarge);
+    }
+    exact.push(0);
+    assert_eq!(open(&exact, None), NativeErrorCode::TooLarge);
+    exact.truncate(exact.len() - 2);
+    assert_eq!(open(&exact, None), NativeErrorCode::TooLarge);
 }
 
 #[test]
