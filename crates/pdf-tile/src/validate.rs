@@ -71,7 +71,7 @@ struct ResourceBudget {
     total_decoded_bytes: usize,
     total_image_decoded_bytes: usize,
     max_image_pixels: u64,
-    large_flate_scan: Option<ObjectIdentifier>,
+    large_scan: Option<ObjectIdentifier>,
     sets_transfer_functions: bool,
     /// Reused SIMD raw-deflate decompressor and scratch buffer across all Flate
     /// streams validated for one page.
@@ -91,7 +91,7 @@ impl ResourceBudget {
             total_image_decoded_bytes: 0,
             max_image_pixels: 0,
             sets_transfer_functions: false,
-            large_flate_scan: None,
+            large_scan: None,
             inflater: None,
             inflate_scratch: Vec::new(),
         }
@@ -202,8 +202,8 @@ pub(crate) fn validate_page_resources(
         }
         Err(error) => return Err(error),
     };
-    if (budget.max_image_pixels > MAX_IMAGE_PIXELS || budget.large_flate_scan.is_some())
-        && (drawing.is_some() || !bounded_scan_draws(page, budget.large_flate_scan))
+    if (budget.max_image_pixels > MAX_IMAGE_PIXELS || budget.large_scan.is_some())
+        && (drawing.is_some() || !bounded_scan_draws(page, budget.large_scan))
     {
         return Err(too_large(
             "High-resolution scan requires one direct image draw on a bounded page",
@@ -270,9 +270,9 @@ fn sibling_pixels(dict: &Dict<'_>) -> Option<u64> {
     (total <= MAX_LARGE_SCAN_SIBLING_PIXELS).then_some(total)
 }
 
-// Large faxes remain standalone. A Flate scan may share a page with small
+// Large faxes remain standalone. A streamed scan may share a page with small
 // images. Charge by object identity, including aliases and repeated draws.
-fn bounded_scan_draws(page: &Page<'_>, flate: Option<ObjectIdentifier>) -> bool {
+fn bounded_scan_draws(page: &Page<'_>, scan: Option<ObjectIdentifier>) -> bool {
     let res = page.resources();
     if !res.patterns.is_empty()
         || res.fonts.keys().any(|name| {
@@ -287,7 +287,7 @@ fn bounded_scan_draws(page: &Page<'_>, flate: Option<ObjectIdentifier>) -> bool 
     {
         return false;
     }
-    if flate.is_none()
+    if scan.is_none()
         && (res.x_objects.len() != 1
             || !res.ext_g_states.is_empty()
             || res.color_spaces.contains_key(b"DefaultGray")
@@ -311,7 +311,7 @@ fn bounded_scan_draws(page: &Page<'_>, flate: Option<ObjectIdentifier>) -> bool 
         let Some(id) = dict.obj_id() else {
             return false;
         };
-        if flate.is_some_and(|scan| scan != id) {
+        if scan.is_some_and(|scan| scan != id) {
             let Some(cost) = sibling_pixels(dict) else {
                 return false;
             };
@@ -470,16 +470,25 @@ fn scan_xobject_stream(
             // Preserve the renderer and sampling of scans it already accepts.
             // A larger direct scan must also pass the single-draw page check.
             let direct = depth == 1;
-            let legacy = if direct
-                && budget.large_flate_scan.is_none()
-                && !budget.bands.is_file_scan(dict)
+            if direct
+                && xobject
+                && budget.large_scan.is_none()
+                && page_colors.is_some_and(|colors| {
+                    !colors.contains_key(b"DefaultRGB") && !colors.contains_key(b"DefaultGray")
+                })
+                && budget.bands.admit_jpeg(stream)?
             {
-                page_colors.and_then(|colors| flate_scan_bytes(dict, colors))
-            } else {
-                None
-            };
+                budget.large_scan = dict.obj_id();
+                return Ok(());
+            }
+            let legacy =
+                if direct && budget.large_scan.is_none() && !budget.bands.is_file_scan(dict) {
+                    page_colors.and_then(|colors| flate_scan_bytes(dict, colors))
+                } else {
+                    None
+                };
             let direct_allowed = !direct
-                || budget.large_flate_scan.is_none()
+                || budget.large_scan.is_none()
                     && page_colors.is_some_and(|colors| {
                         !colors.contains_key(b"DefaultCMYK")
                             || dict.get::<Name<'_>>(b"ColorSpace").as_deref() != Some(b"DeviceCMYK")
@@ -490,7 +499,7 @@ fn scan_xobject_stream(
                 && budget.bands.admit(stream, direct)?
             {
                 if direct {
-                    budget.large_flate_scan = dict.obj_id();
+                    budget.large_scan = dict.obj_id();
                 }
                 // Admission validated the mask itself. It still counts towards
                 // the same resource and depth limits as any other image.
@@ -513,7 +522,7 @@ fn scan_xobject_stream(
                         "Flate scan does not match its declared row dimensions",
                     ));
                 }
-                budget.large_flate_scan = Some(
+                budget.large_scan = Some(
                     dict.obj_id()
                         .ok_or_else(|| too_large("Large scan has no object identity"))?,
                 );

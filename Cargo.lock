@@ -294,6 +294,7 @@ dependencies = [
  "self_cell",
  "vello_cpu",
  "zlib-rs",
+ "zune-jpeg 0.5.16-rc4",
 ]
 
 [[package]]

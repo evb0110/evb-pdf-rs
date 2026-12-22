@@ -14,6 +14,8 @@ use zlib_rs::{Inflate, InflateFlush, Status};
 use crate::validate::{flate_predictor, has_unit_pairs, too_large};
 use crate::{MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_PIXELS};
 
+pub(crate) mod jpeg;
+
 type ReadRange = dyn Fn(u64, &mut [u8]) -> io::Result<()>;
 
 struct FileImage {
@@ -175,8 +177,14 @@ pub(crate) struct Layout {
     pub samples: Samples,
     pub alpha: bool,
     direct: bool,
-    predictor: u32,
+    encoding: Encoding,
     invert: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Encoding {
+    Flate { predictor: u32 },
+    Jpeg,
 }
 
 impl Layout {
@@ -222,6 +230,24 @@ impl Layout {
         {
             return None;
         }
+        if dict.get::<Name<'_>>(b"Filter").as_deref() == Some(b"DCTDecode") {
+            let channels = samples.channels();
+            if !matches!(samples, Samples::Rgb | Samples::Gray8)
+                || dict.contains_key(b"DecodeParms")
+                || !has_unit_pairs(dict, b"Decode", channels, false)
+            {
+                return None;
+            }
+            return Some(Self {
+                width,
+                height,
+                samples,
+                alpha,
+                direct,
+                encoding: Encoding::Jpeg,
+                invert: false,
+            });
+        }
         let predictor = flate_predictor(
             dict,
             width,
@@ -237,7 +263,7 @@ impl Layout {
             samples,
             alpha,
             direct,
-            predictor,
+            encoding: Encoding::Flate { predictor },
             invert: !has_unit_pairs(dict, b"Decode", samples.channels(), false),
         })
     }
@@ -246,8 +272,24 @@ impl Layout {
         (self.width as usize * self.samples.channels() * self.samples.bits()).div_ceil(8)
     }
 
+    pub fn resized(self, width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            ..self
+        }
+    }
+
+    pub fn is_jpeg(self) -> bool {
+        matches!(self.encoding, Encoding::Jpeg)
+    }
+
     fn encoded_row(self) -> usize {
-        self.row() + usize::from(self.predictor >= 10)
+        self.row()
+            + usize::from(matches!(
+                self.encoding,
+                Encoding::Flate { predictor: 10..=15 }
+            ))
     }
 
     // Charge at least one byte per expanded sample on packed scans.
@@ -327,9 +369,6 @@ impl Bands {
     }
 
     pub fn layout(&self, stream: &Stream<'_>) -> Option<Layout> {
-        if cfg!(target_family = "wasm") || self.is_empty() {
-            return None;
-        }
         self.layouts.get(&stream.dict().obj_id()?).copied()
     }
 
@@ -362,6 +401,10 @@ impl Bands {
 
     pub fn charge(&self, layout: Layout) -> Result<(), NativeError> {
         self.budget.check()?;
+        // JPEG work is limited by the single draw and its own source pixel ceiling.
+        if layout.is_jpeg() {
+            return Ok(());
+        }
         let bytes = layout
             .bytes()
             .ok_or_else(|| too_large("Image byte count overflowed"))?;
@@ -379,6 +422,29 @@ impl Bands {
         Ok(())
     }
 
+    pub fn admit_jpeg(&mut self, stream: &Stream<'_>) -> Result<bool, NativeError> {
+        let dict = stream.dict();
+        let layout = Layout::plane(dict, true).filter(|layout| layout.is_jpeg());
+        let (Some(layout), Some(id)) = (layout, dict.obj_id()) else {
+            return Ok(false);
+        };
+        let Layout { width, height, .. } = layout;
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels <= MAX_IMAGE_PIXELS {
+            return Ok(false);
+        }
+        const MAX_JPEG_PIXELS: u64 = 160_000_000;
+        if pixels > MAX_JPEG_PIXELS {
+            return Err(too_large(format!(
+                "Embedded JPEG image {width}x{height} ({pixels} px) exceeds the {MAX_JPEG_PIXELS} px ceiling"
+            )));
+        }
+        self.budget.check()?;
+        jpeg::decoder(&stream.raw_data(), layout)?;
+        self.layouts.insert(id, layout);
+        Ok(true)
+    }
+
     /// Check both streams through their ends. Rendering can then stop at the
     /// last contributing row, even when that is near the top of the image.
     pub fn admit(&mut self, stream: &Stream<'_>, direct: bool) -> Result<bool, NativeError> {
@@ -392,6 +458,9 @@ impl Bands {
         }
         let dict = stream.dict();
         let Some(layout) = Layout::plane(dict, direct) else {
+            return Ok(false);
+        };
+        let Encoding::Flate { predictor } = layout.encoding else {
             return Ok(false);
         };
         let Some(id) = dict.obj_id() else {
@@ -442,7 +511,7 @@ impl Bands {
             }
             input.finish()
         };
-        validate(stream, layout.encoded_row(), layout.predictor >= 10)?;
+        validate(stream, layout.encoded_row(), predictor >= 10)?;
         if layout.alpha {
             let mask = dict
                 .get::<Stream<'_>>(b"SMask")
@@ -537,10 +606,13 @@ impl<'a> Plane<'a> {
     /// preceding *unfiltered* row, including the part above the visible band.
     pub fn read_row(&mut self, layout: Layout, row: &mut [u8]) -> Result<(), NativeError> {
         let mut tag = [0];
-        let png = layout.predictor >= 10;
+        let Encoding::Flate { predictor } = layout.encoding else {
+            unreachable!("Flate plane with a JPEG layout");
+        };
+        let png = predictor >= 10;
         if png {
             self.read(&mut tag)?;
-        } else if layout.predictor == 2 {
+        } else if predictor == 2 {
             tag[0] = 1;
         }
         self.read(row)?;

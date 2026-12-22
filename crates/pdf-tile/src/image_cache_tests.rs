@@ -956,3 +956,56 @@ fn desktop_cache_retains_a_300_dpi_rgb_plane_across_tiles() {
         assert!(!desktop.reuse_with_image_budget(&budget.with_cache_bytes(24 << 20)));
     }
 }
+
+#[test]
+fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
+    // Synthetic 10,000 × 16,000 PPM with red and blue halves, encoded using
+    // cjpeg -quality 85. Compress the repeated JPEG blocks for the repository.
+    let jpeg = miniz_oxide::inflate::decompress_to_vec_zlib(include_bytes!(
+        "../tests/fixtures/large-red-blue.jpg.zlib"
+    ))
+    .unwrap();
+    let pdf = |height, extra| {
+        page_pdf(
+            vec![stream(
+                &format!(
+                    "/Type /XObject /Subtype /Image /Width 10000 /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode {extra}"
+                ),
+                &jpeg,
+            )],
+            (1000.0, 1600.0),
+            "/XObject << /Im 1 0 R >>",
+            "q 1000 0 0 1600 0 0 cm /Im Do Q",
+        )
+    };
+    let mut slice = SinglePageSlice::open(pdf(16000, "")).unwrap();
+    let fit = slice
+        .render_tile(
+            100,
+            160,
+            TileBackground::OpaqueWhite,
+            [0.1, 0.0, 0.0, -0.1, 0.0, 160.0],
+        )
+        .unwrap();
+    let red = |pixel: &[u8]| pixel[0] > 185 && pixel[2] < 35 && pixel[3] == 255;
+    let blue = |pixel: &[u8]| pixel[0] < 30 && pixel[2] > 195 && pixel[3] == 255;
+    assert!(red(&fit[(40 * 100 + 50) * 4..][..4]));
+    assert!(blue(&fit[(120 * 100 + 50) * 4..][..4]));
+
+    let zoom = slice
+        .render_tile(
+            32,
+            32,
+            TileBackground::OpaqueWhite,
+            [10.0, 0.0, 0.0, -10.0, -5000.0, 7900.0],
+        )
+        .unwrap();
+    assert!(zoom.chunks_exact(4).all(blue));
+
+    let exceeded = SinglePageSlice::open(pdf(16001, "")).unwrap_err();
+    assert!(exceeded.message.contains("10000x16001 (160010000 px)"));
+    assert!(exceeded.message.contains("160000000 px ceiling"));
+    assert!(SinglePageSlice::open(pdf(15999, "")).is_err());
+    let masked = SinglePageSlice::open(pdf(16000, "/Mask [0 0 0 0 0 0]")).unwrap_err();
+    assert!(masked.message.contains("64000000 px ceiling"));
+}
