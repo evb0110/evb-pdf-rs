@@ -9,11 +9,14 @@ mod bands;
 mod drawing;
 mod render;
 mod validate;
+mod view;
 #[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
 mod wasm;
 
 pub use bands::ImageBudget;
 use std::fmt;
+use std::sync::Arc;
+pub use view::ViewRect;
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
@@ -128,6 +131,14 @@ self_cell::self_cell! {
     }
 }
 
+/// Threads that can run at the same time. The browser build has one.
+fn cores() -> usize {
+    if cfg!(target_family = "wasm") {
+        return 1;
+    }
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+}
+
 /// Reusable `vello_cpu` rasterizer scratch state shared across slices within
 /// a `TileSession` so page transitions do not drop and reallocate tile buffers.
 #[derive(Default)]
@@ -142,7 +153,11 @@ struct RenderScratch {
 /// page content before calling this crate) with zero external resource access.
 pub struct SinglePageSlice {
     pdf: CachedPdf,
-    drawing: Option<drawing::Drawing>,
+    drawing: Option<Arc<drawing::Drawing>>,
+    /// The last view of a page with a drawing, while its tiles are requested.
+    view: Option<view::ViewPicture>,
+    /// Whether more threads may draw parts of a view.
+    splits_views: bool,
     cached_linear_transforms: Vec<[f64; 4]>,
     scratch: RenderScratch,
     reuse_context: bool,
@@ -219,7 +234,11 @@ impl SinglePageSlice {
             // Avoid pinning cropped pixmaps or large decoded sources across tiles.
             reuse_context: resources.bands.is_empty()
                 && resources.max_image_pixels <= 4 * u64::from(MAX_TILE_PIXELS),
-            drawing: resources.drawing,
+            splits_views: resources.bands.is_empty()
+                && !resources.sets_transfer_functions
+                && resources.max_image_pixels <= view::MAX_STRIP_IMAGE_PIXELS,
+            drawing: resources.drawing.map(Arc::new),
+            view: None,
             pdf: CachedPdf::new(pdf, |_| {
                 RenderCache::new(resources.sets_transfer_functions, resources.bands)
             }),
@@ -303,7 +322,7 @@ impl SinglePageSlice {
                     h,
                     background,
                     transform,
-                    self.drawing.as_ref(),
+                    self.drawing.as_deref(),
                 );
                 cache.bands.finish_tile().map(|()| output)
             })
@@ -356,7 +375,8 @@ impl SinglePageSlice {
             + self
                 .drawing
                 .as_ref()
-                .map_or(0, drawing::Drawing::retained_bytes)
+                .map_or(0, |drawing| drawing.retained_bytes())
+            + self.view.as_ref().map_or(0, view::ViewPicture::bytes)
             + pictures
     }
 

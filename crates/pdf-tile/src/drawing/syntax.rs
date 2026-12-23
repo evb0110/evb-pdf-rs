@@ -35,8 +35,13 @@ impl Command<'_> {
 }
 
 #[inline]
+pub(super) fn is_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\r' | b'\n' | b'\t' | 12)
+}
+
+#[inline]
 pub(super) fn skip_space(input: &[u8], mut pos: usize) -> usize {
-    while matches!(input.get(pos), Some(b' ' | b'\r' | b'\n' | b'\t' | 12)) {
+    while input.get(pos).is_some_and(|&byte| is_space(byte)) {
         pos += 1;
     }
     pos
