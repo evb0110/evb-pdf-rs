@@ -249,7 +249,8 @@ pub(crate) fn validate_page_resources(
     budget.charge_content(page_content_bytes)?;
     if large_page_turn.is_none()
         && (budget.content_bytes > MAX_CONTENT_STREAM_BYTES
-            || budget.total_decoded_bytes > MAX_TOTAL_DECODED_BYTES)
+            || budget.total_decoded_bytes > MAX_TOTAL_DECODED_BYTES
+            || budget.total_image_decoded_bytes > MAX_TOTAL_IMAGE_DECODED_BYTES)
     {
         large_page_turn = budget.bands.budget.large_page_turn();
     }

@@ -2181,20 +2181,35 @@ fn a_drawing_with_too_many_layers_for_one_tile_is_drawn_in_halves() {
 #[test]
 fn jobs_open_one_page_beyond_the_default_limits_at_a_time() {
     use std::{sync::mpsc, thread, time::Duration};
-    let pdf = layered_drawing(1);
     let open = |pdf: Vec<u8>| SinglePageSlice::open_with_image_budget(pdf, ImageBudget::for_job());
-    let first = open(pdf.clone()).unwrap();
-    // An ordinary page does not wait.
-    open(drawing_page(&[b"0 0 10 10 re f"])).unwrap();
-    let (opened, wait) = mpsc::channel();
-    let second = thread::spawn(move || {
-        open(pdf).unwrap();
-        opened.send(()).unwrap();
-    });
-    assert!(wait.recv_timeout(Duration::from_millis(500)).is_err());
-    drop(first);
-    wait.recv_timeout(Duration::from_secs(60)).unwrap();
-    second.join().unwrap();
+    let mut b = MiniPdfBuilder::new();
+    let content = b.add_obj(stream_obj("", b"0 0 10 10 re f"));
+    let plane = flate_plane(48_000_000, 200);
+    let mut pictures = String::from("/XObject <<");
+    for n in 0..3 {
+        let picture = b.add_obj(stream_obj(
+            "/Type /XObject /Subtype /Image /Width 4000 /Height 4000 \
+             /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode",
+            &plane,
+        ));
+        pictures.push_str(&format!(" /P{n} {picture} 0 R"));
+    }
+    pictures.push_str(" >>");
+    let pictures = finish_drawing(b, &format!("{content} 0 R"), &pictures);
+    for pdf in [layered_drawing(1), pictures] {
+        let first = open(pdf.clone()).unwrap();
+        // An ordinary page does not wait.
+        open(drawing_page(&[b"0 0 10 10 re f"])).unwrap();
+        let (opened, wait) = mpsc::channel();
+        let second = thread::spawn(move || {
+            open(pdf).unwrap();
+            opened.send(()).unwrap();
+        });
+        assert!(wait.recv_timeout(Duration::from_millis(500)).is_err());
+        drop(first);
+        wait.recv_timeout(Duration::from_secs(60)).unwrap();
+        second.join().unwrap();
+    }
 }
 
 #[test]
