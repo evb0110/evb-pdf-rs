@@ -214,6 +214,11 @@ impl DrawnKey {
     }
 }
 
+enum Held {
+    Raster(Rc<DecodedRaster>),
+    Stencil(Rc<DecodedStencil>),
+}
+
 struct Entry<T> {
     value: Rc<T>,
     bytes: usize,
@@ -231,6 +236,9 @@ pub(crate) struct ImageCache {
     bytes: usize,
     max_bytes: usize,
     clock: u64,
+    /// Whether a picture larger than the whole budget stays for the next tile.
+    hold: bool,
+    held: Option<(ImageKey, Held)>,
     /// Transfer functions come from the graphics state at the draw, so a page
     /// that sets any decodes the same stream differently per draw.
     enabled: bool,
@@ -246,6 +254,8 @@ impl ImageCache {
             bytes: 0,
             max_bytes: cache_bytes.unwrap_or(DEFAULT_IMAGE_CACHE_BYTES),
             clock: 0,
+            hold: false,
+            held: None,
             enabled: !page_sets_transfer_functions,
         }
     }
@@ -354,6 +364,9 @@ impl ImageCache {
     }
 
     pub(crate) fn decoded(&mut self, key: ImageKey) -> Option<Rc<DecodedRaster>> {
+        if let Some(Held::Raster(held)) = self.held(key) {
+            return Some(held.clone());
+        }
         self.clock += 1;
         let entry = self.decoded.get_mut(&key)?;
         entry.last_used = self.clock;
@@ -376,11 +389,16 @@ impl ImageCache {
             };
             self.decoded.insert(key, entry);
             self.bytes += bytes;
+        } else if self.hold {
+            self.held = Some((key, Held::Raster(value.clone())));
         }
         value
     }
 
     pub(crate) fn decoded_stencil(&mut self, key: ImageKey) -> Option<Rc<DecodedStencil>> {
+        if let Some(Held::Stencil(held)) = self.held(key) {
+            return Some(held.clone());
+        }
         self.clock += 1;
         let entry = self.decoded_stencils.get_mut(&key)?;
         entry.last_used = self.clock;
@@ -403,6 +421,8 @@ impl ImageCache {
             };
             self.decoded_stencils.insert(key, entry);
             self.bytes += bytes;
+        } else if self.hold {
+            self.held = Some((key, Held::Stencil(value.clone())));
         }
         value
     }
@@ -537,6 +557,23 @@ impl ImageCache {
         true
     }
 
+    /// Keeps the last oversized picture decoded until `hold` is false.
+    pub(crate) fn hold_oversized(&mut self, hold: bool) {
+        self.hold = hold;
+        if !hold {
+            self.held = None;
+        }
+    }
+
+    /// The held picture if it is `key`. Any other picture is about to be
+    /// decoded, so the held one goes first: two are never held at once.
+    fn held(&mut self, key: ImageKey) -> Option<&Held> {
+        if self.held.as_ref().is_some_and(|(held, _)| *held != key) {
+            self.held = None;
+        }
+        self.held.as_ref().map(|(_, held)| held)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_budget(&mut self, max_bytes: usize) {
         self.decoded.clear();
@@ -546,9 +583,12 @@ impl ImageCache {
         self.max_bytes = max_bytes;
     }
 
-    #[cfg(test)]
     pub(crate) fn retained_bytes(&self) -> usize {
         self.bytes
+            + self.held.as_ref().map_or(0, |(_, held)| match held {
+                Held::Raster(raster) => raster.byte_len(),
+                Held::Stencil(stencil) => stencil.byte_len(),
+            })
     }
 
     #[cfg(test)]

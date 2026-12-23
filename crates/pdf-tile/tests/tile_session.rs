@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use evb_pdf_tile::{
-    SinglePageSlice, TileBackground, TileSession, MAX_PDF_BYTES, OP_CLOSE, OP_OPEN, OP_RENDER,
-    REQUEST_MAGIC, REQUEST_VERSION,
+    ImageBudget, SinglePageSlice, TileBackground, TileSession, ViewRect, MAX_PDF_BYTES, OP_CLOSE,
+    OP_OPEN, OP_RENDER, REQUEST_MAGIC, REQUEST_VERSION,
 };
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 
@@ -1922,6 +1922,106 @@ fn oversized_drawing_preserves_dash_dots_rotation_stretch_and_tile_seams() {
     let sheared = render(200, 100, [1., 0., 1., -1., 0., 100.]);
     assert_eq!(pixel_at(&sheared, 200, 80, 50), [0, 0, 255, 255]);
     assert_eq!(pixel_at(&sheared, 200, 80, 53), [0, 0, 0, 0]);
+}
+
+#[test]
+fn a_view_of_a_drawing_draws_the_same_tiles_as_single_requests() {
+    let (mut b, mut ids) = drawing_prefix();
+    let form = b.add_obj(stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >>",
+        b"1 0 1 rg 0 0 10 10 re f",
+    ));
+    let mut marks = String::from("1 0 0 RG 1 w 1 J [6 4] 0 d ");
+    for n in 0..60 {
+        marks.push_str(&format!(
+            "{n} 0 m {} 100 l S 0 {n} m 100 {} l S ",
+            100 - n,
+            99 - n
+        ));
+    }
+    marks.push_str("0 0 1 rg 10 30 80 7.5 re f q 5 5 60 60 re W n 3 0 0 3 40 40 cm /Note Do Q [] 0 d 0 0.4 0 RG 3 w 3 91 m 97 12 l S");
+    let content = b.add_obj(stream_obj("", marks.as_bytes()));
+    ids.push_str(&format!("{content} 0 R"));
+    let pdf = finish_drawing(
+        b,
+        &format!("[{ids}]"),
+        &format!("/XObject << /Note {form} 0 R >>"),
+    );
+    let mut page = SinglePageSlice::open(pdf).unwrap();
+    let plain = page.retained_bytes();
+    let (left, top, width, height) = (20, 10, 700, 500);
+    for background in [TileBackground::OpaqueWhite, TileBackground::Transparent] {
+        for y in (0..height).step_by(128) {
+            for x in (0..width).step_by(128) {
+                let (w, h) = ((width - x).min(128), (height - y).min(128));
+                let matrix = [
+                    7.3,
+                    0.,
+                    0.,
+                    -7.3,
+                    -f64::from(left + x),
+                    730. - f64::from(top + y),
+                ];
+                let view = ViewRect {
+                    x: -(x as i32),
+                    y: -(y as i32),
+                    width,
+                    height,
+                };
+                let shared = page
+                    .render_view_tile(w, h, background, matrix, view)
+                    .unwrap();
+                let single = page.render_tile(w, h, background, matrix).unwrap();
+                let worst = shared
+                    .iter()
+                    .zip(&single)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max();
+                // A tile's own offset rounds an edge differently at most.
+                assert!(worst <= Some(1), "{x} {y}: {worst:?}");
+            }
+        }
+        assert_eq!(page.retained_bytes() - plain, (width * height * 4) as usize);
+        // A thumbnail in between leaves the view's picture in place.
+        let matrix = [1., 0., 0., -1., 0., 100.];
+        let alone = ViewRect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        let shared = page
+            .render_view_tile(100, 100, background, matrix, alone)
+            .unwrap();
+        let single = page.render_tile(100, 100, background, matrix).unwrap();
+        assert!(shared.iter().zip(&single).all(|(a, b)| a.abs_diff(*b) <= 1));
+        assert_eq!(page.retained_bytes() - plain, (width * height * 4) as usize);
+    }
+    // A tile outside the kept view, a view too large to keep, and a release.
+    let matrix = [7.3, 0., 0., -7.3, 0., 730.];
+    let huge = ViewRect {
+        x: 0,
+        y: 0,
+        width: 60_000,
+        height: 60_000,
+    };
+    let tile = page.render_view_tile(64, 64, TileBackground::OpaqueWhite, matrix, huge);
+    assert_eq!(
+        tile.unwrap(),
+        page.render_tile(64, 64, TileBackground::OpaqueWhite, matrix)
+            .unwrap()
+    );
+    page.release_view();
+    assert_eq!(page.retained_bytes(), plain);
+    assert!(page.reuse_with_image_budget(&ImageBudget::new(0, || true)));
+    let view = ViewRect {
+        x: 0,
+        y: 0,
+        width: 700,
+        height: 500,
+    };
+    let cancelled = page.render_view_tile(64, 64, TileBackground::OpaqueWhite, matrix, view);
+    assert_eq!(cancelled.unwrap_err().code, NativeErrorCode::Timeout);
 }
 
 #[test]

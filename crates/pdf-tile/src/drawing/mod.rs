@@ -7,13 +7,14 @@
 //! decompressed stream nor an instruction tree is ever materialized.
 
 mod raster;
+mod scan;
 mod syntax;
 
 use hayro_interpret::hayro_syntax::object::{Dict, Name, Object, Stream};
 use hayro_interpret::hayro_syntax::page::Resources;
 use kurbo::Rect;
+use std::borrow::Cow;
 use std::collections::HashSet;
-use zlib_rs::{Inflate, InflateFlush, Status};
 
 use crate::MAX_CONTENT_STREAM_BYTES;
 pub(crate) use raster::Replay;
@@ -32,6 +33,7 @@ const CHUNK_SIZE: usize = 16 * 1024;
 const INFLATE_BLOCK: usize = 256 * 1024;
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Drawing {
     pub(crate) program: Vec<u8>,
     fills: Vec<Polygon>,
@@ -40,14 +42,30 @@ pub(crate) struct Drawing {
     chunks: Vec<Vec<Segment>>,
 }
 
+impl Drawing {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.program.capacity()
+            + size_of_val(self.fills.as_slice())
+            + size_of_val(self.runs.as_slice())
+            + size_of_val(self.blocks.as_slice())
+            + self
+                .chunks
+                .iter()
+                .map(|chunk| size_of_val(chunk.as_slice()))
+                .sum::<usize>()
+    }
+}
+
 // Only self-contained, straight-edge fills qualify. Keep the original PDF
 // bytes, including the fill rule, for every polygon intersecting the tile.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Polygon {
     bounds: Rect,
     start: usize,
     end: usize,
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Run {
     offset: usize,
     end: usize,
@@ -55,6 +73,7 @@ struct Run {
     cap: u8,
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Block {
     bounds: Rect,
     start: usize,
@@ -62,6 +81,7 @@ struct Block {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Segment {
     from: [f32; 2],
     to: [f32; 2],
@@ -129,7 +149,7 @@ impl Drawing {
         {
             return None;
         }
-        let mut compiler = Compiler::default();
+        let mut fill_only_states = HashSet::new();
         // Nonstroking opacity does not affect our opaque stroke batches.
         // Other graphics state effects must be rendered by Hayro. Appearance
         // forms use their own interpreter and are subject to resource limits.
@@ -139,73 +159,110 @@ impl Drawing {
                 .keys()
                 .all(|key| matches!(key.as_ref(), b"Type" | b"ca"))
             {
-                compiler.fill_only_states.insert(name);
+                fill_only_states.insert(name);
             }
         }
-        let mut pending = Vec::with_capacity(INFLATE_BLOCK + MAX_OPERAND_BYTES);
-        for stream in streams {
-            compiler.stream(stream, &mut pending)?;
-        }
-        compiler.feed(&mut pending, &[])?;
-        compiler.flush()?;
-        // Do not admit generic bombs with a stray line or whitespace padding.
-        if !pending.is_empty()
-            || compiler.text
-            || !compiler.stack.is_empty()
-            || compiler.path
-            || compiler.strokes < compiler.input / 512
-            || compiler.drawing.runs.is_empty()
-        {
-            return None;
-        }
-        Some(compiler.drawing)
+        // Decrypted streams are copies, and a page may name one many times.
+        let mut copied = 0;
+        let streams = streams
+            .iter()
+            .map(|stream| {
+                let input = input(stream)?;
+                if let (Cow::Owned(raw), _) = &input {
+                    copied += raw.len();
+                }
+                (copied <= MAX_INPUT).then_some(input)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let inputs = streams
+            .iter()
+            .map(|(raw, flate)| (raw.as_ref(), *flate))
+            .collect::<Vec<_>>();
+        // One thread inflates and one applies. Neither ever waits for more
+        // than four parsers. The browser build has no threads.
+        let parsers = match crate::cores() {
+            cores @ 3.. => (cores - 2).min(4),
+            _ => 0,
+        };
+        read(&fill_only_states, &inputs, parsers)
     }
 }
 
+/// Reads on several threads if there are any. The serial reader has the last
+/// word: a cut inside a very long string can only fail the other one.
+fn read(
+    fill_only_states: &HashSet<Name<'_>>,
+    inputs: &[scan::Input<'_>],
+    parsers: usize,
+) -> Option<Drawing> {
+    let compiler = || Compiler {
+        fill_only_states: fill_only_states.clone(),
+        ..Compiler::default()
+    };
+    if parsers > 0 {
+        let drawing = compiler().read(inputs, parsers);
+        if drawing.is_some() {
+            return drawing;
+        }
+    }
+    compiler().read(inputs, 0)
+}
+
 impl Compiler<'_> {
-    fn stream(&mut self, stream: &Stream<'_>, pending: &mut Vec<u8>) -> Option<()> {
-        let dict = stream.dict();
-        if [b"F".as_slice(), b"DP", b"DecodeParms"]
-            .iter()
-            .any(|k| dict.contains_key(k))
+    fn read(mut self, inputs: &[scan::Input<'_>], parsers: usize) -> Option<Drawing> {
+        let mut pending = Vec::with_capacity(INFLATE_BLOCK + MAX_OPERAND_BYTES);
+        if parsers == 0 || !scan::feed(&mut self, inputs, &mut pending, parsers)? {
+            let mut text = scan::Text::new(inputs.to_vec());
+            let mut block = vec![0; INFLATE_BLOCK];
+            loop {
+                let read = text.read(&mut block)?;
+                if read == 0 {
+                    break;
+                }
+                self.feed(&mut pending, &block[..read])?;
+            }
+        }
+        self.feed(&mut pending, &[])?;
+        self.flush()?;
+        // Do not admit generic bombs with a stray line or whitespace padding.
+        if !pending.is_empty()
+            || self.text
+            || !self.stack.is_empty()
+            || self.path
+            || self.strokes < self.input / 512
+            || self.drawing.runs.is_empty()
         {
             return None;
         }
-        let raw = stream.raw_data();
-        if !dict.contains_key(b"Filter") {
-            for block in raw.chunks(INFLATE_BLOCK) {
-                self.feed(pending, block)?;
-            }
-        } else {
-            let flate = |name: &Name<'_>| matches!(name.as_ref(), b"FlateDecode" | b"Fl");
-            match dict.get::<Object<'_>>(b"Filter")? {
-                Object::Name(n) if flate(&n) => {}
-                Object::Array(a)
-                    if a.iter::<Object<'_>>().take(2).count() == 1
-                        && a.iter::<Name<'_>>().next().is_some_and(|n| flate(&n)) => {}
-                _ => return None,
-            }
-            let mut inflater = Inflate::new(true, 15);
-            let mut chunk = vec![0; INFLATE_BLOCK];
-            loop {
-                let input = &raw[inflater.total_in() as usize..];
-                let before = inflater.total_out();
-                let status = inflater
-                    .decompress(input, &mut chunk, InflateFlush::NoFlush)
-                    .ok()?;
-                let produced = (inflater.total_out() - before) as usize;
-                self.feed(pending, &chunk[..produced])?;
-                match status {
-                    Status::StreamEnd => break,
-                    Status::Ok if produced > 0 => {}
-                    _ => return None,
-                }
-            }
-        }
-        // Hayro separates content-array members by one space.
-        self.feed(pending, b" ")
+        Some(self.drawing)
     }
+}
 
+/// The stream's bytes and whether they are deflated. Refuses other filters.
+fn input<'a>(stream: &Stream<'a>) -> Option<(Cow<'a, [u8]>, bool)> {
+    let dict = stream.dict();
+    if [b"F".as_slice(), b"DP", b"DecodeParms"]
+        .iter()
+        .any(|k| dict.contains_key(k))
+    {
+        return None;
+    }
+    let raw = stream.raw_data();
+    if !dict.contains_key(b"Filter") {
+        return Some((raw, false));
+    }
+    let flate = |name: &Name<'_>| matches!(name.as_ref(), b"FlateDecode" | b"Fl");
+    match dict.get::<Object<'_>>(b"Filter")? {
+        Object::Name(n) if flate(&n) => {}
+        Object::Array(a)
+            if a.iter::<Object<'_>>().take(2).count() == 1
+                && a.iter::<Name<'_>>().next().is_some_and(|n| flate(&n)) => {}
+        _ => return None,
+    }
+    Some((raw, true))
+}
+
+impl Compiler<'_> {
     fn feed(&mut self, pending: &mut Vec<u8>, block: &[u8]) -> Option<()> {
         self.input += block.len();
         if self.input > MAX_INPUT {
@@ -216,10 +273,7 @@ impl Compiler<'_> {
         loop {
             pos = skip_space(pending, pos);
             let bytes = &pending[pos..];
-            if !self.path
-                && !self.text
-                && !self.state.delegated
-                && !matches!(self.state.dash, Dash::Other)
+            if self.batches_lines()
                 && matches!(bytes.first(), Some(b'0'..=b'9' | b'-' | b'.' | b'+'))
             {
                 if let Some((from, to, len)) = syntax::line(bytes) {
@@ -233,15 +287,9 @@ impl Compiler<'_> {
                 }
             }
             if bytes.first() == Some(&b'[') && !self.pending_dash.is_empty() {
-                // CAD exporters often emit the same dash array, with only
-                // the phase changed, before every short line.
                 let prefix = &self.pending_dash[..self.dash_prefix_len];
-                if let Dash::Pattern { period, phase, .. } = &mut self.state.dash {
-                    if let Some((offset, len)) = syntax::dash_phase(bytes, prefix) {
-                        *phase = offset % *period;
-                        self.pending_dash.truncate(self.dash_prefix_len);
-                        self.pending_dash
-                            .extend_from_slice(&bytes[self.dash_prefix_len..len]);
+                if let Some((offset, len)) = syntax::dash_phase(bytes, prefix) {
+                    if self.repeat_dash(&bytes[..len], offset) {
                         pos += len;
                         continue;
                     }
@@ -494,3 +542,6 @@ impl Compiler<'_> {
         Some(())
     }
 }
+
+#[cfg(test)]
+mod tests;
