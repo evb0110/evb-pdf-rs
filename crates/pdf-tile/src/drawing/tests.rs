@@ -1,11 +1,11 @@
 use super::*;
 
 fn compile(inputs: &[scan::Input<'_>], parsers: usize) -> Option<Drawing> {
-    let mut compiler = Compiler::default();
-    compiler
-        .fill_only_states
-        .insert(Name::new_unescaped(b"Half"));
-    compiler.read(inputs, parsers)
+    read(
+        &HashSet::from([Name::new_unescaped(b"Half")]),
+        inputs,
+        parsers,
+    )
 }
 
 /// Several megabytes of short dashed lines between everything else a page can
@@ -69,6 +69,25 @@ fn reading_on_several_threads_compiles_the_same_drawing() {
             assert!(compile(inputs, 1) == serial, "seed {seed}");
         }
     }
+}
+
+/// The parallel reader looks only so far back for the end of a stroke, and
+/// takes the one in this string.
+#[test]
+fn a_long_string_with_a_stroke_inside_does_not_refuse_the_page() {
+    let mut text = Vec::new();
+    while text.len() < 990 << 10 {
+        text.extend_from_slice(b"1 2 m 3 4 l S\n");
+    }
+    text.extend_from_slice(b"BT (");
+    text.resize(1070 << 10, b'x');
+    text.extend_from_slice(b" S ");
+    text.resize(1100 << 10, b'x');
+    text.extend_from_slice(b") Tj ET\n");
+    text.extend_from_slice(&b"1 2 m 3 4 l S\n".repeat(100_000));
+    let serial = compile(&[(&text, false)], 0);
+    assert!(serial.is_some());
+    assert!(compile(&[(&text, false)], 3) == serial);
 }
 
 #[test]

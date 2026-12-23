@@ -149,7 +149,7 @@ impl Drawing {
         {
             return None;
         }
-        let mut compiler = Compiler::default();
+        let mut fill_only_states = HashSet::new();
         // Nonstroking opacity does not affect our opaque stroke batches.
         // Other graphics state effects must be rendered by Hayro. Appearance
         // forms use their own interpreter and are subject to resource limits.
@@ -159,10 +159,21 @@ impl Drawing {
                 .keys()
                 .all(|key| matches!(key.as_ref(), b"Type" | b"ca"))
             {
-                compiler.fill_only_states.insert(name);
+                fill_only_states.insert(name);
             }
         }
-        let streams = streams.iter().map(input).collect::<Option<Vec<_>>>()?;
+        // Decrypted streams are copies, and a page may name one many times.
+        let mut copied = 0;
+        let streams = streams
+            .iter()
+            .map(|stream| {
+                let input = input(stream)?;
+                if let (Cow::Owned(raw), _) = &input {
+                    copied += raw.len();
+                }
+                (copied <= MAX_INPUT).then_some(input)
+            })
+            .collect::<Option<Vec<_>>>()?;
         let inputs = streams
             .iter()
             .map(|(raw, flate)| (raw.as_ref(), *flate))
@@ -173,8 +184,28 @@ impl Drawing {
             cores @ 3.. => (cores - 2).min(4),
             _ => 0,
         };
-        compiler.read(&inputs, parsers)
+        read(&fill_only_states, &inputs, parsers)
     }
+}
+
+/// Reads on several threads if there are any. The serial reader has the last
+/// word: a cut inside a very long string can only fail the other one.
+fn read(
+    fill_only_states: &HashSet<Name<'_>>,
+    inputs: &[scan::Input<'_>],
+    parsers: usize,
+) -> Option<Drawing> {
+    let compiler = || Compiler {
+        fill_only_states: fill_only_states.clone(),
+        ..Compiler::default()
+    };
+    if parsers > 0 {
+        let drawing = compiler().read(inputs, parsers);
+        if drawing.is_some() {
+            return drawing;
+        }
+    }
+    compiler().read(inputs, 0)
 }
 
 impl Compiler<'_> {
