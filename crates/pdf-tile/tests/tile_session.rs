@@ -2268,6 +2268,8 @@ fn desktop_direct_scans_decode_oversized_pages_in_rows() {
             [33, 85, 172],
         ),
         (9921, 14031, "/DeviceGray", 1, 0x55, [0, 0, 0]),
+        (9921, 14031, "/DeviceGray", 8, 77, [77, 77, 77]),
+        (8000, 12000, "/DeviceRGB", 8, 119, [119, 119, 119]),
     ] {
         let channels = match cs {
             "/DeviceRGB" => 3,
@@ -2285,7 +2287,7 @@ fn desktop_direct_scans_decode_oversized_pages_in_rows() {
         );
         let mut slice = SinglePageSlice::open_with_image_budget(
             pdf,
-            ImageBudget::new(128 << 20, || false).with_scan_bytes(256 << 20),
+            ImageBudget::new(128 << 20, || false).with_scan_bytes(320 << 20),
         )
         .unwrap_or_else(|e| panic!("{dict}: {e}"));
         let matrix = [w as f64 / 100., 0., 0., -(h as f64) / 100., -256., 32.];
@@ -2461,6 +2463,9 @@ fn desktop_direct_scans_bound_hostile_file_ranges_before_reading() {
         (u32::MAX, 2, 1024),
         (65_535, 65_535, 1024),
         (5000, 6500, (320 << 20) + 1),
+        // Refused for its pixels, then for its unpacked bytes.
+        (12_700, 12_700, 1024),
+        (9921, 14031, 1024),
     ] {
         let dict = format!("/Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode");
         let budget = ImageBudget::new(128 << 20, || false)
