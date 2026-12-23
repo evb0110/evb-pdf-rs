@@ -164,11 +164,11 @@ impl Limits {
     };
 
     // A native pipe carries a whole page, so a page that can be drawn can also
-    // be selected. Keep its serialized response below the job envelope, and
+    // be selected. Keep its serialized response below the 64 MiB reply line, and
     // keep CMap, font-program and depth limits unchanged.
     #[cfg(not(any(target_family = "wasm", target_os = "android")))]
     pub(crate) const DESKTOP: Self = Self {
-        max_output_json_bytes: 128 << 20,
+        max_output_json_bytes: 48 << 20,
         max_output_text_bytes: 16 << 20,
         max_output_items: 500_000,
         max_total_content_bytes: 64 << 20,
