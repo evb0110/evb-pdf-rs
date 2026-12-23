@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::io;
 use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::object::{Dict, Name, Object, ObjectIdentifier, Stream};
@@ -15,6 +16,9 @@ use crate::validate::{flate_predictor, has_unit_pairs, too_large};
 use crate::{MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_PIXELS};
 
 pub(crate) mod jpeg;
+
+/// Held by the one page beyond the default limits that jobs may have open.
+static LARGE_PAGE: Mutex<()> = Mutex::new(());
 
 type ReadRange = dyn Fn(u64, &mut [u8]) -> io::Result<()>;
 
@@ -31,6 +35,8 @@ pub struct ImageBudget {
     max_bytes: usize,
     scan_bytes: usize,
     pub(crate) cache_bytes: Option<usize>,
+    pub(crate) content_bytes: usize,
+    job: bool,
     cancelled: Option<Rc<dyn Fn() -> bool>>,
     file: Option<Rc<FileImage>>,
 }
@@ -42,6 +48,8 @@ impl ImageBudget {
             max_bytes,
             scan_bytes: 0,
             cache_bytes: None,
+            content_bytes: 0,
+            job: false,
             cancelled: Some(Rc::new(cancelled)),
             file: None,
         }
@@ -66,6 +74,36 @@ impl ImageBudget {
     pub fn with_cache_bytes(mut self, bytes: usize) -> Self {
         self.cache_bytes = Some(bytes);
         self
+    }
+
+    /// Let a page's instructions, or one form, pattern or font, have up to
+    /// `bytes` decoded, where the default is [`crate::MAX_CONTENT_STREAM_BYTES`].
+    /// Such a host also accepts pages of many more objects and pictures. The
+    /// browser and Android builds keep their limits.
+    #[must_use]
+    pub fn with_content_bytes(mut self, bytes: usize) -> Self {
+        if !cfg!(any(target_family = "wasm", target_os = "android")) {
+            self.content_bytes = bytes;
+        }
+        self
+    }
+
+    /// The limits for a job that opens a page, draws it once and drops it.
+    /// Jobs do this on many threads. A page beyond the default limits can take
+    /// a gigabyte to draw, so opening one waits until no other thread has one
+    /// open. A thread must not open a second page while it holds the first.
+    #[must_use]
+    pub fn for_job() -> Self {
+        Self {
+            job: true,
+            ..Self::default().with_content_bytes(256 << 20)
+        }
+    }
+
+    /// Waits for a job's turn to have a page beyond the default limits open.
+    pub(crate) fn large_page_turn(&self) -> Option<MutexGuard<'static, ()>> {
+        self.job
+            .then(|| LARGE_PAGE.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Bind a single omitted stream to a host-owned range. Only the host
@@ -328,6 +366,7 @@ impl Bands {
             || self.budget.max_bytes != budget.max_bytes
             || self.budget.scan_bytes != budget.scan_bytes
             || self.budget.cache_bytes != budget.cache_bytes
+            || self.budget.content_bytes != budget.content_bytes
         {
             return false;
         }

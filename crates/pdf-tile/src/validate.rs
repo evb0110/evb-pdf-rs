@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::MutexGuard;
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
@@ -15,6 +16,11 @@ use crate::{
 };
 
 const MIN_ABS_DETERMINANT: f64 = 1e-18;
+/// For a host that sets its own content limit.
+const MAX_HOST_RESOURCE_OBJECTS: usize = 65_536;
+/// Pictures are checked one at a time and cached within a budget, so this only
+/// bounds the time to open a page, not memory.
+const MAX_HOST_IMAGE_DECODED_BYTES: usize = 1024 * 1024 * 1024;
 const INFLATE_SCRATCH_BYTES: usize = 64 * 1024;
 
 pub(crate) fn invalid_request(message: impl Into<String>) -> NativeError {
@@ -71,6 +77,13 @@ struct ResourceBudget {
     total_decoded_bytes: usize,
     total_image_decoded_bytes: usize,
     max_image_pixels: u64,
+    image_pixels: u64,
+    /// Decoded instructions of the page and its forms and patterns.
+    content_bytes: usize,
+    content_limit: usize,
+    decoded_limit: usize,
+    object_limit: usize,
+    image_decoded_limit: usize,
     large_scan: Option<ObjectIdentifier>,
     sets_transfer_functions: bool,
     /// Reused SIMD raw-deflate decompressor and scratch buffer across all Flate
@@ -81,7 +94,19 @@ struct ResourceBudget {
 
 impl ResourceBudget {
     fn new(images: crate::ImageBudget) -> Self {
+        let content_limit = images.content_bytes.max(MAX_CONTENT_STREAM_BYTES);
+        let (object_limit, image_decoded_limit) = if content_limit > MAX_CONTENT_STREAM_BYTES {
+            (MAX_HOST_RESOURCE_OBJECTS, MAX_HOST_IMAGE_DECODED_BYTES)
+        } else {
+            (MAX_RESOURCE_OBJECTS, MAX_TOTAL_IMAGE_DECODED_BYTES)
+        };
         Self {
+            image_pixels: 0,
+            content_bytes: 0,
+            content_limit,
+            decoded_limit: MAX_TOTAL_DECODED_BYTES + (content_limit - MAX_CONTENT_STREAM_BYTES),
+            object_limit,
+            image_decoded_limit,
             bands: crate::bands::Bands::new(images),
             device_overrides: false,
             visited_streams: HashSet::new(),
@@ -108,9 +133,10 @@ impl ResourceBudget {
 
     fn visit_node(&mut self) -> Result<(), NativeError> {
         self.visited_nodes = self.visited_nodes.saturating_add(1);
-        if self.visited_nodes > MAX_RESOURCE_OBJECTS {
+        if self.visited_nodes > self.object_limit {
             return Err(too_large(format!(
-                "PDF page resource graph exceeds the {MAX_RESOURCE_OBJECTS}-object ceiling"
+                "PDF page resource graph exceeds the {}-object ceiling",
+                self.object_limit
             )));
         }
         Ok(())
@@ -142,13 +168,19 @@ impl ResourceBudget {
             .total_decoded_bytes
             .checked_add(bytes)
             .ok_or_else(|| too_large("Decoded PDF resource bytes overflowed"))?;
-        if next > MAX_TOTAL_DECODED_BYTES {
+        if next > self.decoded_limit {
             return Err(too_large(format!(
-                "Decoded PDF page resource streams exceed the {MAX_TOTAL_DECODED_BYTES}-byte ceiling"
+                "Decoded PDF page resource streams exceed the {}-byte ceiling",
+                self.decoded_limit
             )));
         }
         self.total_decoded_bytes = next;
         Ok(())
+    }
+
+    fn charge_content(&mut self, bytes: usize) -> Result<(), NativeError> {
+        self.content_bytes = self.content_bytes.saturating_add(bytes);
+        self.charge_decoded(bytes)
     }
 
     fn charge_image_decoded(&mut self, bytes: usize) -> Result<(), NativeError> {
@@ -156,9 +188,10 @@ impl ResourceBudget {
             .total_image_decoded_bytes
             .checked_add(bytes)
             .ok_or_else(|| too_large("Decoded PDF image stream bytes overflowed"))?;
-        if next > MAX_TOTAL_IMAGE_DECODED_BYTES {
+        if next > self.image_decoded_limit {
             return Err(too_large(format!(
-                "Decoded PDF image streams exceed the {MAX_TOTAL_IMAGE_DECODED_BYTES}-byte ceiling"
+                "Decoded PDF image streams exceed the {}-byte ceiling",
+                self.image_decoded_limit
             )));
         }
         self.total_image_decoded_bytes = next;
@@ -172,9 +205,17 @@ pub(crate) struct PageResources {
     pub(crate) drawing: Option<crate::drawing::Drawing>,
     /// The largest image area, to guide rasterizer scratch reuse.
     pub(crate) max_image_pixels: u64,
+    /// The page's own instructions, which stay decoded while it is open.
+    pub(crate) page_content_bytes: usize,
+    /// What a thread decodes for itself before it can draw: fonts and pictures.
+    pub(crate) prepared_bytes: usize,
     /// Whether any graphics state names a transfer function. Transfer
     /// functions apply to images per draw, which rules out reusing decoded images.
     pub(crate) sets_transfer_functions: bool,
+    /// Decoded instructions of the page, unless compiled, and of its forms and
+    /// patterns.
+    pub(crate) instruction_bytes: usize,
+    pub(crate) large_page_turn: Option<MutexGuard<'static, ()>>,
 }
 
 pub(crate) fn validate_page_resources(
@@ -182,25 +223,41 @@ pub(crate) fn validate_page_resources(
     images: crate::ImageBudget,
 ) -> Result<PageResources, NativeError> {
     let mut budget = ResourceBudget::new(images);
-    let streams = page_content_streams(page.raw())?;
+    let streams = page_content_streams(page.raw(), budget.object_limit)?;
     // Page::page_stream concatenates every occurrence, including repeated
     // references. Count them all, even when an early one needs streaming.
     for _ in &streams {
         budget.visit_node()?;
     }
     validate_resources(page.resources(), 0, &mut budget)?;
-    let drawing = match measure_page_contents(&streams, &mut budget) {
-        Ok(len) => {
-            budget.charge_decoded(len)?;
-            None
-        }
+    let mut large_page_turn = None;
+    let measured = match measure_page_contents(&streams, MAX_CONTENT_STREAM_BYTES, &mut budget) {
         Err(error) if error.code == NativeErrorCode::TooLarge => {
-            let drawing =
-                crate::drawing::Drawing::compile(page.resources(), &streams).ok_or(error)?;
-            budget.charge_decoded(drawing.program.len())?;
-            Some(drawing)
+            large_page_turn = budget.bands.budget.large_page_turn();
+            match crate::drawing::Drawing::compile(page.resources(), &streams) {
+                Some(drawing) => Ok((drawing.program.len(), Some(drawing))),
+                None if budget.content_limit > MAX_CONTENT_STREAM_BYTES => {
+                    let limit = budget.content_limit;
+                    measure_page_contents(&streams, limit, &mut budget).map(|len| (len, None))
+                }
+                None => Err(error),
+            }
         }
-        Err(error) => return Err(error),
+        measured => measured.map(|len| (len, None)),
+    };
+    let (page_content_bytes, drawing) = measured?;
+    budget.charge_content(page_content_bytes)?;
+    if large_page_turn.is_none()
+        && (budget.content_bytes > MAX_CONTENT_STREAM_BYTES
+            || budget.total_decoded_bytes > MAX_TOTAL_DECODED_BYTES
+            || budget.total_image_decoded_bytes > MAX_TOTAL_IMAGE_DECODED_BYTES)
+    {
+        large_page_turn = budget.bands.budget.large_page_turn();
+    }
+    let instruction_bytes = if drawing.is_some() {
+        budget.content_bytes - page_content_bytes
+    } else {
+        budget.content_bytes
     };
     if (budget.max_image_pixels > MAX_IMAGE_PIXELS || budget.large_scan.is_some())
         && (drawing.is_some() || !bounded_scan_draws(page, budget.large_scan))
@@ -219,7 +276,13 @@ pub(crate) fn validate_page_resources(
         bands: budget.bands,
         drawing,
         max_image_pixels: budget.max_image_pixels,
+        page_content_bytes,
+        // Four bytes for each pixel of a decoded picture.
+        prepared_bytes: (budget.total_decoded_bytes - budget.content_bytes)
+            .saturating_add(usize::try_from(budget.image_pixels * 4).unwrap_or(usize::MAX)),
         sets_transfer_functions: budget.sets_transfer_functions,
+        instruction_bytes,
+        large_page_turn,
     })
 }
 
@@ -352,17 +415,18 @@ fn bounded_scan_draws(page: &Page<'_>, scan: Option<ObjectIdentifier>) -> bool {
     painted
 }
 
-fn page_content_streams<'a>(page: &Dict<'a>) -> Result<Vec<Stream<'a>>, NativeError> {
+fn page_content_streams<'a>(
+    page: &Dict<'a>,
+    object_limit: usize,
+) -> Result<Vec<Stream<'a>>, NativeError> {
     match page.get::<Object<'_>>(b"Contents") {
         Some(Object::Stream(stream)) => Ok(vec![stream]),
         Some(Object::Array(array)) => {
-            let streams: Vec<_> = array
-                .filter_iter::<Stream<'_>>()
-                .take(MAX_CONTENT_STREAMS + 1)
-                .collect();
-            if streams.len() > MAX_CONTENT_STREAMS {
+            let limit = MAX_CONTENT_STREAMS.max(object_limit / 8);
+            let streams: Vec<_> = array.filter_iter::<Stream<'_>>().take(limit + 1).collect();
+            if streams.len() > limit {
                 return Err(too_large(format!(
-                    "PDF page content stream array exceeds the {MAX_CONTENT_STREAMS}-stream ceiling"
+                    "PDF page content stream array exceeds the {limit}-stream ceiling"
                 )));
             }
             Ok(streams)
@@ -373,12 +437,12 @@ fn page_content_streams<'a>(page: &Dict<'a>) -> Result<Vec<Stream<'a>>, NativeEr
 
 fn measure_page_contents(
     streams: &[Stream<'_>],
+    limit: usize,
     budget: &mut ResourceBudget,
 ) -> Result<usize, NativeError> {
     let mut bytes = 0;
     for stream in streams {
-        bytes +=
-            validate_stream_decompression(stream, MAX_CONTENT_STREAM_BYTES - bytes, false, budget)?;
+        bytes += validate_stream_decompression(stream, limit - bytes, false, budget)?;
     }
     Ok(bytes)
 }
@@ -509,11 +573,11 @@ fn scan_xobject_stream(
                 }
                 return Ok(());
             }
-            budget.max_image_pixels = budget.max_image_pixels.max(check_image_dict(dict, depth)?);
+            let pixels = check_image_dict(dict, depth)?;
+            budget.max_image_pixels = budget.max_image_pixels.max(pixels);
+            budget.image_pixels = budget.image_pixels.saturating_add(pixels);
             let limit = legacy
-                .filter(|len| {
-                    *len <= MAX_TOTAL_IMAGE_DECODED_BYTES - budget.total_image_decoded_bytes
-                })
+                .filter(|len| *len <= budget.image_decoded_limit - budget.total_image_decoded_bytes)
                 .unwrap_or(MAX_IMAGE_DECODED_BYTES);
             let decoded_len = validate_stream_decompression(stream, limit, true, budget)?;
             if decoded_len > MAX_IMAGE_DECODED_BYTES {
@@ -540,8 +604,8 @@ fn scan_xobject_stream(
         }
         Some(b"Form") => {
             let decoded_len =
-                validate_stream_decompression(stream, MAX_CONTENT_STREAM_BYTES, false, budget)?;
-            budget.charge_decoded(decoded_len)?;
+                validate_stream_decompression(stream, budget.content_limit, false, budget)?;
+            budget.charge_content(decoded_len)?;
             if let Some(res) = dict.get::<Dict<'_>>(b"Resources") {
                 validate_resources_dict(&res, depth + 1, budget)?;
             }
@@ -556,7 +620,7 @@ fn scan_xobject_stream(
         }
         _ => {
             let decoded_len =
-                validate_stream_decompression(stream, MAX_CONTENT_STREAM_BYTES, false, budget)?;
+                validate_stream_decompression(stream, budget.content_limit, false, budget)?;
             budget.charge_decoded(decoded_len)?;
         }
     }
@@ -579,11 +643,11 @@ fn scan_patterns(
                     }
                     let decoded_len = validate_stream_decompression(
                         &stream,
-                        MAX_CONTENT_STREAM_BYTES,
+                        budget.content_limit,
                         false,
                         budget,
                     )?;
-                    budget.charge_decoded(decoded_len)?;
+                    budget.charge_content(decoded_len)?;
                     if let Some(res) = stream.dict().get::<Dict<'_>>(b"Resources") {
                         validate_resources_dict(&res, depth + 1, budget)?;
                     }
@@ -655,7 +719,7 @@ fn scan_font_dict(
     }
 
     if let Some(to_unicode) = font.get::<Stream<'_>>(b"ToUnicode") {
-        scan_non_image_stream(&to_unicode, MAX_CONTENT_STREAM_BYTES, budget)?;
+        scan_non_image_stream(&to_unicode, budget.content_limit, budget)?;
     }
     if let Some(descriptor) = font.get::<Dict<'_>>(b"FontDescriptor") {
         if budget.enter_dict(&descriptor)? {
@@ -665,7 +729,7 @@ fn scan_font_dict(
                 b"FontFile3".as_slice(),
             ] {
                 if let Some(font_stream) = descriptor.get::<Stream<'_>>(key) {
-                    scan_non_image_stream(&font_stream, MAX_CONTENT_STREAM_BYTES, budget)?;
+                    scan_non_image_stream(&font_stream, budget.content_limit, budget)?;
                 }
             }
         }
@@ -679,7 +743,7 @@ fn scan_font_dict(
         if budget.enter_dict(&char_procs)? {
             for glyph_name in char_procs.keys() {
                 if let Some(glyph_stream) = char_procs.get::<Stream<'_>>(glyph_name) {
-                    scan_non_image_stream(&glyph_stream, MAX_CONTENT_STREAM_BYTES, budget)?;
+                    scan_non_image_stream(&glyph_stream, budget.content_limit, budget)?;
                 }
             }
         }
@@ -713,7 +777,7 @@ fn scan_shading_object(
     ResourceBudget::enter_depth(depth)?;
     match shading {
         Object::Stream(stream) => {
-            scan_non_image_stream(stream, MAX_CONTENT_STREAM_BYTES, budget)?;
+            scan_non_image_stream(stream, budget.content_limit, budget)?;
             if let Some(cs) = stream.dict().get::<Object<'_>>(b"ColorSpace") {
                 scan_color_space_object(&cs, depth + 1, budget)?;
             }
@@ -763,7 +827,7 @@ fn scan_color_space_object(
     match kind.as_ref() {
         b"ICCBased" => {
             if let Some(Object::Stream(profile)) = iter.next() {
-                scan_non_image_stream(&profile, MAX_CONTENT_STREAM_BYTES, budget)?;
+                scan_non_image_stream(&profile, budget.content_limit, budget)?;
             }
         }
         b"Indexed" | b"I" => {
@@ -1120,7 +1184,7 @@ fn validate_stream_decompression(
             StreamFilter::Jbig2 => {
                 if is_image {
                     if let Some(globals) = params.get::<Stream<'_>>(b"JBIG2Globals") {
-                        scan_non_image_stream(&globals, MAX_CONTENT_STREAM_BYTES, budget)?;
+                        scan_non_image_stream(&globals, budget.content_limit, budget)?;
                     }
                     // The codec allocates its bitmap from PageInformation (and
                     // EndOfStripe for unknown heights), independently of the

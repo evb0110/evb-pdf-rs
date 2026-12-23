@@ -15,7 +15,7 @@ mod wasm;
 
 pub use bands::ImageBudget;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 pub use view::ViewRect;
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
@@ -98,6 +98,8 @@ pub const MAX_STREAM_FILTERS: usize = 4;
 /// multi-scale sweeps clear them at this ceiling so retained cache memory stays bounded.
 /// Parsed fonts and objects and the image cache (with its own byte budget) survive the clear.
 const MAX_CACHED_LINEAR_TRANSFORMS: usize = 4;
+/// Tiles larger than this are drawn in halves if one replay is not enough.
+const MIN_SPLIT_TILE: u32 = 256;
 
 /// Tile backdrop mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +127,7 @@ impl TileBackground {
 // owner pinned and drop the dependent first, including on replacement.
 self_cell::self_cell! {
     struct CachedPdf {
-        owner: Pdf,
+        owner: Arc<Pdf>,
         #[not_covariant]
         dependent: RenderCache,
     }
@@ -154,13 +156,14 @@ struct RenderScratch {
 pub struct SinglePageSlice {
     pdf: CachedPdf,
     drawing: Option<Arc<drawing::Drawing>>,
-    /// The last view of a page with a drawing, while its tiles are requested.
+    /// The last view, while its tiles are requested.
     view: Option<view::ViewPicture>,
-    /// Whether more threads may draw parts of a view.
-    splits_views: bool,
+    cost: view::Cost,
+    page_content_bytes: usize,
     cached_linear_transforms: Vec<[f64; 4]>,
     scratch: RenderScratch,
     reuse_context: bool,
+    _large_page_turn: Option<MutexGuard<'static, ()>>,
 }
 
 impl fmt::Debug for SinglePageSlice {
@@ -234,16 +237,28 @@ impl SinglePageSlice {
             // Avoid pinning cropped pixmaps or large decoded sources across tiles.
             reuse_context: resources.bands.is_empty()
                 && resources.max_image_pixels <= 4 * u64::from(MAX_TILE_PIXELS),
-            splits_views: resources.bands.is_empty()
-                && !resources.sets_transfer_functions
-                && resources.max_image_pixels <= view::MAX_STRIP_IMAGE_PIXELS,
+            cost: view::Cost {
+                shares: resources.bands.is_empty() && !resources.sets_transfer_functions,
+                drawing: resources
+                    .drawing
+                    .as_ref()
+                    .map_or(0, drawing::Drawing::retained_bytes),
+                prepare: resources.prepared_bytes,
+                instructions: resources.instruction_bytes,
+            },
+            page_content_bytes: if resources.drawing.is_some() {
+                0
+            } else {
+                resources.page_content_bytes
+            },
             drawing: resources.drawing.map(Arc::new),
             view: None,
-            pdf: CachedPdf::new(pdf, |_| {
+            pdf: CachedPdf::new(Arc::new(pdf), |_| {
                 RenderCache::new(resources.sets_transfer_functions, resources.bands)
             }),
             cached_linear_transforms: Vec::with_capacity(MAX_CACHED_LINEAR_TRANSFORMS),
             scratch: RenderScratch::default(),
+            _large_page_turn: resources.large_page_turn,
         })
     }
 
@@ -283,6 +298,64 @@ impl SinglePageSlice {
         background: TileBackground,
         pdf_to_target: [f64; 6],
     ) -> Result<Vec<u8>, NativeError> {
+        match self.render_at_once(scratch, width, height, background, pdf_to_target)? {
+            Some(pixels) => Ok(pixels),
+            None => self.render_halves(scratch, width, height, background, pdf_to_target),
+        }
+    }
+
+    /// Draws a tile on which a compiled drawing puts too much at once.
+    fn render_halves(
+        &mut self,
+        scratch: &mut RenderScratch,
+        width: u32,
+        height: u32,
+        background: TileBackground,
+        pdf_to_target: [f64; 6],
+    ) -> Result<Vec<u8>, NativeError> {
+        if width.max(height) <= MIN_SPLIT_TILE {
+            return Err(too_large("Drawing exceeds the tile replay budget"));
+        }
+        let mut matrix = pdf_to_target;
+        if width <= height {
+            let top = height / 2;
+            let mut pixels =
+                self.render_tile_with_scratch(scratch, width, top, background, matrix)?;
+            matrix[5] -= f64::from(top);
+            pixels.extend(self.render_tile_with_scratch(
+                scratch,
+                width,
+                height - top,
+                background,
+                matrix,
+            )?);
+            return Ok(pixels);
+        }
+        let left = width / 2;
+        let first = self.render_tile_with_scratch(scratch, left, height, background, matrix)?;
+        matrix[4] -= f64::from(left);
+        let second =
+            self.render_tile_with_scratch(scratch, width - left, height, background, matrix)?;
+        let mut pixels = Vec::with_capacity(first.len() + second.len());
+        for (first, second) in first
+            .chunks_exact(left as usize * 4)
+            .zip(second.chunks_exact((width - left) as usize * 4))
+        {
+            pixels.extend_from_slice(first);
+            pixels.extend_from_slice(second);
+        }
+        Ok(pixels)
+    }
+
+    /// None if a compiled drawing puts more on the tile than one replay may.
+    fn render_at_once(
+        &mut self,
+        scratch: &mut RenderScratch,
+        width: u32,
+        height: u32,
+        background: TileBackground,
+        pdf_to_target: [f64; 6],
+    ) -> Result<Option<Vec<u8>>, NativeError> {
         let (w, h) = validate::validate_dimensions(width, height)?;
         let transform = validate::validate_matrix(pdf_to_target)?;
 
@@ -332,7 +405,7 @@ impl SinglePageSlice {
             TileRenderOutput::Vello { complete } => {
                 if !complete {
                     scratch.ctx = None;
-                    return Err(too_large("Drawing exceeds the tile replay budget"));
+                    return Ok(None);
                 }
                 let ctx = scratch
                     .ctx
@@ -361,17 +434,18 @@ impl SinglePageSlice {
             }
         };
 
-        Ok(pixels)
+        Ok(Some(pixels))
     }
 
-    /// Bytes this page keeps between tiles: its PDF, compiled drawing and
-    /// decoded pictures. The rasterizer's scratch state is not included.
+    /// Bytes this page keeps between tiles: its PDF, instructions or compiled
+    /// drawing, and decoded pictures. The rasterizer's scratch state is not included.
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
         let pictures = self
             .pdf
             .with_dependent(|_, cache| cache.image_cache.borrow().retained_bytes());
         self.pdf.borrow_owner().data().as_ref().len()
+            + self.page_content_bytes
             + self
                 .drawing
                 .as_ref()

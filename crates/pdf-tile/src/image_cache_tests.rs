@@ -937,7 +937,8 @@ fn desktop_cache_retains_a_300_dpi_rgb_plane_across_tiles() {
             "/XObject << /Im 1 0 R >>",
             &format!("q {width} 0 0 {height} 0 0 cm /Im Do Q"),
         );
-        let pdf_bytes = pdf.len();
+        // The page keeps its instructions decoded.
+        let pdf_bytes = pdf.len() + format!("q {width} 0 0 {height} 0 0 cm /Im Do Q").len();
         let mut standard = SinglePageSlice::open(pdf.clone()).unwrap();
         let budget = super::ImageBudget::new(128 << 20, || false).with_cache_bytes(32 << 20);
         let mut desktop = SinglePageSlice::open_with_image_budget(pdf, budget.clone()).unwrap();
@@ -970,12 +971,14 @@ fn a_held_oversized_picture_draws_the_same_tiles_and_is_freed_on_request() {
         &format!("/Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"),
         &miniz_oxide::deflate::compress_to_vec_zlib(&gray, 1),
     );
+    let content = "q 150 0 0 200 0 0 cm /Im Do Q 1 0 0 rg 5.3 5.7 40 60 re f";
     let pdf = page_pdf(
         vec![picture],
         (150.0, 200.0),
         "/XObject << /Im 1 0 R >>",
-        "q 150 0 0 200 0 0 cm /Im Do Q 1 0 0 rg 5.3 5.7 40 60 re f",
+        content,
     );
+    let kept = pdf.len() + content.len();
     let open = || {
         let mut slice = SinglePageSlice::open(pdf.clone()).unwrap();
         slice.set_image_budget(1000);
@@ -997,12 +1000,12 @@ fn a_held_oversized_picture_draws_the_same_tiles_and_is_freed_on_request() {
                 held.render_tile(64, 64, bg, tile).unwrap(),
                 plain.render_tile(64, 64, bg, tile).unwrap()
             );
-            assert_eq!(plain.retained_bytes(), pdf.len());
-            assert_eq!(held.retained_bytes(), pdf.len() + gray.len());
+            assert_eq!(plain.retained_bytes(), kept);
+            assert_eq!(held.retained_bytes(), kept + gray.len());
         }
     }
     held.hold_oversized_picture(false);
-    assert_eq!(held.retained_bytes(), pdf.len());
+    assert_eq!(held.retained_bytes(), kept);
 }
 
 #[test]
