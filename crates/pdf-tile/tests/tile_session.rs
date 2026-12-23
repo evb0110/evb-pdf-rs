@@ -1924,31 +1924,15 @@ fn oversized_drawing_preserves_dash_dots_rotation_stretch_and_tile_seams() {
     assert_eq!(pixel_at(&sheared, 200, 80, 53), [0, 0, 0, 0]);
 }
 
-#[test]
-fn a_view_of_a_drawing_draws_the_same_tiles_as_single_requests() {
-    let (mut b, mut ids) = drawing_prefix();
-    let form = b.add_obj(stream_obj(
-        "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >>",
-        b"1 0 1 rg 0 0 10 10 re f",
-    ));
-    let mut marks = String::from("1 0 0 RG 1 w 1 J [6 4] 0 d ");
-    for n in 0..60 {
-        marks.push_str(&format!(
-            "{n} 0 m {} 100 l S 0 {n} m 100 {} l S ",
-            100 - n,
-            99 - n
-        ));
-    }
-    marks.push_str("0 0 1 rg 10 30 80 7.5 re f q 5 5 60 60 re W n 3 0 0 3 40 40 cm /Note Do Q [] 0 d 0 0.4 0 RG 3 w 3 91 m 97 12 l S");
-    let content = b.add_obj(stream_obj("", marks.as_bytes()));
-    ids.push_str(&format!("{content} 0 R"));
-    let pdf = finish_drawing(
-        b,
-        &format!("[{ids}]"),
-        &format!("/XObject << /Note {form} 0 R >>"),
-    );
-    let mut page = SinglePageSlice::open(pdf).unwrap();
-    let plain = page.retained_bytes();
+fn page_tile(pdf: &[u8], matrix: [f64; 6], height: u32) -> Vec<u8> {
+    let mut page = SinglePageSlice::open(pdf.to_vec()).unwrap();
+    page.render_tile(256, height, TileBackground::OpaqueWhite, matrix)
+        .unwrap()
+}
+
+/// Draws the tiles of a view with and without the shared picture.
+fn assert_views_match_single_tiles(pdf: Vec<u8>, limit: u8) {
+    let mut page = SinglePageSlice::open(pdf.clone()).unwrap();
     let (left, top, width, height) = (20, 10, 700, 500);
     for background in [TileBackground::OpaqueWhite, TileBackground::Transparent] {
         for y in (0..height).step_by(128) {
@@ -1978,10 +1962,9 @@ fn a_view_of_a_drawing_draws_the_same_tiles_as_single_requests() {
                     .map(|(a, b)| a.abs_diff(*b))
                     .max();
                 // A tile's own offset rounds an edge differently at most.
-                assert!(worst <= Some(1), "{x} {y}: {worst:?}");
+                assert!(worst <= Some(limit), "{x} {y}: {worst:?}");
             }
         }
-        assert_eq!(page.retained_bytes() - plain, (width * height * 4) as usize);
         // A thumbnail in between leaves the view's picture in place.
         let matrix = [1., 0., 0., -1., 0., 100.];
         let alone = ViewRect {
@@ -1994,9 +1977,37 @@ fn a_view_of_a_drawing_draws_the_same_tiles_as_single_requests() {
             .render_view_tile(100, 100, background, matrix, alone)
             .unwrap();
         let single = page.render_tile(100, 100, background, matrix).unwrap();
-        assert!(shared.iter().zip(&single).all(|(a, b)| a.abs_diff(*b) <= 1));
-        assert_eq!(page.retained_bytes() - plain, (width * height * 4) as usize);
+        assert!(shared
+            .iter()
+            .zip(&single)
+            .all(|(a, b)| a.abs_diff(*b) <= limit));
+        let kept = page.retained_bytes();
+        page.release_view();
+        assert_eq!(kept - page.retained_bytes(), (width * height * 4) as usize);
     }
+    // Whole rows for a job.
+    let matrix = [31., 0., 0., -31., 0., 3100.];
+    let mut rows = 0;
+    page.render_rows(3100, 3100, TileBackground::OpaqueWhite, matrix, |part| {
+        let count = part.len() / (3100 * 4);
+        let mut matrix = matrix;
+        (matrix[4], matrix[5]) = (-1500., matrix[5] - f64::from(rows));
+        let single = page_tile(&pdf, matrix, count as u32);
+        for (whole, single) in part
+            .chunks_exact(3100 * 4)
+            .zip(single.chunks_exact(256 * 4))
+        {
+            let whole = &whole[1500 * 4..1756 * 4];
+            assert!(whole
+                .iter()
+                .zip(single)
+                .all(|(a, b)| a.abs_diff(*b) <= limit));
+        }
+        rows += count as u32;
+        Ok::<_, evb_pdf_wasm_support::NativeError>(())
+    })
+    .unwrap();
+    assert_eq!(rows, 3100);
     // A tile outside the kept view, a view too large to keep, and a release.
     let matrix = [7.3, 0., 0., -7.3, 0., 730.];
     let huge = ViewRect {
@@ -2011,8 +2022,6 @@ fn a_view_of_a_drawing_draws_the_same_tiles_as_single_requests() {
         page.render_tile(64, 64, TileBackground::OpaqueWhite, matrix)
             .unwrap()
     );
-    page.release_view();
-    assert_eq!(page.retained_bytes(), plain);
     assert!(page.reuse_with_image_budget(&ImageBudget::new(0, || true)));
     let view = ViewRect {
         x: 0,
@@ -2022,6 +2031,110 @@ fn a_view_of_a_drawing_draws_the_same_tiles_as_single_requests() {
     };
     let cancelled = page.render_view_tile(64, 64, TileBackground::OpaqueWhite, matrix, view);
     assert_eq!(cancelled.unwrap_err().code, NativeErrorCode::Timeout);
+}
+
+#[test]
+fn a_view_of_a_drawing_draws_the_same_tiles_as_single_requests() {
+    let (mut b, mut ids) = drawing_prefix();
+    let form = b.add_obj(stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >>",
+        b"1 0 1 rg 0 0 10 10 re f",
+    ));
+    let mut marks = String::from("1 0 0 RG 1 w 1 J [6 4] 0 d ");
+    for n in 0..60 {
+        marks.push_str(&format!(
+            "{n} 0 m {} 100 l S 0 {n} m 100 {} l S ",
+            100 - n,
+            99 - n
+        ));
+    }
+    marks.push_str("0 0 1 rg 10 30 80 7.5 re f q 5 5 60 60 re W n 3 0 0 3 40 40 cm /Note Do Q [] 0 d 0 0.4 0 RG 3 w 3 91 m 97 12 l S");
+    let content = b.add_obj(stream_obj("", marks.as_bytes()));
+    ids.push_str(&format!("{content} 0 R"));
+    let pdf = finish_drawing(
+        b,
+        &format!("[{ids}]"),
+        &format!("/XObject << /Note {form} 0 R >>"),
+    );
+    assert_views_match_single_tiles(pdf, 1);
+}
+
+#[test]
+fn a_view_of_an_ordinary_page_draws_the_same_tiles_as_single_requests() {
+    let photo = |b: &mut MiniPdfBuilder| {
+        let samples: Vec<u8> = (0..40 * 40 * 3).map(|n| (n * 7 % 251) as u8).collect();
+        b.add_obj(stream_obj(
+            "/Type /XObject /Subtype /Image /Width 40 /Height 40 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+            &samples,
+        ))
+    };
+    let shapes = "0.2 0.5 0.9 rg 10 10 m 40 90 60 -20 95 95 c 5 60 l f* /Fade gs 1 0 0 rg 20 20 60 60 re f q 5 40 70 40 re W n 0 g BT /Text 9 Tf 6 52 Td (Views and tiles) Tj ET Q ";
+    let resources = "/Font << /Text << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ExtGState << /Fade << /ca 0.4 /BM /Multiply >> >>";
+    for contents in [
+        shapes.to_string(),
+        format!("{shapes} q 30 0 0 30 60 5 cm /Photo Do Q"),
+        "100 0 0 100 0 0 cm /Photo Do".to_string(),
+        format!("q 1 0 0 1 3 4 cm /Note Do Q {shapes}"),
+    ] {
+        let mut b = MiniPdfBuilder::new();
+        let photo = photo(&mut b);
+        let note = b.add_obj(stream_obj(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 90 90] /Group << /S /Transparency >> /Resources << {resources} >>"),
+            shapes.as_bytes(),
+        ));
+        let content = b.add_obj(stream_obj("", contents.as_bytes()));
+        let pdf = finish_drawing(
+            b,
+            &format!("{content} 0 R"),
+            &format!("{resources} /XObject << /Photo {photo} 0 R /Note {note} 0 R >>"),
+        );
+        // Removing the alpha again can double the rounding.
+        assert_views_match_single_tiles(pdf, 2);
+    }
+}
+
+#[test]
+fn a_host_with_memory_opens_pages_of_many_instructions_and_objects() {
+    let host = || ImageBudget::new(256 << 20, || false).with_content_bytes(64 << 20);
+    let draw = |pdf: Vec<u8>| {
+        let error = SinglePageSlice::open(pdf.clone()).unwrap_err();
+        assert_eq!(error.code, NativeErrorCode::TooLarge);
+        SinglePageSlice::open_with_image_budget(pdf, host())
+            .unwrap()
+            .render_tile(
+                100,
+                100,
+                TileBackground::OpaqueWhite,
+                [1., 0., 0., -1., 0., 100.],
+            )
+            .unwrap()
+    };
+    // Curved fills are not a drawing the reader can compile.
+    let mut fills = b"0 0 1 rg 10 10 m 20 90 80 90 90 10 c f ".to_vec();
+    let curve = b"200 200 m 210 220 230 240 250 260 c f ";
+    fills.extend(curve.iter().cycle().take(curve.len() * 460_000));
+    assert!(fills.len() > evb_pdf_tile::MAX_CONTENT_STREAM_BYTES);
+    let tile = draw(drawing_page(&[&fills]));
+    assert_eq!(pixel_at(&tile, 100, 50, 60), [0, 0, 255, 255]);
+
+    let mut b = MiniPdfBuilder::new();
+    let (mut names, mut contents) = (String::new(), String::new());
+    for n in 0..5_000 {
+        let form = b.add_obj(stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 1 1]",
+            b"1 0 0 rg 0 0 1 1 re f",
+        ));
+        names.push_str(&format!("/F{n} {form} 0 R "));
+        contents.push_str(&format!("q 1 0 0 1 {} {} cm /F{n} Do Q ", n % 100, n / 100));
+    }
+    let content = b.add_obj(stream_obj("", contents.as_bytes()));
+    let tile = draw(finish_drawing(
+        b,
+        &format!("{content} 0 R"),
+        &format!("/XObject << {names} >>"),
+    ));
+    assert_eq!(pixel_at(&tile, 100, 99, 51), [255, 0, 0, 255]);
+    assert_eq!(pixel_at(&tile, 100, 99, 40), [255, 255, 255, 255]);
 }
 
 #[test]

@@ -125,7 +125,7 @@ impl TileBackground {
 // owner pinned and drop the dependent first, including on replacement.
 self_cell::self_cell! {
     struct CachedPdf {
-        owner: Pdf,
+        owner: Arc<Pdf>,
         #[not_covariant]
         dependent: RenderCache,
     }
@@ -154,10 +154,10 @@ struct RenderScratch {
 pub struct SinglePageSlice {
     pdf: CachedPdf,
     drawing: Option<Arc<drawing::Drawing>>,
-    /// The last view of a page with a drawing, while its tiles are requested.
+    /// The last view, while its tiles are requested.
     view: Option<view::ViewPicture>,
-    /// Whether more threads may draw parts of a view.
-    splits_views: bool,
+    cost: view::Cost,
+    page_content_bytes: usize,
     cached_linear_transforms: Vec<[f64; 4]>,
     scratch: RenderScratch,
     reuse_context: bool,
@@ -234,12 +234,22 @@ impl SinglePageSlice {
             // Avoid pinning cropped pixmaps or large decoded sources across tiles.
             reuse_context: resources.bands.is_empty()
                 && resources.max_image_pixels <= 4 * u64::from(MAX_TILE_PIXELS),
-            splits_views: resources.bands.is_empty()
-                && !resources.sets_transfer_functions
-                && resources.max_image_pixels <= view::MAX_STRIP_IMAGE_PIXELS,
+            cost: view::Cost {
+                shares: resources.bands.is_empty() && !resources.sets_transfer_functions,
+                drawing: resources
+                    .drawing
+                    .as_ref()
+                    .map_or(0, drawing::Drawing::retained_bytes),
+                prepare: resources.prepared_bytes,
+            },
+            page_content_bytes: if resources.drawing.is_some() {
+                0
+            } else {
+                resources.page_content_bytes
+            },
             drawing: resources.drawing.map(Arc::new),
             view: None,
-            pdf: CachedPdf::new(pdf, |_| {
+            pdf: CachedPdf::new(Arc::new(pdf), |_| {
                 RenderCache::new(resources.sets_transfer_functions, resources.bands)
             }),
             cached_linear_transforms: Vec::with_capacity(MAX_CACHED_LINEAR_TRANSFORMS),
@@ -364,14 +374,15 @@ impl SinglePageSlice {
         Ok(pixels)
     }
 
-    /// Bytes this page keeps between tiles: its PDF, compiled drawing and
-    /// decoded pictures. The rasterizer's scratch state is not included.
+    /// Bytes this page keeps between tiles: its PDF, instructions or compiled
+    /// drawing, and decoded pictures. The rasterizer's scratch state is not included.
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
         let pictures = self
             .pdf
             .with_dependent(|_, cache| cache.image_cache.borrow().retained_bytes());
         self.pdf.borrow_owner().data().as_ref().len()
+            + self.page_content_bytes
             + self
                 .drawing
                 .as_ref()

@@ -1,6 +1,6 @@
-//! The visible area of a page with a compiled drawing. Replaying such a
-//! drawing costs about as much for a small tile as for the whole view, so the
-//! first tile of a view draws all of it, in strips on several threads, and
+//! The visible area of a page. Replaying a page's instructions costs about as
+//! much for a small tile as for the whole view, so the first tile of a view
+//! draws all of it, in strips on several threads if there is enough to do, and
 //! the next ones are copied. Strips are ordinary tiles: paint order, clips and
 //! seams are the same as for tiles drawn one by one.
 
@@ -17,9 +17,47 @@ use std::thread;
 /// Bounds the picture kept between tiles to 128 MiB, a full 5K screen twice.
 const MAX_VIEW_PIXELS: u64 = 32 * 1024 * 1024;
 const MIN_STRIP_ROWS: u32 = 16;
-/// Every thread decodes the page's pictures for itself, so only small ones.
-pub(super) const MAX_STRIP_IMAGE_PIXELS: u64 = 4_000_000;
-const MAX_THREADS: usize = 8;
+/// The most pixels [`SinglePageSlice::render_rows`] holds at a time, 16 MiB.
+const MAX_ROWS_PIXELS: u32 = 4 * 1024 * 1024;
+/// Threads for a compiled drawing, of which a strip replays only its part.
+const MAX_DRAWING_THREADS: usize = 8;
+/// Every strip of another page replays all instructions. More threads only
+/// share the painting, which stops paying off early.
+const MAX_THREADS: usize = 4;
+/// The least work for a thread: pixels to paint, or bytes of a drawing.
+const MIN_THREAD_WORK: usize = 768 * 1024;
+/// Bytes of fonts and pictures decoded in the time it takes to paint a pixel.
+const PREPARE_SPEED: usize = 3;
+/// What all threads together may decode for themselves.
+const MAX_PREPARED_BYTES: usize = 256 * 1024 * 1024;
+
+/// What drawing the page takes, to choose the number of threads.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Cost {
+    /// Whether threads can draw parts of the page independently.
+    pub(super) shares: bool,
+    /// Bytes of the compiled drawing.
+    pub(super) drawing: usize,
+    /// Bytes of fonts and pictures that every thread decodes for itself.
+    pub(super) prepare: usize,
+}
+
+impl Cost {
+    fn threads(self, pixels: usize) -> usize {
+        if !self.shares {
+            return 1;
+        }
+        let most = if self.drawing > 0 {
+            MAX_DRAWING_THREADS
+        } else {
+            MAX_THREADS
+        };
+        (self.drawing.saturating_add(pixels) / MIN_THREAD_WORK.max(self.prepare / PREPARE_SPEED))
+            .min(MAX_PREPARED_BYTES / self.prepare.max(1))
+            .min(cores())
+            .clamp(1, most)
+    }
+}
 
 /// A rectangle in the pixels of the requested tile, whose corner is `[0, 0]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,8 +118,8 @@ impl ViewPicture {
 impl SinglePageSlice {
     /// Rasterize one tile of `view`, the area whose tiles the caller is about
     /// to request, or the tile itself. The result is that of
-    /// [`Self::render_tile`]. A page with a large drawing keeps the picture of
-    /// the whole view for the other tiles.
+    /// [`Self::render_tile`]. The page keeps the picture of the whole view for
+    /// the other tiles.
     pub fn render_view_tile(
         &mut self,
         width: u32,
@@ -101,8 +139,8 @@ impl SinglePageSlice {
             return Ok(tile);
         }
         let pixels = u64::from(view.width) * u64::from(view.height);
-        if self.drawing.is_some() && pixels <= MAX_VIEW_PIXELS {
-            let alone = (view.x, view.y, view.width, view.height) == (0, 0, width, height);
+        let alone = (view.x, view.y, view.width, view.height) == (0, 0, width, height);
+        if pixels <= MAX_VIEW_PIXELS && !(alone && self.cost.threads(pixels as usize) == 1) {
             if !alone {
                 self.view = None;
             }
@@ -129,6 +167,28 @@ impl SinglePageSlice {
         self.render_tile(width, height, background, pdf_to_target)
     }
 
+    /// Rasterize a whole picture for a caller that needs it once, such as OCR
+    /// or an export. `sink` gets full rows from top to bottom, as many at a
+    /// time as fit the budget, because each part replays the page. Such jobs
+    /// already work on several pages at once, so this uses one thread.
+    pub fn render_rows<E: From<NativeError>>(
+        &mut self,
+        width: u32,
+        height: u32,
+        background: TileBackground,
+        pdf_to_target: [f64; 6],
+        mut sink: impl FnMut(Vec<u8>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        validate::validate_dimensions(width, 1)?;
+        let rows = (MAX_ROWS_PIXELS / width).max(1);
+        for top in (0..height).step_by(rows as usize) {
+            let mut matrix = pdf_to_target;
+            matrix[5] -= f64::from(top);
+            sink(self.render_tile(width, rows.min(height - top), background, matrix)?)?;
+        }
+        Ok(())
+    }
+
     /// Whether the page has a large compiled drawing, which takes much longer
     /// to prepare than to draw.
     #[must_use]
@@ -151,11 +211,7 @@ impl SinglePageSlice {
         if validate::validate_dimensions(width, 1).is_err() {
             return Ok(None);
         }
-        let threads = if self.splits_views {
-            cores().clamp(1, MAX_THREADS)
-        } else {
-            1
-        };
+        let threads = self.cost.threads(width as usize * height as usize);
         let rows = height
             .div_ceil(threads as u32)
             .max(MIN_STRIP_ROWS)
@@ -182,20 +238,18 @@ impl SinglePageSlice {
             }
             true
         };
-        let data = self.pdf.borrow_owner().data().clone();
+        let pdf = Arc::clone(self.pdf.borrow_owner());
         let drawing = self.drawing.clone();
         let mut done = Vec::with_capacity(count);
         let cancelled = thread::scope(|scope| {
             let helpers: Vec<_> = (1..threads.min(count))
                 .filter_map(|_| {
-                    let (data, drawing, draw) = (data.clone(), drawing.clone(), &draw);
+                    let (pdf, drawing, draw) = (Arc::clone(&pdf), drawing.clone(), &draw);
                     thread::Builder::new()
                         .spawn_scoped(scope, move || {
                             let mut done = Vec::new();
-                            if let Ok(pdf) = Pdf::new(data) {
-                                let mut page = Self::strip_painter(pdf, drawing);
-                                while draw(&mut page, &mut done) {}
-                            }
+                            let mut page = Self::strip_painter(pdf, drawing);
+                            while draw(&mut page, &mut done) {}
                             done
                         })
                         .ok()
@@ -232,7 +286,7 @@ impl SinglePageSlice {
     }
 
     /// The same validated page for another thread, with caches of its own.
-    fn strip_painter(pdf: Pdf, drawing: Option<Arc<crate::drawing::Drawing>>) -> Self {
+    fn strip_painter(pdf: Arc<Pdf>, drawing: Option<Arc<crate::drawing::Drawing>>) -> Self {
         Self {
             pdf: CachedPdf::new(pdf, |_| {
                 RenderCache::new(
@@ -242,7 +296,8 @@ impl SinglePageSlice {
             }),
             drawing,
             view: None,
-            splits_views: false,
+            cost: Cost::default(),
+            page_content_bytes: 0,
             cached_linear_transforms: Vec::with_capacity(MAX_CACHED_LINEAR_TRANSFORMS),
             scratch: RenderScratch::default(),
             reuse_context: true,

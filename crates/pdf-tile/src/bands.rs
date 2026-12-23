@@ -31,6 +31,7 @@ pub struct ImageBudget {
     max_bytes: usize,
     scan_bytes: usize,
     pub(crate) cache_bytes: Option<usize>,
+    pub(crate) content_bytes: usize,
     cancelled: Option<Rc<dyn Fn() -> bool>>,
     file: Option<Rc<FileImage>>,
 }
@@ -42,6 +43,7 @@ impl ImageBudget {
             max_bytes,
             scan_bytes: 0,
             cache_bytes: None,
+            content_bytes: 0,
             cancelled: Some(Rc::new(cancelled)),
             file: None,
         }
@@ -66,6 +68,24 @@ impl ImageBudget {
     pub fn with_cache_bytes(mut self, bytes: usize) -> Self {
         self.cache_bytes = Some(bytes);
         self
+    }
+
+    /// Let a page's instructions, or one form, pattern or font, have up to
+    /// `bytes` decoded, where the default is [`crate::MAX_CONTENT_STREAM_BYTES`].
+    /// Such a host also accepts pages of many more objects and pictures. The
+    /// browser and Android builds keep their limits.
+    #[must_use]
+    pub fn with_content_bytes(mut self, bytes: usize) -> Self {
+        if !cfg!(any(target_family = "wasm", target_os = "android")) {
+            self.content_bytes = bytes;
+        }
+        self
+    }
+
+    /// The limits for a job that draws a page once and keeps nothing.
+    #[must_use]
+    pub fn for_job() -> Self {
+        Self::default().with_content_bytes(256 << 20)
     }
 
     /// Bind a single omitted stream to a host-owned range. Only the host
