@@ -508,13 +508,10 @@ impl Bands {
         let pixels = u64::from(layout.width) * u64::from(layout.height);
         if direct {
             // Bound expanded-pixel work independently of packed storage and
-            // of a large host's aggregate byte allowance.
-            let limit = if layout.samples == Samples::Gray1 {
-                160_000_000
-            } else {
-                80_000_000
-            };
-            if pixels > limit {
+            // of a large host's aggregate byte allowance. Rows are read one at
+            // a time, so memory does not grow with the picture.
+            const MAX_DIRECT_PIXELS: u64 = 160_000_000;
+            if pixels > MAX_DIRECT_PIXELS {
                 return Err(too_large("Direct scan exceeds its expanded pixel budget"));
             }
         }
