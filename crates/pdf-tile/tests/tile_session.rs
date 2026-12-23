@@ -2137,6 +2137,66 @@ fn a_host_with_memory_opens_pages_of_many_instructions_and_objects() {
     assert_eq!(pixel_at(&tile, 100, 99, 40), [255, 255, 255, 255]);
 }
 
+/// A drawing too large for the default reader that covers the page with
+/// `layers` colors, each a run of its own.
+fn layered_drawing(layers: usize) -> Vec<u8> {
+    let (mut b, mut ids) = drawing_prefix();
+    let mut marks = String::from("120 w ");
+    for n in 0..layers {
+        marks.push_str(&format!("0.{} 0 1 RG 0 50 m 100 50 l S ", n % 10));
+    }
+    marks.push_str("0 0.5 0 RG 3 w 3 91 m 97 12 l S");
+    let content = b.add_obj(stream_obj("", marks.as_bytes()));
+    ids.push_str(&format!("{content} 0 R"));
+    finish_drawing(b, &format!("[{ids}]"), "")
+}
+
+#[test]
+fn a_drawing_with_too_many_layers_for_one_tile_is_drawn_in_halves() {
+    let mut page = SinglePageSlice::open(layered_drawing(30)).unwrap();
+    let matrix = [20., 0., 0., -20., 0., 2000.];
+    let whole = page
+        .render_tile(2000, 2000, TileBackground::OpaqueWhite, matrix)
+        .unwrap();
+    for (left, top) in [(0, 0), (900, 900), (1744, 1744)] {
+        let mut matrix = matrix;
+        matrix[4] -= f64::from(left);
+        matrix[5] -= f64::from(top);
+        let part = page
+            .render_tile(256, 256, TileBackground::OpaqueWhite, matrix)
+            .unwrap();
+        for (y, row) in part.chunks_exact(256 * 4).enumerate() {
+            let start = ((top as usize + y) * 2000 + left as usize) * 4;
+            assert_eq!(row, &whole[start..start + row.len()]);
+        }
+    }
+    // The limit still holds for a tile that is small already.
+    let error = SinglePageSlice::open(layered_drawing(2000))
+        .unwrap()
+        .render_tile(2000, 2000, TileBackground::OpaqueWhite, matrix)
+        .unwrap_err();
+    assert_eq!(error.code, NativeErrorCode::TooLarge);
+}
+
+#[test]
+fn jobs_open_one_page_beyond_the_default_limits_at_a_time() {
+    use std::{sync::mpsc, thread, time::Duration};
+    let pdf = layered_drawing(1);
+    let open = |pdf: Vec<u8>| SinglePageSlice::open_with_image_budget(pdf, ImageBudget::for_job());
+    let first = open(pdf.clone()).unwrap();
+    // An ordinary page does not wait.
+    open(drawing_page(&[b"0 0 10 10 re f"])).unwrap();
+    let (opened, wait) = mpsc::channel();
+    let second = thread::spawn(move || {
+        open(pdf).unwrap();
+        opened.send(()).unwrap();
+    });
+    assert!(wait.recv_timeout(Duration::from_millis(500)).is_err());
+    drop(first);
+    wait.recv_timeout(Duration::from_secs(60)).unwrap();
+    second.join().unwrap();
+}
+
 #[test]
 fn oversized_drawings_count_streams_after_the_size_limit() {
     let (mut b, mut ids) = drawing_prefix();

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::MutexGuard;
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
@@ -211,6 +212,10 @@ pub(crate) struct PageResources {
     /// Whether any graphics state names a transfer function. Transfer
     /// functions apply to images per draw, which rules out reusing decoded images.
     pub(crate) sets_transfer_functions: bool,
+    /// Decoded instructions of the page, unless compiled, and of its forms and
+    /// patterns.
+    pub(crate) instruction_bytes: usize,
+    pub(crate) large_page_turn: Option<MutexGuard<'static, ()>>,
 }
 
 pub(crate) fn validate_page_resources(
@@ -225,8 +230,10 @@ pub(crate) fn validate_page_resources(
         budget.visit_node()?;
     }
     validate_resources(page.resources(), 0, &mut budget)?;
+    let mut large_page_turn = None;
     let measured = match measure_page_contents(&streams, MAX_CONTENT_STREAM_BYTES, &mut budget) {
         Err(error) if error.code == NativeErrorCode::TooLarge => {
+            large_page_turn = budget.bands.budget.large_page_turn();
             match crate::drawing::Drawing::compile(page.resources(), &streams) {
                 Some(drawing) => Ok((drawing.program.len(), Some(drawing))),
                 None if budget.content_limit > MAX_CONTENT_STREAM_BYTES => {
@@ -240,6 +247,17 @@ pub(crate) fn validate_page_resources(
     };
     let (page_content_bytes, drawing) = measured?;
     budget.charge_content(page_content_bytes)?;
+    if large_page_turn.is_none()
+        && (budget.content_bytes > MAX_CONTENT_STREAM_BYTES
+            || budget.total_decoded_bytes > MAX_TOTAL_DECODED_BYTES)
+    {
+        large_page_turn = budget.bands.budget.large_page_turn();
+    }
+    let instruction_bytes = if drawing.is_some() {
+        budget.content_bytes - page_content_bytes
+    } else {
+        budget.content_bytes
+    };
     if (budget.max_image_pixels > MAX_IMAGE_PIXELS || budget.large_scan.is_some())
         && (drawing.is_some() || !bounded_scan_draws(page, budget.large_scan))
     {
@@ -262,6 +280,8 @@ pub(crate) fn validate_page_resources(
         prepared_bytes: (budget.total_decoded_bytes - budget.content_bytes)
             .saturating_add(usize::try_from(budget.image_pixels * 4).unwrap_or(usize::MAX)),
         sets_transfer_functions: budget.sets_transfer_functions,
+        instruction_bytes,
+        large_page_turn,
     })
 }
 

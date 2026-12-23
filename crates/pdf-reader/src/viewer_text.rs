@@ -163,15 +163,17 @@ impl Limits {
         max_annotation_appearances: MAX_ANNOTATION_APPEARANCES,
     };
 
-    // A native pipe carries a whole page. Keep its serialized response below
-    // the job envelope, and keep CMap, font-program and depth limits unchanged.
+    // A native pipe carries a whole page, so a page that can be drawn can also
+    // be selected. Keep its serialized response below the job envelope, and
+    // keep CMap, font-program and depth limits unchanged.
     #[cfg(not(any(target_family = "wasm", target_os = "android")))]
     pub(crate) const DESKTOP: Self = Self {
-        max_output_json_bytes: 16 << 20,
-        max_output_text_bytes: 4 << 20,
-        max_total_content_bytes: 16 << 20,
-        max_operations: 1_000_000,
-        max_glyphs: 1_000_000,
+        max_output_json_bytes: 128 << 20,
+        max_output_text_bytes: 16 << 20,
+        max_output_items: 500_000,
+        max_total_content_bytes: 64 << 20,
+        max_operations: 8_000_000,
+        max_glyphs: 4_000_000,
         max_fonts: 1024,
         max_visited_forms: 4096,
         max_annotations: crate::pdf_source::viewer::appearances::MAX_ANNOTATIONS,

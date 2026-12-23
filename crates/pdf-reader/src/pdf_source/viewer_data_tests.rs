@@ -125,7 +125,7 @@ fn text_page(font_count: usize, count: usize) -> Vec<u8> {
                 "BT /F{} 2 Tf {} {} Td (x) Tj ET",
                 i % font_count,
                 8 * (i % 100),
-                4 * (i / 100)
+                4 * (i / 100 % 240)
             )
             .unwrap();
         }
@@ -153,7 +153,7 @@ fn check_marks(result: &Value, count: usize) {
         );
         assert_eq!(
             item["transform"][5].as_f64(),
-            Some((4 * (marks / 100)) as f64)
+            Some((4 * (marks / 100 % 240)) as f64)
         );
         marks += 1;
     }
@@ -179,6 +179,35 @@ fn desktop_returns_every_text_item_over_one_mib() {
     assert_eq!(result["kind"], "text");
     check_marks(&result, 12000);
     assert!(serde_json::to_vec(&result).unwrap().len() > MAX_OUTPUT_JSON_BYTES);
+}
+
+#[test]
+fn desktop_reads_a_page_with_more_than_a_hundred_thousand_text_items() {
+    let bytes = text_page(1, 60_000);
+    assert_eq!(reply(&bytes, TEXT, false)["kind"], "unsupported");
+    check_marks(&reply(&bytes, TEXT, true), 60_000);
+}
+
+#[test]
+fn desktop_reads_the_text_of_a_drawing_over_sixteen_mib() {
+    let bytes = document(1, |doc, page, _| {
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let mut content = "100.125 200.25 m 300.5 400.75 l S\n".repeat(550_000);
+        content.push_str("BT /F 8 Tf 2 4 Td (title) Tj ET");
+        assert!(content.len() > 16 << 20);
+        let id = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+        let page = doc.get_dictionary_mut(page).unwrap();
+        page.set(
+            "Resources",
+            dictionary! { "Font" => dictionary! { "F" => font } },
+        );
+        page.set("Contents", id);
+    });
+    assert_eq!(reply(&bytes, TEXT, false)["kind"], "unsupported");
+    let result = reply(&bytes, TEXT, true);
+    assert_eq!(result["content"]["items"][0]["str"], "title");
 }
 
 #[test]

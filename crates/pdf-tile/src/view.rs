@@ -28,8 +28,11 @@ const MAX_THREADS: usize = 4;
 const MIN_THREAD_WORK: usize = 768 * 1024;
 /// Bytes of fonts and pictures decoded in the time it takes to paint a pixel.
 const PREPARE_SPEED: usize = 3;
-/// What all threads together may decode for themselves.
-const MAX_PREPARED_BYTES: usize = 256 * 1024 * 1024;
+/// What all threads together may hold for themselves.
+const MAX_THREAD_BYTES: usize = 512 * 1024 * 1024;
+/// A path of short operators takes this many times its bytes once parsed. A
+/// page can be one such path.
+const PATH_GROWTH: usize = 10;
 
 /// What drawing the page takes, to choose the number of threads.
 #[derive(Clone, Copy, Default)]
@@ -40,6 +43,8 @@ pub(super) struct Cost {
     pub(super) drawing: usize,
     /// Bytes of fonts and pictures that every thread decodes for itself.
     pub(super) prepare: usize,
+    /// Bytes of instructions that every thread parses for itself.
+    pub(super) instructions: usize,
 }
 
 impl Cost {
@@ -52,8 +57,11 @@ impl Cost {
         } else {
             MAX_THREADS
         };
+        let held = self
+            .prepare
+            .saturating_add(self.instructions.saturating_mul(PATH_GROWTH));
         (self.drawing.saturating_add(pixels) / MIN_THREAD_WORK.max(self.prepare / PREPARE_SPEED))
-            .min(MAX_PREPARED_BYTES / self.prepare.max(1))
+            .min(MAX_THREAD_BYTES / held.max(1))
             .min(cores())
             .clamp(1, most)
     }
@@ -301,6 +309,29 @@ impl SinglePageSlice {
             cached_linear_transforms: Vec::with_capacity(MAX_CACHED_LINEAR_TRANSFORMS),
             scratch: RenderScratch::default(),
             reuse_context: true,
+            _large_page_turn: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn threads_share_a_memory_limit() {
+        let page = |instructions, prepare| Cost {
+            shares: true,
+            instructions,
+            prepare,
+            ..Cost::default()
+        };
+        let pixels = 4000 * 2000;
+        let most = cores().min(MAX_THREADS);
+        assert_eq!(page(1 << 20, 0).threads(pixels), most);
+        // One path of six million segments takes 350 MiB on each thread.
+        assert_eq!(page(35 << 20, 0).threads(pixels), 1);
+        assert_eq!(page(15 << 20, 0).threads(pixels), most.min(3));
+        assert_eq!(page(usize::MAX, usize::MAX).threads(pixels), 1);
     }
 }
