@@ -47,6 +47,12 @@ pub trait SliceHooks {
         None
     }
 
+    /// Whether the largest packed scans fit this caller. A desktop job that
+    /// needs a standalone slice says so itself.
+    fn large_packed_scans(&self) -> bool {
+        self.file_scan().is_some()
+    }
+
     fn print(&self) -> bool;
 
     fn has_edits(&self) -> bool {
