@@ -140,14 +140,19 @@ fn packed_fax_over_120mp_is_desktop_only_and_requires_every_row() {
     assert!(!is_tiled(&good, false));
     assert!(is_tiled(&good, true));
     assert!(!is_tiled(&fax(9921, 14032, 1753), true));
-    assert!(!is_tiled(&fax(12000, 14032, 1754), true));
+    assert!(is_tiled(&fax(13423, 19067, 2384), true));
+    assert!(is_tiled(&fax(12800, 40000, 5000), true));
+    assert!(!is_tiled(&fax(12800, 40001, 5001), true));
 }
 
 #[test]
 fn desktop_jbig2_uses_packed_rows_and_checks_its_own_dimensions() {
+    check_desktop_jbig2(9921, 14032);
+    check_desktop_jbig2(12800, 40000);
+}
+
+fn check_desktop_jbig2(width: u32, height: u32) {
     // A single all-white MMR generic region in an embedded JBIG2 page.
-    let width = 9921u32;
-    let height = 14032u32;
     let mut data = Vec::new();
     let mut segment = |id: u32, ty: u8, body: &[u8]| {
         data.extend(id.to_be_bytes());
