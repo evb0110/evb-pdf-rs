@@ -490,7 +490,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
         SLICE_PAGE_ID,
         &mut output_streams,
         max_bytes,
-        file_scan.is_some(),
+        options.large_packed_scans(),
     )?;
 
     options.apply_edits(&mut slice_doc, SLICE_PAGE_ID, max_bytes)?;
