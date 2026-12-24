@@ -15,14 +15,17 @@ use std::fmt::Write as _;
 
 const MAX_DIRECT_IMAGE_PIXELS: u64 = 64_000_000;
 const MAX_PACKED_SCAN_PIXELS: u64 = 120_000_000;
-// 1200 dpi A4 needs about 17 MiB with packed rows. Keep a separate
-// bound on the row-padded output as well as the number of codec pixels.
-const MAX_DESKTOP_PACKED_BYTES: u64 = 20 << 20;
-const MAX_DESKTOP_PACKED_PIXELS: u64 = 160_000_000;
+// Memory follows the packed rows: 1200 dpi A4 needs about 17 MiB, the largest
+// page 61 MiB. Keep a separate bound on the row-padded output as well as the
+// number of codec pixels.
+const MAX_DESKTOP_PACKED_BYTES: u64 = 64 << 20;
+const MAX_DESKTOP_PACKED_PIXELS: u64 = 512_000_000;
 const TILE_SIZE: u32 = 1024; // Divisible by 32 for word-aligned JBIG2 rows.
 const MAX_PACKED_TILES: usize = 2_048;
 const MAX_JBIG2_GLOBALS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_JBIG2_DECODE_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+// Room for the largest desktop page bitmap and one region of the same size.
+const MAX_DESKTOP_JBIG2_DECODE_MEMORY_BYTES: usize = 160 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum ScanCodec {
@@ -444,7 +447,11 @@ fn decode_jbig2<S: ByteSource>(
 ) -> Result<Option<()>> {
     let settings = hayro_jbig2::DecodeSettings {
         strict: scan.extended,
-        memory_limit: Some(MAX_JBIG2_DECODE_MEMORY_BYTES),
+        memory_limit: Some(if scan.extended {
+            MAX_DESKTOP_JBIG2_DECODE_MEMORY_BYTES
+        } else {
+            MAX_JBIG2_DECODE_MEMORY_BYTES
+        }),
         cancel: None,
     };
     let globals = match scan.parms.get(b"JBIG2Globals") {
