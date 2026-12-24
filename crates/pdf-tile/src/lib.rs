@@ -402,7 +402,10 @@ impl SinglePageSlice {
             .inspect_err(|_| scratch.ctx = None)?;
         let pixels = match output {
             TileRenderOutput::Direct(rgba) => rgba,
-            TileRenderOutput::Vello { complete } => {
+            TileRenderOutput::Vello {
+                complete,
+                mut painted,
+            } => {
                 if !complete {
                     scratch.ctx = None;
                     return Ok(None);
@@ -411,18 +414,13 @@ impl SinglePageSlice {
                     .ctx
                     .as_mut()
                     .expect("vello context initialized for vello output");
-                ctx.flush();
-
-                let mut pixmap = Pixmap::new(w, h);
-                ctx.render_with(
-                    &mut pixmap,
-                    &mut scratch.resources,
-                    rasterizer_settings(background),
-                );
+                // Free the large buffers of a tile that took several scenes.
+                let keep = self.reuse_context && painted.is_none();
+                let pixmap = paint(ctx, &mut painted, background, &mut scratch.resources);
 
                 // A retained rasterizer can pin a large decoded image across tiles.
                 // Keep the parsed page and font caches in either case.
-                if !self.reuse_context {
+                if !keep {
                     scratch.ctx = None;
                 }
 
@@ -430,7 +428,7 @@ impl SinglePageSlice {
                     TileBackground::Transparent => ImageAlphaType::Alpha,
                     TileBackground::OpaqueWhite => ImageAlphaType::AlphaPremultiplied,
                 };
-                pixmap.take_rgba8(alpha_type)
+                std::mem::replace(pixmap, Pixmap::new(1, 1)).take_rgba8(alpha_type)
             }
         };
 
@@ -673,15 +671,30 @@ pub(crate) fn acquire_context(
     slot.as_mut().expect("context initialized")
 }
 
-fn rasterizer_settings(background: TileBackground) -> RasterizerSettings {
-    let clear = match background {
-        TileBackground::Transparent => TRANSPARENT,
-        TileBackground::OpaqueWhite => WHITE,
+/// Paints the scene in `ctx` over what the tile already has, or over the
+/// background.
+fn paint<'a>(
+    ctx: &mut RenderContext,
+    painted: &'a mut Option<Pixmap>,
+    background: TileBackground,
+    resources: &mut Resources,
+) -> &'a mut Pixmap {
+    let target_init = match (&painted, background) {
+        (Some(_), _) => TargetInit::SrcOver,
+        (None, TileBackground::Transparent) => TargetInit::Clear(TRANSPARENT),
+        (None, TileBackground::OpaqueWhite) => TargetInit::Clear(WHITE),
     };
-    RasterizerSettings {
-        target_init: TargetInit::Clear(clear),
-        ..RasterizerSettings::default()
-    }
+    let pixmap = painted.get_or_insert_with(|| Pixmap::new(ctx.width(), ctx.height()));
+    ctx.flush();
+    ctx.render_with(
+        &mut *pixmap,
+        resources,
+        RasterizerSettings {
+            target_init,
+            ..RasterizerSettings::default()
+        },
+    );
+    pixmap
 }
 
 #[cfg(test)]

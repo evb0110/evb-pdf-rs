@@ -1,7 +1,8 @@
 use super::{appearances, layers, read_selected_page_slice, FileScan, ViewerSourceSession};
 use crate::pdf_source::{ByteSource, TargetedLoader};
 use crate::types::Result;
-use lopdf::{dictionary, Dictionary, Document, ObjectId, Stream};
+use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
+use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 use std::cell::Cell;
 
 #[derive(Default)]
@@ -143,6 +144,109 @@ fn packed_fax_over_120mp_is_desktop_only_and_requires_every_row() {
     assert!(is_tiled(&fax(13423, 19067, 2384), true));
     assert!(is_tiled(&fax(12800, 40000, 5000), true));
     assert!(!is_tiled(&fax(12800, 40001, 5001), true));
+}
+
+#[test]
+fn large_flate_bilevel_scans_are_split_like_faxes_and_keep_their_good_rows() {
+    use zlib_rs::{compress_bound, compress_slice, DeflateConfig, ReturnCode};
+    let scan = |w: usize, h: usize, rows: usize, color: Object, png: bool| {
+        let stride = w.div_ceil(8);
+        let mut plane = Vec::new();
+        for y in 0..rows {
+            if png {
+                plane.push(2); // Up: every row repeats the first one.
+            }
+            plane.resize(plane.len() + stride, if png && y > 0 { 0 } else { 0xaa });
+        }
+        let mut packed = vec![0; compress_bound(plane.len())];
+        let (packed, result) = compress_slice(&mut packed, &plane, DeflateConfig::new(1));
+        assert_eq!(result, ReturnCode::Ok);
+        let mut dict = dictionary! {
+            "Type"=>"XObject","Subtype"=>"Image","Width"=>w as i64,"Height"=>h as i64,
+            "ColorSpace"=>color,"BitsPerComponent"=>1,"Filter"=>"FlateDecode",
+        };
+        if png {
+            dict.set(
+                "DecodeParms",
+                dictionary! {"Predictor"=>15,"Columns"=>w as i64,"BitsPerComponent"=>1},
+            );
+        }
+        pdf(Stream::new(dict, packed.to_vec()))
+    };
+    // The packed rows that the tiles of the slice hold.
+    let tiled_rows = |bytes: &[u8], viewer: bool| -> Option<i64> {
+        let bytes = if viewer {
+            slice(bytes, 64 << 20, &Tile::default())
+        } else {
+            slice(bytes, 64 << 20, &appearances::ReaderSliceOptions::default())
+        }
+        .unwrap();
+        let doc = Document::load_mem(&bytes).unwrap();
+        let images: Vec<_> = doc
+            .objects
+            .values()
+            .filter_map(|object| object.as_stream().ok())
+            .filter(|stream| stream.dict.has(b"Width"))
+            .collect();
+        if images.len() == 1 {
+            return None;
+        }
+        let mut bits = 0;
+        for image in images {
+            assert!(image.content.iter().all(|&byte| byte == 0xaa));
+            let side = |key: &[u8]| image.dict.get(key).unwrap().as_i64().unwrap();
+            assert!(side(b"Width") <= 1024 && side(b"Height") <= 1024);
+            bits += side(b"Width") * side(b"Height");
+        }
+        Some(bits)
+    };
+    let gray = || Object::from("DeviceGray");
+    let cal = || {
+        Object::Array(vec![
+            "CalGray".into(),
+            dictionary! {"WhitePoint"=>vec![1.into(),1.into(),1.into()]}.into(),
+        ])
+    };
+    let full = Some(10_000 * 10_000);
+    for png in [false, true] {
+        assert_eq!(
+            tiled_rows(&scan(10_000, 10_000, 10_000, gray(), png), false),
+            full
+        );
+        // The viewer's tile renderer streams this one itself.
+        assert_eq!(
+            tiled_rows(&scan(10_000, 10_000, 10_000, gray(), png), true),
+            None
+        );
+        assert_eq!(
+            tiled_rows(&scan(10_000, 10_000, 10_000, cal(), png), true),
+            full
+        );
+        assert_eq!(
+            tiled_rows(&scan(10_000, 10_000, 1500, gray(), png), false),
+            Some(10_000 * 1500)
+        );
+    }
+    assert_eq!(
+        tiled_rows(&scan(16_000, 16_000, 16_000, gray(), false), true),
+        Some(16_000 * 16_000)
+    );
+    // Beyond the packed limits of a standalone slice, and an unreadable stream.
+    assert_eq!(
+        tiled_rows(&scan(11_000, 11_000, 11_000, gray(), false), false),
+        None
+    );
+    let empty = scan(10_000, 10_000, 0, gray(), false);
+    let error = slice(
+        &empty,
+        64 << 20,
+        &appearances::ReaderSliceOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<NativeError>().unwrap().code,
+        NativeErrorCode::DamagedImage
+    );
 }
 
 #[test]

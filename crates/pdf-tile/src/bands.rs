@@ -9,10 +9,12 @@ use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
-use hayro_interpret::hayro_syntax::object::{Dict, Name, Object, ObjectIdentifier, Stream};
+use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
 use zlib_rs::{Inflate, InflateFlush, Status};
 
-use crate::validate::{flate_predictor, has_unit_pairs, too_large};
+use crate::validate::{
+    damaged, flate_predictor, has_unit_pairs, parse_stream_filters, too_large, StreamFilter,
+};
 use crate::{MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_PIXELS};
 
 pub(crate) mod jpeg;
@@ -189,6 +191,30 @@ impl Samples {
         }
     }
 
+    /// RGB or gray samples behind a colour profile or calibration.
+    fn calibrated(dict: &Dict<'_>) -> Option<Self> {
+        if dict.get::<u32>(b"BitsPerComponent")? != 8 {
+            return None;
+        }
+        let array = dict.get::<Array<'_>>(b"ColorSpace")?;
+        let mut entries = array.iter::<Object<'_>>();
+        match (entries.next()?, entries.next()?) {
+            (Object::Name(kind), Object::Stream(profile)) if kind.as_ref() == b"ICCBased" => {
+                match profile.dict().get::<u32>(b"N")? {
+                    1 => Some(Self::Gray8),
+                    3 => Some(Self::Rgb),
+                    _ => None,
+                }
+            }
+            (Object::Name(kind), Object::Dict(_)) => match kind.as_ref() {
+                b"CalGray" => Some(Self::Gray8),
+                b"CalRGB" => Some(Self::Rgb),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub(crate) fn channels(self) -> usize {
         match self {
             Self::Rgb => 3,
@@ -206,7 +232,15 @@ impl Samples {
     }
 }
 
-/// Only unambiguous device samples can take this path. Keep the original
+/// One JPEG filter, with colours as the JPEG itself declares them.
+fn is_plain_jpeg(dict: &Dict<'_>) -> bool {
+    parse_stream_filters(dict).is_ok_and(|filters| {
+        matches!(filters.as_slice(), [(StreamFilter::Dct, params)]
+            if params.get::<u32>(b"ColorTransform").unwrap_or(1) == 1)
+    })
+}
+
+/// Only unambiguous samples can take this path. Keep the original
 /// placed-picture rules for Forms and their opacity masks.
 #[derive(Clone, Copy)]
 pub(crate) struct Layout {
@@ -214,6 +248,8 @@ pub(crate) struct Layout {
     pub height: u32,
     pub samples: Samples,
     pub alpha: bool,
+    /// Samples of a calibrated space, to be converted a row at a time.
+    pub managed: bool,
     direct: bool,
     encoding: Encoding,
     invert: bool,
@@ -252,7 +288,10 @@ impl Layout {
         {
             return None;
         }
-        let samples = Samples::from_dict(dict)?;
+        let jpeg = direct && is_plain_jpeg(dict);
+        let calibrated = jpeg.then(|| Samples::calibrated(dict)).flatten();
+        let managed = calibrated.is_some();
+        let samples = calibrated.or_else(|| Samples::from_dict(dict))?;
         let alpha = dict.contains_key(b"SMask");
         if direct {
             if alpha
@@ -268,10 +307,9 @@ impl Layout {
         {
             return None;
         }
-        if dict.get::<Name<'_>>(b"Filter").as_deref() == Some(b"DCTDecode") {
+        if jpeg {
             let channels = samples.channels();
             if !matches!(samples, Samples::Rgb | Samples::Gray8)
-                || dict.contains_key(b"DecodeParms")
                 || !has_unit_pairs(dict, b"Decode", channels, false)
             {
                 return None;
@@ -281,6 +319,7 @@ impl Layout {
                 height,
                 samples,
                 alpha,
+                managed,
                 direct,
                 encoding: Encoding::Jpeg,
                 invert: false,
@@ -300,6 +339,7 @@ impl Layout {
             height,
             samples,
             alpha,
+            managed,
             direct,
             encoding: Encoding::Flate { predictor },
             invert: !has_unit_pairs(dict, b"Decode", samples.channels(), false),
@@ -484,8 +524,8 @@ impl Bands {
         Ok(true)
     }
 
-    /// Check both streams through their ends. Rendering can then stop at the
-    /// last contributing row, even when that is near the top of the image.
+    /// Read both streams once and keep the rows that are there. A damaged scan
+    /// is then drawn like a small one: its good rows, and nothing below them.
     pub fn admit(&mut self, stream: &Stream<'_>, direct: bool) -> Result<bool, NativeError> {
         let enabled = if direct {
             self.budget.accepts_file_scans()
@@ -536,18 +576,17 @@ impl Bands {
         }
         self.charge(layout)?;
         let mut scratch = vec![0; layout.encoded_row()];
-        let mut validate = |source: &Stream<'_>, len: usize, png: bool| {
+        let mut good_rows = |source: &Stream<'_>, len: usize, png: bool| {
             let mut input = self.plane(source);
-            for _ in 0..layout.height {
+            for y in 0..layout.height {
                 self.budget.check()?;
-                input.read(&mut scratch[..len])?;
-                if png && scratch[0] > 4 {
-                    return Err(too_large("Invalid PNG image predictor"));
+                if !input.read(&mut scratch[..len])? || png && scratch[0] > 4 {
+                    return Ok::<_, NativeError>(y);
                 }
             }
-            input.finish()
+            Ok(layout.height)
         };
-        validate(stream, layout.encoded_row(), predictor >= 10)?;
+        let mut rows = good_rows(stream, layout.encoded_row(), predictor >= 10)?;
         if layout.alpha {
             let mask = dict
                 .get::<Stream<'_>>(b"SMask")
@@ -564,9 +603,12 @@ impl Bands {
                     "Image opacity plane does not match its color plane",
                 ));
             }
-            validate(&mask, layout.width as usize, false)?;
+            rows = rows.min(good_rows(&mask, layout.width as usize, false)?);
         }
-        self.layouts.insert(id, layout);
+        if rows == 0 {
+            return Err(damaged("The Flate picture has no readable rows"));
+        }
+        self.layouts.insert(id, layout.resized(layout.width, rows));
         Ok(true)
     }
 }
@@ -595,6 +637,7 @@ impl<'a> Plane<'a> {
         }
     }
 
+    /// Damaged or missing data ends the stream after the samples before it.
     fn fill(&mut self, dst: &mut [u8]) -> Result<usize, NativeError> {
         let start = self.inflater.total_in() as usize;
         if let Some(file) = &self.file {
@@ -615,27 +658,34 @@ impl<'a> Plane<'a> {
             }
         }
         let before = self.inflater.total_out();
-        let result = self
-            .inflater
-            .decompress(&self.data[start - self.start..], dst, InflateFlush::NoFlush)
-            .map_err(|_| too_large("Invalid Flate image data"))?;
-        self.done = result == Status::StreamEnd;
+        let result =
+            self.inflater
+                .decompress(&self.data[start - self.start..], dst, InflateFlush::NoFlush);
         let written = (self.inflater.total_out() - before) as usize;
-        if !self.done && written == 0 && self.inflater.total_in() as usize == start {
-            return Err(too_large("Incomplete Flate image"));
-        }
+        let stalled = written == 0 && self.inflater.total_in() as usize == start;
+        self.done = stalled || !matches!(result, Ok(Status::Ok | Status::BufError));
         Ok(written)
     }
 
-    pub fn read(&mut self, mut dst: &mut [u8]) -> Result<(), NativeError> {
+    /// Whether the stream still had enough samples to fill `dst`.
+    fn read(&mut self, mut dst: &mut [u8]) -> Result<bool, NativeError> {
         while !dst.is_empty() {
             if self.done {
-                return Err(too_large("Short Flate image row"));
+                return Ok(false);
             }
             let n = self.fill(dst)?;
             dst = &mut dst[n..];
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// A row that admission has already read once.
+    pub fn read_known(&mut self, dst: &mut [u8]) -> Result<(), NativeError> {
+        if self.read(dst)? {
+            Ok(())
+        } else {
+            Err(damaged("The Flate picture changed while it was drawn"))
+        }
     }
 
     /// Undo a single TIFF/PNG predictor. A cropped tile still needs the
@@ -647,11 +697,11 @@ impl<'a> Plane<'a> {
         };
         let png = predictor >= 10;
         if png {
-            self.read(&mut tag)?;
+            self.read_known(&mut tag)?;
         } else if predictor == 2 {
             tag[0] = 1;
         }
-        self.read(row)?;
+        self.read_known(row)?;
         let step = (layout.samples.channels() * layout.samples.bits()).div_ceil(8);
         if png {
             self.previous.resize(row.len(), 0);
@@ -681,7 +731,7 @@ impl<'a> Plane<'a> {
                     row[i] = row[i].wrapping_add(prediction);
                 }
             }
-            _ => return Err(too_large("Invalid PNG image predictor")),
+            _ => return Err(damaged("Invalid PNG image predictor")),
         }
         if png {
             self.previous.copy_from_slice(row);
@@ -690,20 +740,6 @@ impl<'a> Plane<'a> {
             for v in row {
                 *v = !*v;
             }
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Result<(), NativeError> {
-        while !self.done {
-            if self.fill(&mut [0])? != 0 {
-                return Err(too_large("Flate image exceeds its declared rows"));
-            }
-        }
-        if self.inflater.total_in() as usize
-            != self.file.as_ref().map_or(self.data.len(), |file| file.len)
-        {
-            return Err(too_large("Trailing data after the Flate image"));
         }
         Ok(())
     }

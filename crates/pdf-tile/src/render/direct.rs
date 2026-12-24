@@ -13,6 +13,7 @@
 //! non-trivial transparency group lazily materializes the deferred state into
 //! `vello_cpu` with zero visual change.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -33,7 +34,7 @@ use hayro_interpret::{
 use kurbo::{Affine, BezPath, Point, Rect};
 use rustc_hash::FxHashMap;
 use vello_cpu::peniko::{Fill, ImageQuality};
-use vello_cpu::{Mask, PixelMetadata, Pixmap, RenderContext};
+use vello_cpu::{Mask, PixelMetadata, Pixmap, RenderContext, Resources};
 
 use super::glyph::outline_fill_run_misses_target;
 use super::image::{
@@ -54,7 +55,12 @@ pub(crate) enum TileRenderOutput {
     /// Tile pixels produced directly without touching `vello_cpu`.
     Direct(Vec<u8>),
     /// Scene recorded into the acquired `vello_cpu::RenderContext`.
-    Vello { complete: bool },
+    Vello {
+        /// False if the tile holds more than one scene may.
+        complete: bool,
+        /// What earlier scenes of this tile already painted.
+        painted: Option<Pixmap>,
+    },
 }
 
 #[derive(Clone)]
@@ -371,6 +377,11 @@ enum DirectState {
     Vello,
 }
 
+enum UserClip {
+    Path(ClipPath),
+    Rect(Rect),
+}
+
 struct TileDevice<'a> {
     global: &'a GlobalState,
     ctx_slot: &'a mut Option<RenderContext>,
@@ -385,8 +396,12 @@ struct TileDevice<'a> {
     /// crop clip cannot be handled directly.
     direct_crop_rect: Option<Rect>,
     direct_allowed: bool,
-    /// Depth of user clip paths/rects pushed while in `DirectState::Vello`.
-    clip_depth: u32,
+    /// User clip paths/rects pushed while in `DirectState::Vello`.
+    clips: Vec<UserClip>,
+    /// The tile so far, if it took more than one scene.
+    painted: Option<Pixmap>,
+    /// Set if the page blends with its backdrop. See [`RenderCache::blends`].
+    blends: &'a Cell<bool>,
     /// Stack of transparency groups pushed while in `DirectState::Vello`:
     /// `true` = no-op group `(opacity == 1.0, mask == None, Normal)`, `false` = non-trivial.
     vello_groups: Vec<bool>,
@@ -407,6 +422,7 @@ impl<'a> TileDevice<'a> {
         transform: Affine,
         crop_box: Rect,
         clip_crop_box: bool,
+        blends: &'a Cell<bool>,
     ) -> Self {
         let [a, b, c, d, _, _] = transform.as_coeffs();
         let axis_aligned = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
@@ -439,7 +455,9 @@ impl<'a> TileDevice<'a> {
             crop_box_clip,
             direct_crop_rect,
             direct_allowed,
-            clip_depth: 0,
+            clips: Vec::new(),
+            painted: None,
+            blends,
             vello_groups: Vec::new(),
             decode_failed: false,
             state: DirectState::Clean { noop_groups: 0 },
@@ -463,7 +481,9 @@ impl<'a> TileDevice<'a> {
             return;
         }
         let prev = std::mem::replace(&mut self.state, DirectState::Vello);
-        self.clip_depth = 0;
+        self.clips.clear();
+        self.painted = None;
+        self.global.load.painted();
         self.vello_groups.clear();
         let ctx = crate::acquire_context(self.ctx_slot, self.width, self.height);
         ctx.take_current_state();
@@ -714,6 +734,63 @@ impl<'a> TileDevice<'a> {
         let result = f(&mut renderer);
         std::mem::swap(&mut renderer.soft_mask_cache, &mut self.soft_mask_cache);
         result
+    }
+
+    /// A draw that blends with its backdrop only sees that of its own scene. If
+    /// one comes after an earlier part was painted, the tile is drawn again in
+    /// whole scenes.
+    fn note_blend(&self, blend_mode: BlendMode) {
+        if blend_mode != BlendMode::Normal && self.vello_groups.is_empty() {
+            self.blends.set(true);
+            if self.painted.is_some() {
+                self.global.load.give_up();
+            }
+        }
+    }
+
+    fn with_drawing(&mut self, blend_mode: BlendMode, draw: impl FnOnce(&mut Renderer<'_>)) {
+        if self.global.load.overflowed() {
+            return;
+        }
+        self.note_blend(blend_mode);
+        self.with_renderer(draw);
+        if self.global.load.wants_painting() && self.vello_groups.is_empty() && !self.blends.get() {
+            self.paint_scene();
+        }
+    }
+
+    /// Paints the scene so far into the tile and opens the next one under the
+    /// same clips. The rasterizer continues on the 8-bit pixels it wrote, so
+    /// the tile does not change.
+    fn paint_scene(&mut self) {
+        if let Err(error) = self.global.bands.budget.check() {
+            self.global.bands.fail(error);
+            self.global.load.give_up();
+            return;
+        }
+        let ctx = self.ctx_slot.as_mut().expect("vello context initialized");
+        crate::paint(
+            ctx,
+            &mut self.painted,
+            self.background,
+            &mut Resources::default(),
+        );
+        let state = ctx.save_current_state();
+        ctx.reset();
+        ctx.set_aliasing_threshold(self.global.aliasing_threshold);
+        if let Some((clip_transform, crop_box)) = self.crop_box_clip {
+            ctx.set_transform(clip_transform);
+            ctx.push_clip_rect(&crop_box);
+        }
+        let mut renderer = Renderer::new(ctx, self.global);
+        for clip in &self.clips {
+            match clip {
+                UserClip::Path(path) => renderer.push_clip_path(path),
+                UserClip::Rect(rect) => renderer.push_clip_rect(rect),
+            }
+        }
+        ctx.restore_state(state);
+        self.global.load.painted();
     }
 
     /// Returns `Some((covers_clip, rot90))` if an image with `(quality, transform, full_img_rect)`
@@ -1673,7 +1750,10 @@ impl<'a> TileDevice<'a> {
                     let ctx = self.ctx_slot.as_mut().expect("vello context initialized");
                     ctx.pop_clip();
                 }
-                TileRenderOutput::Vello { complete: true }
+                TileRenderOutput::Vello {
+                    complete: !self.global.load.overflowed(),
+                    painted: self.painted,
+                }
             }
         }
     }
@@ -1718,7 +1798,7 @@ impl<'a> Device<'a> for TileDevice<'_> {
                 // full-clip raster overwrites every pixel inside the crop box
                 // (everything outside is clipped to background by crop_box_clip).
                 if self.direct_allowed
-                    && self.clip_depth == 0
+                    && self.clips.is_empty()
                     && self.vello_groups.iter().all(|&is_noop| is_noop)
                 {
                     if let hayro_interpret::Image::Raster(r) = image {
@@ -1729,17 +1809,19 @@ impl<'a> Device<'a> for TileDevice<'_> {
                 }
             }
         }
-        self.with_renderer(|renderer| renderer.draw_pdf_image(image, props));
+        self.with_drawing(props.blend_mode, |renderer| {
+            renderer.draw_pdf_image(image, props);
+        });
     }
 
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
         self.with_renderer(|renderer| renderer.push_clip_path(clip_path));
-        self.clip_depth += 1;
+        self.clips.push(UserClip::Path(clip_path.clone()));
     }
 
     fn push_clip_rect(&mut self, rect: &Rect) {
         self.with_renderer(|renderer| renderer.push_clip_rect(rect));
-        self.clip_depth += 1;
+        self.clips.push(UserClip::Rect(*rect));
     }
 
     fn push_transparency_group(
@@ -1760,6 +1842,7 @@ impl<'a> Device<'a> for TileDevice<'_> {
                 DirectState::Vello => {}
             }
         }
+        self.note_blend(blend_mode);
         self.with_renderer(|renderer| {
             renderer.push_transparency_group(opacity, mask, blend_mode);
         });
@@ -1768,7 +1851,7 @@ impl<'a> Device<'a> for TileDevice<'_> {
 
     fn pop_clip(&mut self) {
         self.with_renderer(|renderer| renderer.pop_clip());
-        self.clip_depth = self.clip_depth.saturating_sub(1);
+        self.clips.pop();
     }
 
     fn pop_transparency_group(&mut self) {
@@ -1802,7 +1885,9 @@ impl<'a> Device<'a> for TileDevice<'_> {
             }
             _ => {}
         }
-        self.with_renderer(|renderer| renderer.draw_path(path, props, draw_mode));
+        self.with_drawing(props.blend_mode, |renderer| {
+            renderer.draw_path(path, props, draw_mode);
+        });
     }
 
     fn draw_rect(&mut self, rect: &Rect, props: DrawProps<'a>, draw_mode: &DrawMode) {
@@ -1813,7 +1898,9 @@ impl<'a> Device<'a> for TileDevice<'_> {
             }
             _ => {}
         }
-        self.with_renderer(|renderer| renderer.draw_rect(rect, props, draw_mode));
+        self.with_drawing(props.blend_mode, |renderer| {
+            renderer.draw_rect(rect, props, draw_mode);
+        });
     }
 
     fn draw_glyph_run(
@@ -1831,7 +1918,9 @@ impl<'a> Device<'a> for TileDevice<'_> {
         {
             return;
         }
-        self.with_renderer(|renderer| renderer.draw_glyph_run(glyph_run, props, draw_mode));
+        self.with_drawing(props.blend_mode, |renderer| {
+            renderer.draw_glyph_run(glyph_run, props, draw_mode);
+        });
     }
 
     fn needs_invisible_text(&self) -> bool {
@@ -2081,7 +2170,10 @@ pub(crate) fn render_tile_into<'a>(
             transform,
             drawing,
         );
-        return TileRenderOutput::Vello { complete };
+        return TileRenderOutput::Vello {
+            complete,
+            painted: None,
+        };
     }
 
     let target = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
@@ -2127,6 +2219,7 @@ pub(crate) fn render_tile_into<'a>(
                 transform,
                 crop_box,
                 clip_crop_box,
+                &cache.blends,
             );
             let drawn = draw_single_image_xobject(
                 &stream,
@@ -2160,6 +2253,7 @@ pub(crate) fn render_tile_into<'a>(
         transform,
         crop_box,
         clip_crop_box,
+        &cache.blends,
     );
     interpret_page(page, &mut state, &mut device);
     device.finish()

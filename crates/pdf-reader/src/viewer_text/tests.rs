@@ -1813,7 +1813,7 @@ fn declines_incomplete_ambiguous_malformed_and_invalid_nesting_streams() {
         b"BT BT ET",
         b"ET",
         b"(A) Tj",
-        b"BT q Q ET",
+        b"BT Q ET",
         b"Q",
         b"q BT /F1 12 Tf (A) Tj ET",
         b"EMC",
@@ -2927,6 +2927,51 @@ endcmap end end";
     assert!((items[1]["height"].as_f64().unwrap() - 38.0).abs() < 1e-6);
     assert_eq!(items[2]["str"], "本");
     assert!((items[2]["transform"][5].as_f64().unwrap() - 642.0).abs() < 1e-6);
+}
+
+#[test]
+fn vertical_text_may_move_the_page_inside_a_text_object() {
+    // Each stream sets one column glyph by glyph. The first is the reference.
+    for (label, stream) in [
+        ("one run", b"BT /F1 20 Tf 1 0 0 1 200 700 Tm <000100020003> Tj ET".as_slice()),
+        (
+            "cm",
+            b"BT /F1 20 Tf 1 0 0 1 200 700 Tm <0001> Tj 1 0 0 1 0 -20 cm 1 0 0 1 200 700 Tm <0002> Tj 1 0 0 1 0 -20 cm 1 0 0 1 200 700 Tm <0003> Tj ET",
+        ),
+        (
+            "q cm Q",
+            b"BT /F1 20 Tf 1 0 0 1 200 700 Tm <0001> Tj q 1 0 0 1 0 -20 cm 1 0 0 1 200 700 Tm <0002> Tj Q q 1 0 0 1 0 -40 cm 1 0 0 1 200 700 Tm <0003> Tj Q ET",
+        ),
+        (
+            "Tm",
+            b"BT /F1 20 Tf 1 0 0 1 200 700 Tm <0001> Tj 1 0 0 1 200 680 Tm <0002> Tj 1 0 0 1 200 660 Tm <0003> Tj ET",
+        ),
+        (
+            "reduced page",
+            b"q .01 0 0 .01 0 0 cm BT /F1 2000 Tf 1 0 0 1 20000 70000 Tm <000100020003> Tj ET Q",
+        ),
+        // Glyphs 0.08 em apart are tracked, not separate words, also when the
+        // text is narrowed.
+        (
+            "narrow",
+            b"BT /F1 1 Tf 10 0 0 20 200 700 Tm <0001> Tj 10 0 0 20 200 678.4 Tm <0002> Tj 10 0 0 20 200 656.8 Tm <0003> Tj ET",
+        ),
+        (
+            "narrow by cm",
+            b"q .5 0 0 1 100 0 cm BT /F1 20 Tf 1 0 0 1 200 700 Tm <0001> Tj 0 -21.6 Td <0002> Tj 0 -21.6 Td <0003> Tj ET Q",
+        ),
+    ] {
+        let (bytes, page_id) = single_page_vertical_pdf(
+            stream,
+            Object::Name(b"Identity-V".to_vec()),
+            None,
+            None,
+            VERTICAL_TEST_TO_UNICODE,
+            None,
+        );
+        let json = open_and_read_json(&bytes, page_id, &TextOptions::default());
+        assert_eq!(joined_text(&json), "日本語", "{label}");
+    }
 }
 
 #[test]

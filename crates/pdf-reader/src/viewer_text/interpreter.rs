@@ -490,9 +490,6 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             match op {
                 "q" => {
                     require_empty_operands(operands)?;
-                    if in_text {
-                        return Err(Decline::InvalidNesting);
-                    }
                     if stack.len() >= self.limits.max_graphics_state_depth {
                         return Err(Decline::BudgetExceeded);
                     }
@@ -500,17 +497,14 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 }
                 "Q" => {
                     require_empty_operands(operands)?;
-                    if in_text {
-                        return Err(Decline::InvalidNesting);
-                    }
                     state = stack.pop().ok_or(Decline::InvalidNesting)?;
+                    update_advance_scale(&state, &mut chunk);
                 }
                 "cm" => {
-                    if in_text {
-                        return Err(Decline::InvalidNesting);
-                    }
+                    // Not allowed inside BT/ET, but viewers all apply it there.
                     let m = Matrix2D::from_operands(operands).ok_or(Decline::MalformedOperator)?;
                     state.ctm = m.concat_onto(state.ctm)?;
+                    update_advance_scale(&state, &mut chunk);
                 }
                 "gs" => {
                     let [Object::Name(gs_name)] = operands else {
@@ -1426,9 +1420,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             chunk.total_height = 0.0;
             chunk.vertical = true;
         }
-        let scale_line_x = state.text_line_matrix.a.hypot(state.text_line_matrix.b);
-        let scale_ctm_x = state.ctm.a.hypot(state.ctm.b);
-        chunk.text_advance_scale = scale_ctm_x * scale_line_x;
+        chunk.text_advance_scale = advance_scale(state, chunk.vertical);
         let fs = state.font_size;
         chunk.tracking_space_min = fs * TRACKING_SPACE_FACTOR;
         chunk.not_a_space = fs * NOT_A_SPACE_FACTOR;
@@ -1459,7 +1451,9 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         let (min_x, max_x) = (vx0.min(vx1), vx0.max(vx1));
         let (min_y, max_y) = (vy0.min(vy1), vy0.max(vy1));
         if is_vertical {
-            if pos_x < min_x || pos_x > max_x || pos_y + glyph_width < min_y || pos_y > max_y {
+            // The advance points down, so page units matter here.
+            let end = pos_y + glyph_width * advance_scale(state, true);
+            if pos_x < min_x || pos_x > max_x || end < min_y || pos_y > max_y {
                 return Ok(false);
             }
         } else if pos_x + glyph_width < min_x || pos_x > max_x || pos_y < min_y || pos_y > max_y {
@@ -1869,13 +1863,21 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
     }
 }
 
+/// Page units per text unit along the writing direction.
+fn advance_scale(state: &TextState, vertical: bool) -> f64 {
+    let (ctm, line) = (state.ctm, state.text_line_matrix);
+    if vertical {
+        ctm.c.hypot(ctm.d) * line.c.hypot(line.d)
+    } else {
+        ctm.a.hypot(ctm.b) * line.a.hypot(line.b)
+    }
+}
+
 fn update_advance_scale(state: &TextState, chunk: &mut PendingChunk) {
     if !chunk.initialized {
         return;
     }
-    let scale_line_x = state.text_line_matrix.a.hypot(state.text_line_matrix.b);
-    let scale_ctm_x = state.ctm.a.hypot(state.ctm.b);
-    let scale_factor = scale_ctm_x * scale_line_x;
+    let scale_factor = advance_scale(state, chunk.vertical);
     if scale_factor == chunk.text_advance_scale {
         return;
     }

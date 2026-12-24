@@ -1457,7 +1457,7 @@ fn desktop_repeated_draw_of_a_cached_picture_counts_against_the_tile_budget() {
 }
 
 #[test]
-fn desktop_rejects_wrong_rows_truncated_streams_and_excess_aggregate_work() {
+fn desktop_rejects_excess_aggregate_work_and_cancelled_validation() {
     let open = |plane: &[u8], mask: Option<&[u8]>| {
         let pdf = placed_photo(plane, mask);
         SinglePageSlice::open_with_image_budget(
@@ -1467,19 +1467,9 @@ fn desktop_rejects_wrong_rows_truncated_streams_and_excess_aggregate_work() {
         .unwrap_err()
         .code
     };
-    let mut exact = flate_plane(72_000_000, 0);
+    let exact = flate_plane(72_000_000, 0);
     let alpha = flate_plane(24_000_000, 128);
     assert_eq!(open(&exact, Some(&alpha)), NativeErrorCode::TooLarge);
-    let malformed_mask = placed_photo(&exact, Some(&flate_plane(23_999_999, 128)));
-    assert_eq!(
-        SinglePageSlice::open_with_image_budget(
-            malformed_mask,
-            evb_pdf_tile::ImageBudget::new(96_000_000, || false)
-        )
-        .unwrap_err()
-        .code,
-        NativeErrorCode::TooLarge
-    );
     let checks = std::cell::Cell::new(0);
     assert_eq!(
         SinglePageSlice::open_with_image_budget(
@@ -1493,17 +1483,126 @@ fn desktop_rejects_wrong_rows_truncated_streams_and_excess_aggregate_work() {
         .code,
         NativeErrorCode::Timeout
     );
-    for n in [71_999_999, 72_000_001] {
-        assert_eq!(open(&flate_plane(n, 0), None), NativeErrorCode::TooLarge);
-    }
-    exact.push(0);
-    assert_eq!(open(&exact, None), NativeErrorCode::TooLarge);
-    exact.truncate(exact.len() - 2);
-    assert_eq!(open(&exact, None), NativeErrorCode::TooLarge);
+}
+
+/// The damage that scanners and broken transfers leave in a Flate picture of
+/// `rows` rows, with the number of rows that are still good.
+fn damaged_planes(row: usize, rows: usize, value: u8) -> Vec<(&'static str, Vec<u8>, usize)> {
+    let good = flate_plane(row * rows, value);
+    let mut checksum = good.clone();
+    *checksum.last_mut().unwrap() ^= 0x55;
+    // Nine good tenths of the rows, then a reserved block type.
+    let kept = rows / 10 * 9;
+    let mut broken = {
+        use zlib_rs::{Deflate, DeflateFlush};
+        let mut encoder = Deflate::new(1, true, 15);
+        let mut out = vec![0; 4 << 20];
+        let line = vec![value; row];
+        for _ in 0..kept {
+            let at = encoder.total_out() as usize;
+            encoder
+                .compress(&line, &mut out[at..], DeflateFlush::NoFlush)
+                .unwrap();
+        }
+        let at = encoder.total_out() as usize;
+        encoder
+            .compress(&[], &mut out[at..], DeflateFlush::SyncFlush)
+            .unwrap();
+        out.truncate(encoder.total_out() as usize);
+        out
+    };
+    let cut = broken.clone();
+    broken.extend_from_slice(&[0xff; 64]);
+    vec![
+        (
+            "one row and a byte short",
+            flate_plane(row * (rows - 1) - 1, value),
+            rows - 2,
+        ),
+        (
+            "half the rows",
+            flate_plane(row * (rows / 2), value),
+            rows / 2,
+        ),
+        ("a surplus row", flate_plane(row * (rows + 1), value), rows),
+        ("trailing bytes", [&good[..], b"\r\n\0"].concat(), rows),
+        ("no checksum", good[..good.len() - 4].to_vec(), rows),
+        ("a wrong checksum", checksum, rows),
+        ("cut off", cut, kept),
+        ("invalid data", broken, kept),
+    ]
 }
 
 #[test]
-fn large_flate_rgb_scans_require_exact_shape_and_single_direct_draw() {
+fn damaged_flate_scans_draw_their_good_rows_in_every_path() {
+    use evb_pdf_tile::ImageBudget;
+    let desktop = || ImageBudget::new(128 << 20, || false).with_scan_bytes(320 << 20);
+    // Streamed on the desktop, and decoded whole by jobs and other builds.
+    for (w, h, budgets) in [
+        (5000, 6500, vec![desktop()]),
+        (
+            5000,
+            5000,
+            vec![ImageBudget::for_job(), ImageBudget::default()],
+        ),
+    ] {
+        let dict = format!("/Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode");
+        for (name, data, good) in damaged_planes(w * 3, h, 53) {
+            for budget in &budgets {
+                let pdf = direct_scan(&dict, &data, SCAN_DRAW);
+                let mut page = SinglePageSlice::open_with_image_budget(pdf, budget.clone())
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let rgba = page
+                    .render_tile(
+                        100,
+                        100,
+                        TileBackground::OpaqueWhite,
+                        [1., 0., 0., -1., 0., 100.],
+                    )
+                    .unwrap();
+                // Good rows stay in their place, and what is lost stays blank.
+                let edge = (good * 100 / h) as u32;
+                for y in (0..edge.saturating_sub(1)).chain(edge + 1..100) {
+                    let want = if y < edge {
+                        [53, 53, 53, 255]
+                    } else {
+                        [255; 4]
+                    };
+                    assert_eq!(pixel_at(&rgba, 100, 50, y), want, "{name}: row {y}");
+                }
+            }
+        }
+        let garbage = direct_scan(&dict, &[0x55; 4096], SCAN_DRAW);
+        if w * h * 3 > 96_000_000 {
+            let error = SinglePageSlice::open_with_image_budget(garbage, desktop()).unwrap_err();
+            assert_eq!(error.code, NativeErrorCode::DamagedImage);
+        }
+    }
+}
+
+#[test]
+fn a_damaged_opacity_plane_keeps_the_rows_that_both_planes_have() {
+    let mask = flate_plane(6000 * 2000, 255);
+    let mut page = SinglePageSlice::open_with_image_budget(
+        placed_photo(&flate_plane(72_000_000, 0), Some(&mask)),
+        evb_pdf_tile::ImageBudget::new(96_000_000, || false),
+    )
+    .unwrap();
+    let rgba = page
+        .render_tile(
+            100,
+            100,
+            TileBackground::OpaqueWhite,
+            [1., 0., 0., -1., 0., 100.],
+        )
+        .unwrap();
+    // The picture covers rows 20 to 80 of the page.
+    assert_eq!(pixel_at(&rgba, 100, 50, 30), [0, 0, 0, 255]);
+    assert_eq!(pixel_at(&rgba, 100, 50, 60), [255; 4]);
+}
+
+#[test]
+fn large_flate_rgb_scans_require_a_known_shape_and_single_direct_draw() {
     use NativeErrorCode::TooLarge;
     use TileBackground::{OpaqueWhite, Transparent};
     const IMG: &str = "/Width 5000 /Height 5000 /ColorSpace /DeviceRGB /BitsPerComponent 8";
@@ -1539,17 +1638,14 @@ fn large_flate_rgb_scans_require_exact_shape_and_single_direct_draw() {
     let mid = base.replace("5000 /Color", "4000 /Color");
     open(&mid, &under_64m, "/Scan Do /Scan Do", def_rgb).unwrap();
     open(&base, &z(1024), "/Scan Do /Scan Do", "").unwrap();
-    // Exact shape (>64 MiB), over-32 MP cap, and >u16::MAX image axis.
+    // Over-32 MP cap, and >u16::MAX image axis.
     let over_cap = base.replace("5000 /Height 5000", "8000 /Height 4001");
     let wide = base.replace("5000 /Height 5000", "65536 /Height 400");
-    bad(&png, &plain);
     for (d, n) in [
-        (base.as_str(), 75_000_001),
-        (base.as_str(), 74_999_999),
-        (&png, 75_005_001),
-        (&png, 75_004_999),
         (&over_cap, 8000 * 4001 * 3),
         (&wide, 65_536 * 400 * 3),
+        // Surplus data must not unpack without end.
+        (&base, 100_000_000),
     ] {
         bad(d, &z(n));
     }
@@ -1683,8 +1779,11 @@ fn large_flate_scans_preserve_icc_color_and_charge_overlays_per_draw() {
     ] {
         reject(&[&stream_obj(descriptor, &[]), &profiled], DRAW, PROFILED);
     }
+    // A lost last row and a surplus byte leave the rest of the scan as it is.
     for size in [96_003_999, 96_004_001] {
-        reject(&[&profile, &scan_image(&png, &zeros(size))], DRAW, PROFILED);
+        let scan = scan_image(&png, &zeros(size));
+        let drawn = pixels(&[&profile, &scan], &[DRAW], PROFILED);
+        assert_eq!(drawn[..99 * 400], expected[..99 * 400]);
     }
     let too_tall = scan_image(&CMYK.replace("4000", "4001"), &zeros(6000 * 4001 * 4));
     reject(&[&too_tall], DRAW, SINGLE);
@@ -2302,7 +2401,7 @@ fn desktop_direct_scans_decode_oversized_pages_in_rows() {
 }
 
 #[test]
-fn desktop_direct_scans_check_dimensions_end_of_stream_and_each_draw() {
+fn desktop_direct_scans_check_dimensions_and_each_draw() {
     use evb_pdf_tile::ImageBudget;
     const DICT: &str =
         "/Width 5000 /Height 6500 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
@@ -2319,7 +2418,7 @@ fn desktop_direct_scans_check_dimensions_end_of_stream_and_each_draw() {
             NativeErrorCode::TooLarge
         );
     };
-    let mut good = flate_plane(LEN, 0);
+    let good = flate_plane(LEN, 0);
     open(DICT, &good, SCAN_DRAW, LEN).unwrap();
     bad(DICT, &good, SCAN_DRAW, LEN - 1);
     bad(DICT, &good, "/Scan Do /Scan Do", 2 * LEN);
@@ -2332,17 +2431,10 @@ fn desktop_direct_scans_check_dimensions_end_of_stream_and_each_draw() {
     ] {
         bad(&format!("{DICT} {extra}"), &good, SCAN_DRAW, LEN);
     }
-    for n in [LEN - 1, LEN + 1] {
-        bad(DICT, &flate_plane(n, 0), SCAN_DRAW, LEN);
-    }
-    good.push(0);
-    bad(DICT, &good, SCAN_DRAW, LEN);
-    good.truncate(good.len() - 2);
-    bad(DICT, &good, SCAN_DRAW, LEN);
 }
 
 #[test]
-fn desktop_direct_scans_preserve_png_history_and_reject_bad_predictors() {
+fn desktop_direct_scans_preserve_png_history_and_stop_at_a_bad_predictor() {
     use evb_pdf_tile::ImageBudget;
     const ROW: usize = 4000 * 3 + 1;
     const LEN: usize = ROW * 8050;
@@ -2380,12 +2472,21 @@ fn desktop_direct_scans_preserve_png_history_and_reject_bad_predictors() {
             [expected, expected, expected, 255]
         );
     }
-    let invalid = SinglePageSlice::open_with_image_budget(
+    let mut damaged = SinglePageSlice::open_with_image_budget(
         direct_scan(dict, &png(5), SCAN_DRAW),
         ImageBudget::new(128 << 20, || false).with_scan_bytes(LEN),
     )
-    .unwrap_err();
-    assert_eq!(invalid.code, NativeErrorCode::TooLarge);
+    .unwrap();
+    let last_rows = damaged
+        .render_tile(
+            32,
+            32,
+            TileBackground::OpaqueWhite,
+            [40., 0., 0., -80.5, -128., 32.],
+        )
+        .unwrap();
+    assert_eq!(last_rows[..31 * 32 * 4], rgba[..31 * 32 * 4]);
+    assert_eq!(pixel_at(&last_rows, 32, 4, 31), [255; 4]);
 }
 
 #[test]
@@ -2429,12 +2530,9 @@ fn desktop_scan_reads_only_the_bound_range_and_reuses_it_across_tiles() {
     assert_eq!(reads.get(), data.len().div_ceil(64 * 1024) * 3);
     assert_eq!(
         open(source(2, data.len())).unwrap_err().code,
-        NativeErrorCode::TooLarge
+        NativeErrorCode::DamagedImage
     );
-    assert_eq!(
-        open(source(1, data.len() - 1)).unwrap_err().code,
-        NativeErrorCode::TooLarge
-    );
+    open(source(1, data.len() - 1)).unwrap();
     let fail = limit().with_file_scan(1, data.len(), |_, _| {
         Err(std::io::ErrorKind::UnexpectedEof.into())
     });

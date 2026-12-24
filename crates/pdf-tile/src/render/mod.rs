@@ -21,7 +21,7 @@ use image_cache::ImageCache;
 use kurbo::{Affine, BezPath, Rect};
 use pic_scale::Scaler;
 use rustc_hash::FxHashMap;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use vello_cpu::peniko::{Compose, Fill, Mix};
@@ -35,6 +35,7 @@ mod glyph_cache;
 mod image;
 mod image_cache;
 mod jbig2_fast;
+mod load;
 mod mask;
 mod paint;
 mod path;
@@ -47,6 +48,8 @@ type OutlineCache = FxHashMap<(u128, u32), glyph::OutlineCacheEntry>;
 
 pub(crate) struct GlobalState {
     bands: Rc<crate::bands::Bands>,
+    // EVB: what the open scene holds until it is painted.
+    load: load::Load,
     level: Level,
     outline_cache: Rc<RefCell<OutlineCache>>,
     glyph_cache: Rc<RefCell<GlyphCache>>,
@@ -67,6 +70,7 @@ impl GlobalState {
         Self {
             level: Level::new(),
             bands: cache.bands.clone(),
+            load: load::Load::default(),
             outline_cache: cache.outline_cache.clone(),
             glyph_cache: cache.glyph_cache.clone(),
             image_cache: cache.image_cache.clone(),
@@ -193,6 +197,8 @@ pub(crate) struct RenderCache<'a> {
     /// EVB: lazily detected full-crop-box opaque cover image (skipping occluded
     /// prior OCR text and content-stream parsing on every tile).
     pub(crate) cover_image: RefCell<Option<Option<direct::CoverImage>>>,
+    /// EVB: the page blends with what is below it, so its scenes must stay whole.
+    pub(crate) blends: Cell<bool>,
 }
 
 impl<'a> RenderCache<'a> {
@@ -209,6 +215,7 @@ impl<'a> RenderCache<'a> {
             image_cache: Rc::new(RefCell::new(image_cache)),
             hermite_cache: Rc::new(RefCell::new(resample::HermiteWeightsCache::default())),
             cover_image: RefCell::new(None),
+            blends: Cell::new(false),
         }
     }
 
@@ -324,7 +331,7 @@ pub(crate) fn render_into<'a>(
     if clip_crop_box {
         device.pop_clip();
     }
-    complete
+    complete && !global.load.overflowed()
 }
 
 pub(crate) fn derive_settings(settings: &vello_cpu::RenderSettings) -> vello_cpu::RenderSettings {

@@ -5,9 +5,9 @@ use hayro::hayro_interpret::{InterpreterSettings, RenderContent};
 use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::Affine;
 use hayro::vello_cpu::peniko::ImageAlphaType;
-use hayro::vello_cpu::{Pixmap, RenderContext, RenderSettings as VelloRenderSettings, Resources};
+use hayro::vello_cpu::{RenderContext, RenderSettings as VelloRenderSettings, Resources};
 
-use super::{rasterizer_settings, SinglePageSlice, TileBackground, TileSession};
+use super::{SinglePageSlice, TileBackground, TileSession};
 
 /// The tile renderer before it owned image decoding: stock hayro with a fresh cache.
 fn stock_render(pdf: &[u8], w: u16, h: u16, bg: TileBackground, matrix: [f64; 6]) -> Vec<u8> {
@@ -39,10 +39,9 @@ fn stock_render(pdf: &[u8], w: u16, h: u16, bg: TileBackground, matrix: [f64; 6]
         &mut ctx,
         Affine::new(matrix),
     );
-    ctx.flush();
-    let mut pixmap = Pixmap::new(w, h);
-    ctx.render_with(&mut pixmap, &mut Resources::new(), rasterizer_settings(bg));
-    pixmap.take_rgba8(match bg {
+    let mut pixmap = None;
+    super::paint(&mut ctx, &mut pixmap, bg, &mut Resources::new());
+    pixmap.unwrap().take_rgba8(match bg {
         TileBackground::Transparent => ImageAlphaType::Alpha,
         TileBackground::OpaqueWhite => ImageAlphaType::AlphaPremultiplied,
     })
@@ -1016,34 +1015,43 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
         "../tests/fixtures/large-red-blue.jpg.zlib"
     ))
     .unwrap();
-    let pdf = |height, extra| {
+    let picture = |height, colors: &str, extra: &str| {
         page_pdf(
-            vec![stream(
-                &format!(
-                    "/Type /XObject /Subtype /Image /Width 10000 /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode {extra}"
+            vec![
+                stream(
+                    &format!(
+                        "/Type /XObject /Subtype /Image /Width 10000 /Height {height} /ColorSpace {colors} /BitsPerComponent 8 {extra}"
+                    ),
+                    &jpeg,
                 ),
-                &jpeg,
-            )],
+                stream("/N 3", b"no profile"),
+            ],
             (1000.0, 1600.0),
             "/XObject << /Im 1 0 R >>",
             "q 1000 0 0 1600 0 0 cm /Im Do Q",
         )
     };
-    let mut slice = SinglePageSlice::open(pdf(16000, "")).unwrap();
-    let fit = slice
-        .render_tile(
-            100,
-            160,
-            TileBackground::OpaqueWhite,
-            [0.1, 0.0, 0.0, -0.1, 0.0, 160.0],
-        )
-        .unwrap();
+    let pdf =
+        |height, extra: &str| picture(height, "/DeviceRGB", &format!("/Filter /DCTDecode {extra}"));
+    let fit = |pdf| {
+        SinglePageSlice::open(pdf)
+            .unwrap()
+            .render_tile(
+                100,
+                160,
+                TileBackground::OpaqueWhite,
+                [0.1, 0.0, 0.0, -0.1, 0.0, 160.0],
+            )
+            .unwrap()
+    };
+    let whole = fit(pdf(16000, ""));
     let red = |pixel: &[u8]| pixel[0] > 185 && pixel[2] < 35 && pixel[3] == 255;
     let blue = |pixel: &[u8]| pixel[0] < 30 && pixel[2] > 195 && pixel[3] == 255;
-    assert!(red(&fit[(40 * 100 + 50) * 4..][..4]));
-    assert!(blue(&fit[(120 * 100 + 50) * 4..][..4]));
+    assert!(red(&whole[(40 * 100 + 50) * 4..][..4]));
+    assert!(blue(&whole[(120 * 100 + 50) * 4..][..4]));
 
-    let zoom = slice
+    let zoom = SinglePageSlice::open(pdf(16000, ""))
+        .unwrap()
         .render_tile(
             32,
             32,
@@ -1053,10 +1061,106 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
         .unwrap();
     assert!(zoom.chunks_exact(4).all(blue));
 
+    // Colours behind an unusable profile are those of the JPEG. Calibrated
+    // ones match a small picture that takes the ordinary path.
+    let filters = "/Filter [/DCTDecode] /DecodeParms [<< /ColorTransform 1 >>]";
+    assert!(fit(picture(16000, "[/ICCBased 2 0 R]", filters)) == whole);
+    let calibrated = "[/CalRGB << /WhitePoint [.9505 1 1.089] /Gamma [1 1 1] >>]";
+    let shown = fit(picture(16000, calibrated, filters));
+    assert!(shown != whole);
+    for y in [40, 120] {
+        let at = (y * 100 + 50) * 4;
+        let sample = page_pdf(
+            vec![stream(
+                &format!("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace {calibrated} /BitsPerComponent 8"),
+                &whole[at..at + 3],
+            )],
+            (1000.0, 1600.0),
+            "/XObject << /Im 1 0 R >>",
+            "q 1000 0 0 1600 0 0 cm /Im Do Q",
+        );
+        assert_eq!(shown[at..at + 4], fit(sample)[at..at + 4]);
+    }
+
     let exceeded = SinglePageSlice::open(pdf(16001, "")).unwrap_err();
     assert!(exceeded.message.contains("10000x16001 (160010000 px)"));
     assert!(exceeded.message.contains("160000000 px ceiling"));
     assert!(SinglePageSlice::open(pdf(15999, "")).is_err());
     let masked = SinglePageSlice::open(pdf(16000, "/Mask [0 0 0 0 0 0]")).unwrap_err();
     assert!(masked.message.contains("64000000 px ceiling"));
+}
+
+/// Long crossing strokes, a clip, opacity and a group, far beyond one scene.
+fn drawing(strokes: usize, group: bool) -> Vec<u8> {
+    let mut content = String::from("q 5 5 180 170 re W n .3 w /GS gs\n");
+    if group {
+        content.push_str("/G gs /F Do ");
+    }
+    let mut lines = String::new();
+    for i in 0..strokes {
+        let (x, y) = ((i * 37) % 200, (i * 91) % 200);
+        lines.push_str(&format!(
+            "{} {} .5 RG {x} 0 m {} 200 l S 0 {y} m 200 {} l S\n",
+            (i % 10) as f32 / 10.,
+            (i % 7) as f32 / 7.,
+            200 - x,
+            200 - y
+        ));
+    }
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency >> /Resources << /ExtGState << /GS << /CA .5 >> >> >>",
+        lines.as_bytes(),
+    );
+    if !group {
+        content.push_str(&lines);
+    }
+    content.push_str(" Q 1 0 0 rg 150 150 40 40 re f");
+    page_pdf(
+        vec![form],
+        (200., 200.),
+        "/XObject << /F 1 0 R >> /ExtGState << /GS << /CA .5 >> /G << /ca .5 >> >>",
+        &content,
+    )
+}
+
+#[test]
+fn a_drawing_painted_in_many_scenes_matches_one_scene() {
+    for bg in [TileBackground::OpaqueWhite, TileBackground::Transparent] {
+        for group in [false, true] {
+            let pdf = drawing(60, group);
+            let mut slice = SinglePageSlice::open(pdf.clone()).unwrap();
+            for zoom in [1., 2.3] {
+                assert_tiles_match_stock(&mut slice, &pdf, (200., 200.), zoom, (2, 2), bg);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blend_after_an_early_part_still_sees_all_of_the_backdrop() {
+    let mut content = String::new();
+    for i in 0..60 {
+        content.push_str(&format!(
+            ".2 .{} .9 RG 3 w {} 0 m 0 {} l S\n",
+            i % 10,
+            i * 7,
+            i * 5
+        ));
+    }
+    content.push_str("/M gs .9 .8 .1 rg 20 20 150 150 re f");
+    let pdf = page_pdf(
+        vec![],
+        (200., 200.),
+        "/ExtGState << /M << /BM /Multiply >> >>",
+        &content,
+    );
+    let mut slice = SinglePageSlice::open(pdf.clone()).unwrap();
+    assert_tiles_match_stock(
+        &mut slice,
+        &pdf,
+        (200., 200.),
+        1.5,
+        (1, 1),
+        TileBackground::OpaqueWhite,
+    );
 }

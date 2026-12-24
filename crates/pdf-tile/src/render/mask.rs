@@ -15,7 +15,11 @@ impl Renderer<'_> {
 
             self.soft_mask_cache
                 .entry(m.cache_key())
-                .or_insert_with(|| draw_soft_mask(m, settings, width, height, global))
+                .or_insert_with(|| {
+                    global
+                        .load
+                        .child(|| draw_soft_mask(m, settings, width, height, global))
+                })
                 .clone()
         });
 
@@ -45,7 +49,11 @@ impl Renderer<'_> {
 
                 self.soft_mask_cache
                     .entry(m.cache_key())
-                    .or_insert_with(|| draw_soft_mask(&m, settings, width, height, global))
+                    .or_insert_with(|| {
+                        global
+                            .load
+                            .child(|| draw_soft_mask(&m, settings, width, height, global))
+                    })
                     .clone()
             }),
             None,

@@ -3,6 +3,7 @@ export const PDF_ENGINE_ERROR_CODES = [
     'needs-password',
     'too-large',
     'corrupt-xref',
+    'damaged-image',
     'unsupported-filter',
     'no-pages',
     'invalid-request',

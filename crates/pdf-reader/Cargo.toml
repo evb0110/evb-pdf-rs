@@ -30,3 +30,4 @@ skrifa = { version = "0.50.0", default-features = false, features = ["std", "typ
 unicode-bidi = "0.3.18"
 unicode-normalization = "0.1.25"
 unicode-segmentation = "1.12"
+zlib-rs = { version = "0.6.8", default-features = false, features = ["rust-allocator"] }

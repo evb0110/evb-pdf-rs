@@ -31,6 +31,11 @@ pub(crate) fn too_large(message: impl Into<String>) -> NativeError {
     NativeError::new(NativeErrorCode::TooLarge, message)
 }
 
+/// Picture data with nothing readable in it.
+pub(crate) fn damaged(message: impl Into<String>) -> NativeError {
+    NativeError::new(NativeErrorCode::DamagedImage, message)
+}
+
 pub(crate) fn validate_dimensions(width: u32, height: u32) -> Result<(u16, u16), NativeError> {
     if width == 0 || height == 0 || width > MAX_TILE_WIDTH || height > MAX_TILE_HEIGHT {
         return Err(invalid_request(format!(
@@ -543,6 +548,9 @@ fn scan_xobject_stream(
                 && budget.bands.admit_jpeg(stream)?
             {
                 budget.large_scan = dict.obj_id();
+                if let Some(cs) = dict.get::<Object<'_>>(b"ColorSpace") {
+                    scan_color_space_object(&cs, depth + 1, budget)?;
+                }
                 return Ok(());
             }
             let legacy =
@@ -576,16 +584,17 @@ fn scan_xobject_stream(
             let pixels = check_image_dict(dict, depth)?;
             budget.max_image_pixels = budget.max_image_pixels.max(pixels);
             budget.image_pixels = budget.image_pixels.saturating_add(pixels);
+            // The renderer takes the rows that a damaged scan still has, and
+            // drops surplus ones. Bound the stream by the largest scan allowed,
+            // not by its declared rows.
+            let remaining = budget.image_decoded_limit - budget.total_image_decoded_bytes;
             let limit = legacy
-                .filter(|len| *len <= budget.image_decoded_limit - budget.total_image_decoded_bytes)
-                .unwrap_or(MAX_IMAGE_DECODED_BYTES);
+                .filter(|len| *len <= remaining)
+                .map_or(MAX_IMAGE_DECODED_BYTES, |_| {
+                    remaining.min(MAX_FLATE_SCAN_SAMPLES as usize + usize::from(u16::MAX))
+                });
             let decoded_len = validate_stream_decompression(stream, limit, true, budget)?;
             if decoded_len > MAX_IMAGE_DECODED_BYTES {
-                if decoded_len != limit {
-                    return Err(too_large(
-                        "Flate scan does not match its declared row dimensions",
-                    ));
-                }
                 budget.large_scan = Some(
                     dict.obj_id()
                         .ok_or_else(|| too_large("Large scan has no object identity"))?,
@@ -1053,7 +1062,7 @@ pub(crate) fn flate_predictor(dict: &Dict<'_>, w: u32, ch: u32, bits: u32) -> Op
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StreamFilter {
+pub(crate) enum StreamFilter {
     AsciiHex,
     Ascii85,
     Lzw,
@@ -1086,7 +1095,9 @@ impl StreamFilter {
 
 // Use the same parameter pairing as hayro: a single name takes a dictionary,
 // while each filter array slot takes the dictionary at that exact index.
-fn parse_stream_filters<'a>(dict: &Dict<'a>) -> Result<Vec<(StreamFilter, Dict<'a>)>, NativeError> {
+pub(crate) fn parse_stream_filters<'a>(
+    dict: &Dict<'a>,
+) -> Result<Vec<(StreamFilter, Dict<'a>)>, NativeError> {
     let mut filters = Vec::new();
     if let Some(name) = dict
         .get::<Name<'_>>(b"F")
@@ -1271,7 +1282,6 @@ fn measure_flate_bounded(
     }
     let scratch = &mut budget.inflate_scratch[..INFLATE_SCRATCH_BYTES];
     let mut total_out = 0usize;
-    let mut done = false;
 
     loop {
         let before_in = inflater.total_in();
@@ -1288,10 +1298,7 @@ fn measure_flate_bounded(
         input = input.get(consumed..).unwrap_or_default();
 
         match res {
-            Ok(Status::StreamEnd) => {
-                done = true;
-                break;
-            }
+            Ok(Status::StreamEnd) => break,
             Ok(Status::Ok) => {
                 if consumed == 0 && produced == 0 {
                     break;
@@ -1304,10 +1311,6 @@ fn measure_flate_bounded(
             }
             Err(_) => break,
         }
-    }
-
-    if total_out > MAX_IMAGE_DECODED_BYTES && !done {
-        return Err(too_large("Incomplete high-resolution Flate scan"));
     }
 
     Ok(total_out)
