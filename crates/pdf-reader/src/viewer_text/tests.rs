@@ -2930,6 +2930,36 @@ endcmap end end";
 }
 
 #[test]
+fn a_rescaled_page_keeps_the_gap_between_words() {
+    // The second word stands 70 points on. Only `cm` says that its units
+    // changed, because `Td` places it.
+    for (label, second) in [
+        ("same units", "BT /F1 12 Tf 120 700 Td (B) Tj ET"),
+        (
+            "larger units",
+            "q 40 0 0 40 0 0 cm BT /F1 .3 Tf 3 17.5 Td (B) Tj ET Q",
+        ),
+        (
+            "smaller units",
+            "q .01 0 0 .01 0 0 cm BT /F1 1200 Tf 12000 70000 Td (B) Tj ET Q",
+        ),
+    ] {
+        let stream = format!("BT /F1 12 Tf 1 0 0 1 50 700 Tm (A) Tj ET {second}");
+        let (bytes, page_id) = single_page_helv_pdf(stream.as_bytes());
+        let json = open_and_read_json(&bytes, page_id, &TextOptions::default());
+        assert_eq!(joined_text(&json), "A B", "{label}");
+        let gap = json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["str"] == " ")
+            .unwrap();
+        let width = gap["width"].as_f64().unwrap();
+        assert!((55.0..=65.0).contains(&width), "{label}: {width}");
+    }
+}
+
+#[test]
 fn vertical_text_may_move_the_page_inside_a_text_object() {
     // Each stream sets one column glyph by glyph. The first is the reference.
     for (label, stream) in [

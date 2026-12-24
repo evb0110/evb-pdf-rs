@@ -498,13 +498,11 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 "Q" => {
                     require_empty_operands(operands)?;
                     state = stack.pop().ok_or(Decline::InvalidNesting)?;
-                    update_advance_scale(&state, &mut chunk);
                 }
                 "cm" => {
                     // Not allowed inside BT/ET, but viewers all apply it there.
                     let m = Matrix2D::from_operands(operands).ok_or(Decline::MalformedOperator)?;
                     state.ctm = m.concat_onto(state.ctm)?;
-                    update_advance_scale(&state, &mut chunk);
                 }
                 "gs" => {
                     let [Object::Name(gs_name)] = operands else {
