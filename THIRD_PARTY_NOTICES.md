@@ -76,7 +76,7 @@ and [Unicode-3.0.txt](./licenses/Unicode-3.0.txt).
 - **Copyright**: Copyright 2020-2025 the Vello Authors; Copyright (c) 2018 Raph Levien; Copyright (c) 2026 The Fearless SIMD authors; Copyright (c) The Linebender Authors
 - **License**: Apache-2.0 OR MIT
 
-### Brotli Compression (`evb-pdf-reader.wasm` and `evb-pdf-tile.wasm`)
+### Brotli Compression (`evb-pdf-reader.wasm`)
 
 - **Crates**: `brotli` 8.0.4, `brotli-decompressor` 5.0.3, `alloc-no-stdlib` 2.0.4, `alloc-stdlib` 0.2.4
 - **Upstream**: https://github.com/dropbox/rust-brotli

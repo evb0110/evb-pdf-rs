@@ -4,7 +4,11 @@ members = [
     "crates/pdf-reader",
     "crates/pdf-tile",
 ]
-exclude = ["crates/jpeg-decoder-compat", "crates/hayro-interpret-compat"]
+exclude = [
+    "crates/jpeg-decoder-compat",
+    "crates/hayro-interpret-compat",
+    "crates/hayro-cmap-compat",
+]
 resolver = "2"
 
 # zune-jpeg 0.5.15 loses chroma on valid sequential multi-scan JPEGs in Hayro.
@@ -15,9 +19,15 @@ resolver = "2"
 # so `evb-pdf-tile` can cache stencils and skip invisible OCR glyph lookup.
 # A page-local continuation also lets bounded drawing runs share clip state
 # with ordinary PDF instructions without inventing PDF markers.
+#
+# hayro-cmap 0.1.2 ships its cmaps packed with Brotli and unpacks them at run
+# time. The WASM modules are served with Brotli anyway, so our copy unpacks the
+# same bundle at build time. The tile module then has no decoder, and the reader
+# only the one that lopdf uses for PDF streams.
 [patch.crates-io]
 zune-jpeg = { path = "crates/jpeg-decoder-compat" }
 hayro-interpret = { path = "crates/hayro-interpret-compat" }
+hayro-cmap = { path = "crates/hayro-cmap-compat" }
 
 [workspace.lints.rust]
 warnings = "deny"
