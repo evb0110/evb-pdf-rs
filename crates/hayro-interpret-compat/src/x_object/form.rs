@@ -108,12 +108,13 @@ impl<'a> FormXObject<'a> {
             fill: FillRule::NonZero,
         });
 
-        interpret(
-            iter,
-            self.resources.as_ref().unwrap_or(resources),
-            context,
-            device,
-        );
+        if let Some(own) = &self.resources {
+            context.push_outer_resources(resources);
+            interpret(iter, own, context, device);
+            context.pop_outer_resources();
+        } else {
+            interpret(iter, resources, context, device);
+        }
 
         device.pop_clip();
 

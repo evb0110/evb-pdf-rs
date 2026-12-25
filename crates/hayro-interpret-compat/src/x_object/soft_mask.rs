@@ -30,7 +30,7 @@ pub enum MaskType {
 
 struct Repr<'a> {
     dict_key: u128,
-    parent_resources_key: Option<u128>,
+    parent_resources_key: u128,
     group: FormXObject<'a>,
     mask_type: MaskType,
     parent_resources: Resources<'a>,
@@ -110,10 +110,7 @@ impl<'a> SoftMask<'a> {
             _ => return None,
         };
         let nesting_depth = context.nesting_depth().saturating_add(1);
-        let parent_resources_key = group
-            .resources
-            .is_none()
-            .then(|| parent_resources.cache_key());
+        let parent_resources_key = parent_resources.cache_key();
 
         Some(Self(Rc::new(Repr {
             dict_key: dict.cache_key(),

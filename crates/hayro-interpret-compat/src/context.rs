@@ -143,6 +143,7 @@ pub struct Context<'a> {
     pub(crate) xref: &'a XRef,
     pub(crate) ocg_state: OcgState,
     nesting_depth: u32,
+    outer_resources: Vec<Resources<'a>>,
     pub(crate) shape_paints: Option<(Paint<'a>, Paint<'a>)>,
     pub(crate) glyph_scratch: Vec<PositionedGlyph<'a>>,
 }
@@ -190,6 +191,7 @@ impl<'a> Context<'a> {
             interpreter_cache: cache.clone(),
             ocg_state,
             nesting_depth,
+            outer_resources: Vec::new(),
             shape_paints: None,
             glyph_scratch: Vec::new(),
         }
@@ -426,12 +428,31 @@ impl<'a> Context<'a> {
         *self.ctm_mut() *= transform;
     }
 
+    /// Enter a form with resources of its own inside a stream that uses `resources`.
+    pub(crate) fn push_outer_resources(&mut self, resources: &Resources<'a>) {
+        self.outer_resources.push(resources.clone());
+    }
+
+    pub(crate) fn pop_outer_resources(&mut self) {
+        self.outer_resources.pop();
+    }
+
+    /// Look a name up in `resources`, then in those of the streams around the
+    /// form, nearest first. Some writers list a form's names only on the page.
+    pub(crate) fn find_resource<T>(
+        &self,
+        resources: &Resources<'a>,
+        get: impl Fn(&Resources<'a>) -> Option<T>,
+    ) -> Option<T> {
+        get(resources).or_else(|| self.outer_resources.iter().rev().find_map(get))
+    }
+
     pub(crate) fn get_color_space(
         &mut self,
-        resources: &Resources<'_>,
+        resources: &Resources<'a>,
         name: &Name<'_>,
     ) -> Option<ColorSpace> {
-        let cs_object = resources.get_color_space(name)?;
+        let cs_object = self.find_resource(resources, |r| r.get_color_space(name))?;
         self.interpreter_cache
             .object_cache
             .get_or_insert_with(cs_object.cache_key(), || {
