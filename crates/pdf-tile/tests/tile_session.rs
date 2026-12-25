@@ -1238,7 +1238,7 @@ fn scan_page(
     SinglePageSlice::open(scan_pdf(objects, streams, resources))
 }
 
-fn scan_pdf(objects: &[&[u8]], streams: &[&str], resources: &str) -> Vec<u8> {
+fn scan_pdf(objects: &[&[u8]], streams: &[impl AsRef<[u8]>], resources: &str) -> Vec<u8> {
     let mut pdf = MiniPdfBuilder::new();
     for object in objects {
         pdf.add_obj(object);
@@ -1246,7 +1246,7 @@ fn scan_pdf(objects: &[&[u8]], streams: &[&str], resources: &str) -> Vec<u8> {
     let refs: Vec<_> = streams
         .iter()
         .map(|body| {
-            let id = pdf.add_obj(stream_obj("", body.as_bytes()));
+            let id = pdf.add_obj(stream_obj("", body.as_ref()));
             format!("{id} 0 R")
         })
         .collect();
@@ -2777,5 +2777,232 @@ fn desktop_scan_predictors_use_the_same_samples_for_every_filter() {
             assert_eq!(pixels, control);
             reference = Some(pixels);
         }
+    }
+}
+
+/// Synthetic pictures: file name, side in pixels, dictionary, and the length
+/// of an end marker that a writer may leave out.
+const CODECS: &[(&str, u32, &str, usize)] = &[
+    (
+        "g4.fax",
+        256,
+        "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 256 >>",
+        0,
+    ),
+    (
+        "g3-1d.fax",
+        256,
+        "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K 0 /Columns 256 >>",
+        0,
+    ),
+    (
+        "g3-2d.fax",
+        256,
+        "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K 4 /Columns 256 >>",
+        0,
+    ),
+    (
+        "generic.jb2",
+        256,
+        "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+        0,
+    ),
+    (
+        "symbols.jb2",
+        256,
+        "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 1 0 R >>",
+        0,
+    ),
+    (
+        "base.jpg",
+        128,
+        "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+        2,
+    ),
+    (
+        "prog.jpg",
+        128,
+        "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+        // Without it nobody can tell that all scans are there.
+        0,
+    ),
+    ("one.jp2", 128, "/Filter /JPXDecode", 2),
+    ("tiles.j2k", 128, "/Filter /JPXDecode", 2),
+];
+
+fn codec_data(name: &str) -> Vec<u8> {
+    read_fixture(&format!("crates/pdf-tile/tests/fixtures/codecs/{name}"))
+}
+
+/// Whether a job may write the page. Every way to draw it must agree.
+fn job_accepts(pdf: Vec<u8>) -> bool {
+    let mut page =
+        SinglePageSlice::open_with_image_budget(pdf, evb_pdf_tile::ImageBudget::for_job()).unwrap();
+    let matrix = [1., 0., 0., -1., 0., 100.];
+    let white = TileBackground::OpaqueWhite;
+    let mut whole = || match page
+        .render_tile(100, 100, white, matrix)
+        .unwrap()
+        .complete()
+    {
+        Ok(_) => true,
+        Err(error) => {
+            assert_eq!(error.code, NativeErrorCode::DamagedImage);
+            false
+        }
+    };
+    let first = whole();
+    // The second time the page has its pictures and its verdict already.
+    assert_eq!(whole(), first);
+    let rows = page.render_rows(100, 100, white, matrix, |_| Ok::<_, NativeError>(()));
+    assert_eq!(rows.is_ok(), first);
+    first
+}
+
+fn codec_page(side: u32, dict: &str, data: &[u8], globals: &[u8]) -> Vec<u8> {
+    let image = scan_image(&format!("/Width {side} /Height {side} {dict}"), data);
+    scan_pdf(
+        &[&stream_obj("", globals), &image],
+        &[SCAN_DRAW],
+        "/XObject << /Scan 2 0 R >>",
+    )
+}
+
+#[test]
+fn a_job_refuses_a_picture_whose_codec_ran_out_of_data() {
+    let globals = codec_data("symbols.globals");
+    for (name, side, dict, marker) in CODECS {
+        let data = codec_data(name);
+        let accepts = |data: &[u8]| job_accepts(codec_page(*side, dict, data, &globals));
+        assert!(accepts(&data), "{name}");
+        assert!(
+            accepts(&data[..data.len() - marker]),
+            "{name}: no end marker"
+        );
+        assert!(accepts(&[&data, b"\r\n".as_slice()].concat()), "{name}");
+        for percent in [10, 30, 50, 70, 90, 98] {
+            let cut = &data[..data.len() * percent / 100];
+            assert!(!accepts(cut), "{name}: {percent} %");
+        }
+        // The page does not show it, so the page lacks nothing.
+        let cut = scan_image(
+            &format!("/Width {side} /Height {side} {dict}"),
+            &data[..data.len() / 2],
+        );
+        let hidden = scan_pdf(
+            &[&stream_obj("", &globals), &cut],
+            &[""],
+            "/XObject << /Scan 2 0 R >>",
+        );
+        assert!(job_accepts(hidden), "{name}: not drawn");
+    }
+    let (_, side, dict, _) = CODECS[4];
+    let cut = codec_page(
+        side,
+        dict,
+        &codec_data("symbols.jb2"),
+        &globals[..globals.len() / 2],
+    );
+    assert!(!job_accepts(cut), "shared symbols");
+}
+
+#[test]
+fn a_fax_that_its_encoder_closed_early_is_whole() {
+    let closed = |end: &[u8]| [&codec_data("g4.fax"), end].concat();
+    let dict = "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 256 >>";
+    let accepts = |height: u32, data: &[u8]| {
+        let image = scan_image(&format!("/Width 256 /Height {height} {dict}"), data);
+        job_accepts(scan_pdf(
+            &[&image],
+            &[SCAN_DRAW],
+            "/XObject << /Scan 1 0 R >>",
+        ))
+    };
+    let end = [0x00, 0x10, 0x01];
+    assert!(accepts(256, &closed(&end)));
+    // The dictionary states too many rows.
+    assert!(accepts(300, &closed(&end)));
+    assert!(!accepts(300, &closed(&[])));
+}
+
+#[test]
+fn a_codec_is_judged_behind_other_filters_and_in_an_opacity_plane() {
+    let jpeg = codec_data("base.jpg");
+    let fax = codec_data("g4.fax");
+    let hex = |data: &[u8]| {
+        data.iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    for (part, whole) in [(1, true), (2, false)] {
+        let jpeg = &jpeg[..jpeg.len() / part];
+        let dict = "/ColorSpace /DeviceRGB /BitsPerComponent 8";
+        let flate = compressed_rows(jpeg.len(), jpeg.len(), |_, row| row.copy_from_slice(jpeg));
+        let packed = format!("{dict} /Filter [/FlateDecode /DCTDecode]");
+        assert_eq!(job_accepts(codec_page(128, &packed, &flate, b"")), whole);
+        let text = format!("{dict} /Filter [/ASCIIHexDecode /DCTDecode]");
+        let page = codec_page(128, &text, hex(jpeg).as_bytes(), b"");
+        assert_eq!(job_accepts(page), whole);
+
+        let mask = scan_image(
+            "/Width 256 /Height 256 /ImageMask true /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 256 >>",
+            &fax[..fax.len() / part],
+        );
+        let image = scan_image(
+            "/Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Mask 1 0 R",
+            &[0],
+        );
+        let page = scan_pdf(&[&mask, &image], &[SCAN_DRAW], "/XObject << /Scan 2 0 R >>");
+        assert_eq!(job_accepts(page), whole);
+    }
+}
+
+#[test]
+fn a_job_refuses_a_cut_inline_picture() {
+    let gray = vec![53; 64 * 64];
+    let flate = compressed_rows(gray.len(), 64, |_, row| row.fill(53));
+    let run_length = [193u8, 53].repeat(64);
+    let fax = codec_data("g4.fax");
+    let jpeg = codec_data("base.jpg");
+    let hex = |data: &[u8]| {
+        let mut text: String = data.iter().map(|byte| format!("{byte:02x}")).collect();
+        text.push('>');
+        text.into_bytes()
+    };
+    let small = "/W 64 /H 64 /BPC 8";
+    for (dict, data) in [
+        (format!("{small} /CS /G"), gray.clone()),
+        (format!("{small} /CS /G /F /Fl"), flate.clone()),
+        (format!("{small} /CS /Page /F /Fl"), flate),
+        (format!("{small} /CS /G /F /RL"), run_length),
+        (format!("{small} /CS /G /F /AHx"), hex(&gray)),
+        (
+            "/W 256 /H 256 /IM true /F /CCF /DP << /K -1 /Columns 256 >>".into(),
+            fax,
+        ),
+        ("/W 128 /H 128 /BPC 8 /CS /RGB /F /DCT".into(), jpeg),
+    ] {
+        let page = |data: &[u8]| {
+            let head = format!("q 100 0 0 100 0 0 cm BI {dict} ID ");
+            let content = [head.as_bytes(), data, b"\nEI Q"].concat();
+            scan_pdf(
+                &[],
+                &[content],
+                "/ColorSpace << /Page [/Separation /Ink /DeviceGray << /FunctionType 2 /Domain [0 1] /N 1 /C0 [0] /C1 [1] >>] >>",
+            )
+        };
+        assert!(job_accepts(page(&data)), "{dict}");
+        assert!(!job_accepts(page(&data[..data.len() / 2])), "{dict}: cut");
+    }
+}
+
+#[test]
+fn a_job_refuses_a_page_without_its_unreadable_picture() {
+    for filter in ["DCTDecode", "JPXDecode", "JBIG2Decode"] {
+        let dict = format!("/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /{filter}");
+        assert!(
+            !job_accepts(codec_page(64, &dict, &[0x55; 500], b"")),
+            "{filter}"
+        );
     }
 }

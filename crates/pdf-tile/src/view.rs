@@ -9,7 +9,7 @@ use super::{
     SinglePageSlice, TileBackground, MAX_CACHED_LINEAR_TRANSFORMS, MAX_TILE_PIXELS,
 };
 use hayro_interpret::hayro_syntax::object::ObjectIdentifier;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
@@ -257,9 +257,7 @@ impl SinglePageSlice {
         };
         let pdf = Arc::clone(self.pdf.borrow_owner());
         let drawing = self.drawing.clone();
-        let partial = self
-            .pdf
-            .with_dependent(|_, cache| cache.bands.partial().clone());
+        let partial = self.pdf.with_dependent(|_, cache| cache.bands.partial());
         let mut done = Vec::with_capacity(count);
         let cancelled = thread::scope(|scope| {
             let helpers: Vec<_> = (1..threads.min(count))
@@ -313,7 +311,7 @@ impl SinglePageSlice {
     fn strip_painter(
         pdf: Arc<Pdf>,
         drawing: Option<Arc<crate::drawing::Drawing>>,
-        partial: HashSet<ObjectIdentifier>,
+        partial: HashMap<ObjectIdentifier, bool>,
     ) -> Self {
         Self {
             pdf: CachedPdf::new(pdf, |_| {

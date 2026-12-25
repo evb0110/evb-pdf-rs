@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 mod bands;
+mod codec_cut;
 mod drawing;
 mod render;
 mod validate;
@@ -149,7 +150,8 @@ fn cores() -> usize {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rendered {
     Complete(Vec<u8>),
-    /// The page draws a picture whose data ends early. Its last rows are blank.
+    /// The page draws a picture whose data ends early, or lacks one that cannot
+    /// be read. What is lost is blank.
     Partial(Vec<u8>),
 }
 
@@ -166,9 +168,7 @@ impl Rendered {
     pub fn complete(self) -> Result<Vec<u8>, NativeError> {
         match self {
             Self::Complete(pixels) => Ok(pixels),
-            Self::Partial(_) => Err(damaged(
-                "Flate scan does not match its declared row dimensions",
-            )),
+            Self::Partial(_) => Err(damaged("A picture on the page lacks a part of its data")),
         }
     }
 
@@ -420,6 +420,9 @@ impl SinglePageSlice {
 
         let interp_settings = InterpreterSettings {
             render_content: RenderContent::PAGE,
+            warning_sink: self
+                .pdf
+                .with_dependent(|_, cache| cache.bands.warning_sink()),
             ..InterpreterSettings::default()
         };
         let render_settings = HayroRenderSettings {

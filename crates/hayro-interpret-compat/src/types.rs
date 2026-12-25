@@ -149,6 +149,16 @@ impl<'b> Image<'_, 'b> {
         }
     }
 
+    /// EVB: the color channels of the samples, if a color space is known.
+    pub fn channels(&self) -> Option<u32> {
+        let image = match self {
+            Image::Stencil(s) => &s.image_xobject,
+            Image::Raster(r) => &r.0,
+        };
+        let space = image.color_space.as_ref()?;
+        Some(u32::from(space.num_components()))
+    }
+
     // Hidden: clients should use the dimensions of the decoded data.
     #[doc(hidden)]
     pub fn width(&self) -> u32 {

@@ -1761,7 +1761,7 @@ impl<'a> TileDevice<'a> {
 
 impl<'a> Device<'a> for TileDevice<'_> {
     fn draw_image(&mut self, image: hayro_interpret::Image<'a, '_>, props: ImageDrawProps<'a>) {
-        self.global.bands.note_draw(image.stream());
+        self.global.bands.note_draw(&image);
         // Off-tile images have no effect; skip without materializing Vello.
         let local = Rect::new(
             0.0,

@@ -153,10 +153,7 @@ fn assert_tiles_match_stock(
                 -f64::from(x),
                 media.1 * zoom - f64::from(y),
             ];
-            let ours = slice
-                .render_tile(w, h, bg, matrix)
-                .and_then(crate::Rendered::complete)
-                .unwrap();
+            let (ours, _) = slice.render_tile(w, h, bg, matrix).unwrap().shown();
             let stock = stock_render(pdf, w as u16, h as u16, bg, matrix);
             assert!(
                 ours == stock,

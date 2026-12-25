@@ -51,7 +51,7 @@ pub(crate) fn decoder(
 
 pub(crate) fn decode_error(error: impl std::fmt::Debug) -> NativeError {
     NativeError::new(
-        NativeErrorCode::InvalidRequest,
+        NativeErrorCode::DamagedImage,
         format!("Cannot decode JPEG scan: {error:?}"),
     )
 }

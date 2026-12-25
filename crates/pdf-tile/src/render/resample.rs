@@ -4268,12 +4268,17 @@ mod tests {
         };
 
         fn render_both(pdf_bytes: Vec<u8>, w: u32, h: u32) {
+            assert!(!compare(pdf_bytes, w, h), "a whole picture");
+        }
+
+        /// Whether the picture lacks a part of its data.
+        fn compare(pdf_bytes: Vec<u8>, w: u32, h: u32) -> bool {
             let matrix = [1.0, 0.0, 0.0, -1.0, 0.0, f64::from(h)];
             let mut slice = SinglePageSlice::open(pdf_bytes.clone()).unwrap();
-            let got = slice
+            let (got, partial) = slice
                 .render_tile(w, h, TileBackground::OpaqueWhite, matrix)
-                .and_then(crate::Rendered::complete)
-                .unwrap();
+                .unwrap()
+                .shown();
 
             let pdf = Pdf::new(std::sync::Arc::new(pdf_bytes)).unwrap();
             let cache = hayro::RenderCache::new();
@@ -4315,6 +4320,7 @@ mod tests {
             );
             let expected = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
             assert_eq!(got, expected);
+            partial
         }
 
         fn build_image_pdf(w: u32, h: u32, extra_dict: &str, stream: &[u8]) -> Vec<u8> {
@@ -4420,7 +4426,7 @@ mod tests {
         let mut g4_with_eol = vec![0x00u8, 0x10]; // 12-bit EOL (000000000001) + 4 pad bits -> triggers fallback
         g4_with_eol.extend_from_slice(&g4_stencil);
         let before_eol_fb = FAST_CCITT_FALLBACKS.load(Ordering::Relaxed);
-        render_both(
+        let partial = compare(
             build_image_pdf(
                 w,
                 h,
@@ -4432,6 +4438,7 @@ mod tests {
             47,
             13,
         );
+        assert!(partial, "no row follows the stray line code");
         assert!(FAST_CCITT_FALLBACKS.load(Ordering::Relaxed) > before_eol_fb);
 
         // 4. Multi-tile large packed bilevel scan (> 512x512 output) exercises both

@@ -2,18 +2,22 @@
 //! The default reader does not opt in. The budget limits both validation of
 //! distinct resources and replay of repeated draws in a tile.
 use std::borrow::Cow;
-use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::io;
 use std::rc::Rc;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
+use hayro_interpret::{Image, InterpreterWarning, WarningSinkFn};
 use zlib_rs::{Inflate, InflateFlush, Status};
 
+use crate::codec_cut::{is_cut, planes};
 use crate::validate::{
-    damaged, flate_predictor, has_unit_pairs, parse_stream_filters, too_large, StreamFilter,
+    damaged, flate_predictor, has_unit_pairs, parse_stream_filters, too_large, Inflater,
+    StreamFilter,
 };
 use crate::{MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_PIXELS};
 
@@ -386,10 +390,14 @@ pub(crate) struct Bands {
     // Vello holds pixmaps until the tile has been flushed, even on LRU eviction.
     pixmap_bytes: Cell<usize>,
     error: Cell<Option<NativeError>>,
-    /// Pictures whose data ends before their last row, or whose mask does.
-    partial: HashSet<ObjectIdentifier>,
-    /// Whether the current tile drew one of them.
+    /// Pictures that were judged, and whether their data, or that of their
+    /// mask, ends before their last row.
+    partial: RefCell<HashMap<ObjectIdentifier, bool>>,
+    /// Whether the current tile drew one that does.
     drew_partial: Cell<bool>,
+    /// Whether the current tile lacks a picture that no codec could read.
+    lost_picture: Arc<AtomicBool>,
+    inflater: RefCell<Inflater>,
 }
 
 impl Bands {
@@ -401,42 +409,70 @@ impl Bands {
             budget,
             layouts: HashMap::new(),
             error: Cell::new(None),
-            partial: HashSet::new(),
+            partial: RefCell::default(),
             drew_partial: Cell::new(false),
+            lost_picture: Arc::default(),
+            inflater: RefCell::default(),
         }
     }
 
     /// For another thread that draws strips of the same page.
-    pub fn with_partial(partial: HashSet<ObjectIdentifier>) -> Self {
+    pub fn with_partial(partial: HashMap<ObjectIdentifier, bool>) -> Self {
         Self {
-            partial,
+            partial: RefCell::new(partial),
             ..Self::new(ImageBudget::default())
         }
     }
 
-    pub fn partial(&self) -> &HashSet<ObjectIdentifier> {
-        &self.partial
+    pub fn partial(&self) -> HashMap<ObjectIdentifier, bool> {
+        self.partial.borrow().clone()
     }
 
     pub fn mark_partial(&mut self, image: &Dict<'_>) {
-        self.partial.extend(image.obj_id());
+        let marked = image.obj_id().map(|id| (id, true));
+        self.partial.get_mut().extend(marked);
     }
 
     pub fn is_partial(&self, image: &Dict<'_>) -> bool {
-        image.obj_id().is_some_and(|id| self.partial.contains(&id))
+        image
+            .obj_id()
+            .is_some_and(|id| self.partial.borrow().get(&id) == Some(&true))
     }
 
     /// Every draw of a picture passes here, even one that misses the tile:
     /// where rows are missing, nothing else tells that they were there.
-    pub fn note_draw(&self, image: &Stream<'_>) {
-        if self.is_partial(image.dict()) {
+    pub fn note_draw(&self, image: &Image<'_, '_>) {
+        let stream = image.stream();
+        let id = stream.dict().obj_id();
+        let known = id.and_then(|id| self.partial.borrow().get(&id).copied());
+        let partial = known.unwrap_or_else(|| {
+            let inflater = &mut self.inflater.borrow_mut();
+            let partial = is_cut(stream, image.channels(), inflater)
+                || planes(stream.dict()).any(|plane| is_cut(&plane, Some(1), inflater));
+            if let Some(id) = id {
+                self.partial.borrow_mut().insert(id, partial);
+            }
+            partial
+        });
+        if partial {
             self.drew_partial.set(true);
         }
     }
 
-    /// Whether a partial picture was drawn since the last call.
+    /// The interpreter leaves out a picture that it cannot decode, and only
+    /// tells it here.
+    pub fn warning_sink(&self) -> WarningSinkFn {
+        let lost = self.lost_picture.clone();
+        Arc::new(move |warning| {
+            if matches!(warning, InterpreterWarning::ImageDecodeFailure) {
+                lost.store(true, Ordering::Relaxed);
+            }
+        })
+    }
+
+    /// Whether a partial picture was drawn, or one left out, since the last call.
     pub fn take_drew_partial(&self) -> bool {
-        self.drew_partial.take()
+        self.lost_picture.swap(false, Ordering::Relaxed) | self.drew_partial.take()
     }
 
     pub fn reuse(&mut self, budget: &ImageBudget) -> bool {
@@ -648,7 +684,7 @@ impl Bands {
             return Err(damaged("The Flate picture has no readable rows"));
         }
         if rows < layout.height {
-            self.partial.insert(id);
+            self.partial.get_mut().insert(id, true);
         }
         self.layouts.insert(id, layout.resized(layout.width, rows));
         Ok(true)
