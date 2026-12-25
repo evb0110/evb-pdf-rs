@@ -265,6 +265,9 @@ struct PdfTextItem {
     actual_text: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     space_width: Option<f64>,
+    /// Whether the text is only there to be found, not to be seen.
+    #[serde(skip)]
+    hidden: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

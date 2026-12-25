@@ -140,6 +140,8 @@ struct PendingChunk {
     font_name: Option<String>,
     has_eol: bool,
     is_actual_text: bool,
+    /// Whether nothing in it is painted.
+    hidden: bool,
     has_content: bool,
     space_count: u32,
     space_width_sum: f64,
@@ -194,6 +196,7 @@ impl Default for PendingChunk {
             font_name: None,
             has_eol: false,
             is_actual_text: false,
+            hidden: false,
             has_content: false,
             space_count: 0,
             space_width_sum: 0.0,
@@ -447,6 +450,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                     has_eol: new_line,
                     actual_text: false,
                     space_width: None,
+                    hidden: false,
                 }))?;
             }
             if item.has_eol {
@@ -467,21 +471,39 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
     /// a text twice, mostly an invisible one behind a scan. Like in other
     /// readers, Find and Copy get it once.
     fn is_copy(&mut self, item: &PdfTextItem) -> bool {
-        // An item without text only ends a line, so it goes with the text
-        // before it.
-        if !item.str.is_empty() {
-            let first = self.placed.get(&place(item));
-            let first = first.and_then(|&at| self.items.get(at as usize));
-            // A space at the place of another can still part two words, when
-            // an accent was drawn between them.
-            let parts_words = self.text_end == TextEnd::Word && item.str.trim().is_empty();
-            self.in_copy = !parts_words
-                && matches!(
-                    first,
-                    Some(PdfTextContentEntry::Item(first)) if first.str == item.str
-                );
+        // An item without text only ends a line, and a space after a space
+        // parts nothing, so they go with the text before them.
+        let blank = item.str.trim().is_empty();
+        if item.str.is_empty() || (blank && self.in_copy && self.text_end != TextEnd::Word) {
+            return self.in_copy;
         }
-        self.in_copy
+        self.in_copy = false;
+        // A space at the place of another can still part two words, when an
+        // accent was drawn between them.
+        if blank && self.text_end == TextEnd::Word {
+            return false;
+        }
+        let first = self.placed.get(&place(item));
+        let Some(PdfTextContentEntry::Item(first)) =
+            first.and_then(|&at| self.items.get_mut(at as usize))
+        else {
+            return false;
+        };
+        let same_extent =
+            (first.width - item.width).abs() < 0.01 && (first.height - item.height).abs() < 0.01;
+        if first.str != item.str || (first.hidden == item.hidden && !same_extent) {
+            return false;
+        }
+        // Hidden text can be spaced differently, so the selection has to
+        // follow the text that is seen.
+        if first.hidden && !item.hidden {
+            *first = PdfTextItem {
+                has_eol: first.has_eol,
+                ..item.clone()
+            };
+        }
+        self.in_copy = true;
+        true
     }
 
     fn push_entry_raw(&mut self, entry: PdfTextContentEntry) -> Result<(), Decline> {
@@ -1532,9 +1554,12 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         font: &ResolvedFont,
         chunk: &mut PendingChunk,
     ) -> Result<(), Decline> {
+        let hidden = matches!(state.rendering_mode, 3 | 7);
         if chunk.initialized {
+            chunk.hidden &= hidden;
             return Ok(());
         }
+        chunk.hidden = hidden;
         if self.intersector.is_none() {
             self.styles
                 .entry(font.style_name.clone())
@@ -1914,6 +1939,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 has_eol: true,
                 actual_text: false,
                 space_width: None,
+                hidden: false,
             }))?;
         }
         Ok(())
@@ -1940,6 +1966,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             has_eol: false,
             actual_text: false,
             space_width: None,
+            hidden: false,
         }))
     }
 
@@ -1979,6 +2006,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             has_eol: chunk.has_eol,
             actual_text: chunk.is_actual_text,
             space_width,
+            hidden: chunk.hidden,
         };
         chunk.initialized = false;
         chunk.is_actual_text = false;

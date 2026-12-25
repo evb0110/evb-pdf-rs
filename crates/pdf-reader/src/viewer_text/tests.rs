@@ -1651,6 +1651,53 @@ fn text_drawn_twice_at_one_place_is_given_once() {
 }
 
 #[test]
+fn text_given_once_has_the_geometry_of_the_visible_run() {
+    let shown = TextOptions {
+        omit_unmapped_text: true,
+        include_char_metrics: true,
+        ..TextOptions::default()
+    };
+    // The same word at one place, with a different space between its letters.
+    let run = |mode: u8, spacing: u8| {
+        format!("BT {mode} Tr {spacing} Tc /F1 12 Tf 1 0 0 1 72 700 Tm (Word) Tj ET\n")
+    };
+    let read = |content: &str| {
+        let (bytes, page) = single_page_helv_pdf(content.as_bytes());
+        open_and_read_json(&bytes, page, &shown)
+    };
+    let widths = |content: String| {
+        let json = read(&content);
+        let items = json["items"].as_array().unwrap().iter();
+        items
+            .filter(|item| item["str"] == "Word")
+            .map(|item| item["width"].as_f64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let (short, long) = (widths(run(0, 0)), widths(run(0, 1)));
+    assert!(short[0] + 2.0 < long[0]);
+    for hidden in [3, 7] {
+        for (seen, other, expected) in [(1, 0, &long), (0, 1, &short)] {
+            let (seen, other) = (run(0, seen), run(hidden, other));
+            assert_eq!(&widths(format!("{seen}{other}")), expected);
+            assert_eq!(&widths(format!("{other}{seen}")), expected);
+        }
+    }
+    // Nothing tells which of two visible or two hidden runs is the right one.
+    for mode in [0, 3] {
+        assert_eq!(widths(run(mode, 0) + &run(mode, 1)).len(), 2);
+        assert_eq!(widths(run(mode, 1) + &run(mode, 0)).len(), 2);
+    }
+    // The gaps of a hidden copy differ too, and must not leave spaces behind.
+    let words = |mode: u8, spacing: u8| {
+        format!("BT {mode} Tr {spacing} Tc /F1 12 Tf 1 0 0 1 72 700 Tm (One) Tj 1 0 0 1 110 700 Tm (Two) Tj 1 0 0 1 150 700 Tm (Six) Tj 1 0 0 1 72 680 Tm (End) Tj ET\n")
+    };
+    for (first, second) in [(words(0, 1), words(3, 0)), (words(3, 0), words(0, 1))] {
+        let text = joined_text(&read(&format!("{first}{second}")));
+        assert_eq!(text.trim_end(), "One Two Six\nEnd");
+    }
+}
+
+#[test]
 fn a_space_at_the_place_of_another_can_part_two_words() {
     // An accent without width leaves both gaps to start where "One" ends.
     let content = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (One) Tj 1 0 0 1 102 703 Tm (x) Tj 1 0 0 1 103 700 Tm (Two) Tj ET";
