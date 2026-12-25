@@ -39,7 +39,7 @@ jobs:
         run: node scripts/lint-rust-wasm.mjs
 
       - name: Rust unit & render parity tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   wasm-ts-and-tarball:
     name: WASM, TypeScript, Parity & External Tarball Smoke

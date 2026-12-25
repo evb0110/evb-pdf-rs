@@ -436,3 +436,21 @@ fn codestream_is_cut(data: &[u8]) -> Option<bool> {
     let short = |(seen, expected): &(u32, u8)| *seen == 0 || *seen < u32::from(*expected);
     Some(parts.iter().any(short))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::jbig2_is_cut;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn zero_bytes_in_jbig2_data_are_read_once() {
+        // Each 11 of them look like an empty segment.
+        let mut data = vec![0; 11 * 40_000];
+        assert!(!jbig2_is_cut(&data));
+        data.push(1);
+        let started = Instant::now();
+        assert!(jbig2_is_cut(&data));
+        // Reading to the end at each segment takes 9 billion steps.
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+}
