@@ -1,9 +1,40 @@
+use std::borrow::Cow;
+
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
+use hayro_interpret::hayro_syntax::object::Stream;
 use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 use zune_jpeg::{JpegDecoder, ScanlineDecodeSession, ScanlineReadStatus};
 
 use super::{ImageBudget, Layout, Samples};
 use crate::validate::too_large;
+
+/// The JPEG of a scan. Some writers announce far more rows in its frame than
+/// they store. The dictionary's height is then the right one, as the decoder
+/// of smaller pictures also assumes.
+pub(crate) fn data<'a>(stream: &Stream<'a>, layout: Layout) -> Cow<'a, [u8]> {
+    let mut data = stream.raw_data();
+    let mut at = 2;
+    while let Some(&[0xff, marker, high, low]) = data.get(at..at + 4) {
+        match marker {
+            0xff => at += 1,
+            0xc0..=0xc2 => {
+                let word = |at: usize| {
+                    data.get(at..at + 2)
+                        .map(|pair| u32::from(u16::from_be_bytes([pair[0], pair[1]])))
+                };
+                if word(at + 7) == Some(layout.width)
+                    && word(at + 5).is_some_and(|rows| rows > layout.height)
+                {
+                    let rows = (layout.height as u16).to_be_bytes();
+                    data.to_mut()[at + 5..at + 7].copy_from_slice(&rows);
+                }
+                break;
+            }
+            _ => at += 2 + usize::from(u16::from_be_bytes([high, low])),
+        }
+    }
+    data
+}
 
 pub(crate) fn decoder(
     data: &[u8],

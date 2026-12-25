@@ -299,7 +299,8 @@ impl SinglePageSlice {
         }
         done.sort_unstable_by_key(|(strip, _)| *strip);
         let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
-        let mut partial = false;
+        // Only this page knows that it lost instructions.
+        let mut partial = self.pdf.with_dependent(|_, cache| cache.bands.page_partial);
         for (_, strip) in done {
             let (rows, cut) = strip.shown();
             pixels.extend_from_slice(&rows);

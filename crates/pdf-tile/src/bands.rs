@@ -107,6 +107,9 @@ impl ImageBudget {
     pub fn for_job() -> Self {
         Self {
             job: true,
+            // Large scans are read a row at a time, as on the desktop.
+            max_bytes: 128 << 20,
+            scan_bytes: 320 << 20,
             ..Self::default().with_content_bytes(256 << 20)
         }
     }
@@ -417,6 +420,9 @@ pub(crate) struct Bands {
     partial: RefCell<HashMap<ObjectIdentifier, bool>>,
     /// Whether the current tile drew one that does.
     drew_partial: Cell<bool>,
+    /// Whether the page's own instructions end early, so any tile can lack
+    /// something.
+    pub page_partial: bool,
     /// Whether the current tile lacks a picture that no codec could read.
     lost_picture: Arc<AtomicBool>,
     inflater: RefCell<Inflater>,
@@ -433,6 +439,7 @@ impl Bands {
             error: Cell::new(None),
             partial: RefCell::default(),
             drew_partial: Cell::new(false),
+            page_partial: false,
             lost_picture: Arc::default(),
             inflater: RefCell::default(),
         }
@@ -501,9 +508,12 @@ impl Bands {
         })
     }
 
-    /// Whether a partial picture was drawn, or one left out, since the last call.
+    /// Whether a partial picture was drawn, or one left out, since the last
+    /// call. A page that lost instructions is always partial.
     pub fn take_drew_partial(&self) -> bool {
-        self.lost_picture.swap(false, Ordering::Relaxed) | self.drew_partial.take()
+        self.lost_picture.swap(false, Ordering::Relaxed)
+            | self.drew_partial.take()
+            | self.page_partial
     }
 
     pub fn reuse(&mut self, budget: &ImageBudget) -> bool {
@@ -625,7 +635,7 @@ impl Bands {
             )));
         }
         self.budget.check()?;
-        jpeg::decoder(&stream.raw_data(), layout)?;
+        jpeg::decoder(&jpeg::data(stream, layout), layout)?;
         self.layouts.insert(id, layout);
         Ok(true)
     }
