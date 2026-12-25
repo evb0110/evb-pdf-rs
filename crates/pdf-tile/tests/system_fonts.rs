@@ -137,6 +137,27 @@ fn chinese_without_an_embedded_font_comes_from_a_system_font() {
 }
 
 #[test]
+fn a_system_font_draws_only_what_the_bundled_font_lacks() {
+    if !installed(&["liberation", "dejavu"]) {
+        return;
+    }
+    // The last letter alone decides whether the font needs a system font.
+    let bundled = letters(&page(&simple("Arial", "/Lslash/A/Scaron/B"), "(ABCD)"));
+    let mixed = letters(&page(
+        &simple("Arial", "/Lslash/A/Scaron/afii10017"),
+        "(ABCD)",
+    ));
+    for letter in 0..3 {
+        assert!(bundled[letter].contains(&true), "letter {letter}");
+        assert!(
+            bundled[letter] == mixed[letter],
+            "letter {letter} comes from another font"
+        );
+    }
+    assert!(mixed[3].contains(&true), "the Cyrillic letter");
+}
+
+#[test]
 fn latin_text_keeps_the_bundled_font() {
     let latin = page(&simple("Arial", "/A/B/C/D"), "(ABCD)");
     let standard = page(

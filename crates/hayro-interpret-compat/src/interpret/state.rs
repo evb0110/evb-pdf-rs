@@ -97,18 +97,33 @@ impl<'a> State<'a> {
 }
 
 use crate::context::FontCodeTable;
+#[cfg(not(target_family = "wasm"))]
+use crate::font::system::SystemFallback;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
 pub(crate) enum TextStateFont<'a> {
-    Font(Font<'a>, Arc<Mutex<FontCodeTable>>),
+    Font(
+        Font<'a>,
+        Arc<Mutex<FontCodeTable>>,
+        #[cfg(not(target_family = "wasm"))] Option<SystemFallback<'a>>,
+    ),
     Fallback(Font<'a>, Arc<Mutex<FontCodeTable>>),
 }
 
 impl<'a> TextStateFont<'a> {
     pub(crate) fn code_table(&self) -> &Arc<Mutex<FontCodeTable>> {
         match self {
-            Self::Font(_, table) | Self::Fallback(_, table) => table,
+            Self::Font(_, table, ..) | Self::Fallback(_, table) => table,
+        }
+    }
+
+    /// What draws the characters that the font lacks.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn system(&self) -> Option<&SystemFallback<'a>> {
+        match self {
+            Self::Font(.., system) => system.as_ref(),
+            Self::Fallback(..) => None,
         }
     }
 }
@@ -118,7 +133,7 @@ impl<'a> Deref for TextStateFont<'a> {
 
     fn deref(&self) -> &Self::Target {
         match self {
-            TextStateFont::Font(f, _) => f,
+            TextStateFont::Font(f, ..) => f,
             TextStateFont::Fallback(f, _) => f,
         }
     }

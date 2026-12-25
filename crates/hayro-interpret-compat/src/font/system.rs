@@ -1,7 +1,7 @@
 //! System fonts for text whose font is neither in the PDF nor among the bundled ones.
 //!
 //! The bundled fonts draw Western European text only. For a font that is not embedded and names
-//! other characters, the font of the same style that the operating system ships is used instead.
+//! other characters, the font of the same style that the operating system ships draws those characters.
 
 use super::{CharCode, Font, FontData, FontGlyph, FontQuery, GlyphId, StandardFont};
 use hayro_cmap::BfString;
@@ -36,13 +36,9 @@ impl SystemFont {
         (self.data.clone(), self.index)
     }
 
-    /// The glyph of the one character that `text` is.
-    pub(crate) fn glyph(&self, text: &BfString) -> Option<GlyphId> {
-        let BfString::Char(char) = text else {
-            return None;
-        };
+    fn glyph(&self, char: char) -> Option<GlyphId> {
         let font = FontRef::from_index(&self.data, self.index).ok()?;
-        let glyph = font.charmap().map(*char)?.to_u32();
+        let glyph = font.charmap().map(char)?.to_u32();
 
         (glyph != 0).then(|| GlyphId::new(glyph))
     }
@@ -61,8 +57,49 @@ impl std::fmt::Debug for SystemFont {
     }
 }
 
+/// A font of a PDF made with a system font, for the characters that the bundled fonts lack.
+#[derive(Clone, Debug)]
+pub(crate) struct SystemFallback<'a> {
+    pub(crate) font: Font<'a>,
+    pub(crate) system: SystemFont,
+    pub(crate) composite: bool,
+}
+
+impl SystemFallback<'_> {
+    /// The glyph for `code` if `bundled` cannot draw it and the system font can.
+    pub(crate) fn glyph(&self, bundled: &Font<'_>, code: CharCode) -> Option<GlyphId> {
+        let char = lacking(bundled, code, self.composite)?;
+        let glyph = self.system.glyph(char)?;
+
+        Some(match self.font.map_code(code) {
+            // The encoding may use a glyph name that only its Unicode text explains.
+            GlyphId::NOTDEF => glyph,
+            mapped => mapped,
+        })
+    }
+}
+
+/// The character of `code` if `font`, made with a bundled font, cannot draw it.
+fn lacking(font: &Font<'_>, code: CharCode, composite: bool) -> Option<char> {
+    let glyph = font.map_code(code);
+
+    // A composite font counts a character as drawn when its number names any glyph.
+    if !composite && glyph != GlyphId::NOTDEF {
+        return None;
+    }
+
+    match font.glyph(glyph, code) {
+        FontGlyph::Outline(outline) => match outline.as_unicode()? {
+            BfString::Char(char) => (!is_bundled(char)).then_some(char),
+            BfString::String(_) => None,
+        },
+        FontGlyph::Type3(_) => None,
+    }
+}
+
 /// What a font that is not embedded needs from a system font.
 pub(crate) struct Wanted {
+    pub(crate) composite: bool,
     /// Characters that the bundled fonts lack.
     chars: Vec<char>,
     script: Script,
@@ -110,24 +147,9 @@ impl Wanted {
         }
 
         let (last, len) = if composite { (0xFFFF, 2) } else { (0xFF, 1) };
-        let mut chars = BTreeSet::new();
-
-        for value in 0..=last {
-            let code = CharCode { value, len };
-            let glyph = font.map_code(code);
-
-            // A composite font counts a character as drawn when its number names any glyph.
-            if !composite && glyph != GlyphId::NOTDEF {
-                continue;
-            }
-
-            if let FontGlyph::Outline(outline) = font.glyph(glyph, code)
-                && let Some(BfString::Char(char)) = outline.as_unicode()
-                && !is_bundled(char)
-            {
-                chars.insert(char);
-            }
-        }
+        let chars: BTreeSet<char> = (0..=last)
+            .filter_map(|value| lacking(font, CharCode { value, len }, composite))
+            .collect();
 
         if chars.is_empty() {
             return None;
@@ -146,6 +168,7 @@ impl Wanted {
         let step = chars.len().div_ceil(MAX_CHECKED_CHARS);
 
         Some(Self {
+            composite,
             chars: chars.into_iter().step_by(step).collect(),
             script,
         })
