@@ -2,7 +2,7 @@ use crate::decrypt::{preflight_declared_default_crypt_filters, preflight_decrypt
 use crate::pdf_source::{IndirectStreamEnds, SourcePdf};
 use crate::pdf_writer::write_direct_dictionary;
 use crate::types::{
-    domain_error, page_tree_damaged, PageTreeResolver, Result, PDF_REFERENCE_LIMIT,
+    domain_error, find_bytes, page_tree_damaged, PageTreeResolver, Result, PDF_REFERENCE_LIMIT,
 };
 #[cfg(test)]
 use evb_pdf_wasm_support::bounded_io::read_file_bounded;
@@ -770,15 +770,17 @@ pub fn load_pdf_bytes_with_policy_and_password(
         Document::load_mem_with_options(input, options)
     };
     let mut loaded = load(bytes);
-    // lopdf sees no encryption in a direct `/Encrypt` dictionary: it rejects
-    // every password, and without one returns the ciphertext as plaintext.
+    // lopdf reads only one spelling of the encryption. It rejects every
+    // password for the others, or returns the ciphertext as plaintext.
     let unread_encryption = match &loaded {
-        Err(LopdfError::InvalidPassword) => true,
-        Ok(document) => matches!(document.trailer.get(b"Encrypt"), Ok(Object::Dictionary(_))),
-        Err(_) => false,
+        Err(_) => !OBJECT_STREAM_LIMIT_HIT.load(AtomicOrdering::SeqCst),
+        Ok(document) => {
+            matches!(document.trailer.get(b"Encrypt"), Ok(Object::Dictionary(_)))
+                || preflight_declared_default_crypt_filters(document).is_err()
+        }
     };
     let rewritten = unread_encryption
-        .then(|| with_indirect_encrypt_dictionary(bytes))
+        .then(|| with_plain_encryption(bytes))
         .flatten();
     let bytes = match &rewritten {
         Some(rewritten) => {
@@ -1670,24 +1672,32 @@ fn preflight_pdf_structure(bytes: &[u8], policy: PdfLoadPolicy) -> Result<()> {
                         })?,
                         None => lexer.cursor,
                     };
-                    let length = match pending {
-                        Some(StreamLength::Direct(length)) => Some(length),
-                        // An indirect or unusable /Length is resolved as the
-                        // indexed reader resolves it, so every object after
-                        // the body is admitted too.
-                        Some(StreamLength::Recovered(reference)) => {
-                            let length = stream_ends.body_len(reference, data as u64)?;
-                            Some(usize::try_from(length).map_err(|_| {
-                                limit_error("PDF stream body exceeds the addressable input")
-                            })?)
+                    // An indirect or unusable /Length is resolved as the
+                    // indexed reader resolves it, so every object after the
+                    // body is admitted too.
+                    let recovered = match pending {
+                        Some(StreamLength::Direct(length))
+                            if !lexer.skip_stream_body(data, length) =>
+                        {
+                            Some(None)
                         }
-                        None => None,
+                        Some(StreamLength::Recovered(reference)) => Some(reference),
+                        _ => None,
                     };
-                    if let Some(length) = length {
+                    if let Some(reference) = recovered {
+                        let length = stream_ends.body_len(reference, data as u64)?;
+                        let length = usize::try_from(length).map_err(|_| {
+                            limit_error("PDF stream body exceeds the addressable input")
+                        })?;
+                        // A body that ends without `endstream` must not step
+                        // over an object a repair could find in it.
                         if !lexer.skip_stream_body(data, length) {
-                            return Err(limit_error(
-                                "PDF stream body exceeds its declared bounds or is missing endstream",
-                            ));
+                            lexer.cursor = data.saturating_add(length).min(bytes.len());
+                            if find_bytes(&bytes[data..lexer.cursor], b" obj").is_some() {
+                                return Err(limit_error(
+                                    "PDF stream body is missing endstream and holds an object",
+                                ));
+                            }
                         }
                     }
                     previous_integers = [None, None];
@@ -1937,14 +1947,26 @@ pub fn load_pdf_bytes_with_policy(bytes: &[u8], policy: PdfLoadPolicy) -> Result
 }
 
 /// ISO 32000 allows the `/Encrypt` dictionary directly in the trailer (MuPDF
-/// writes it so), but lopdf reads only a reference. Returns `bytes` with an
-/// incremental section that names the same dictionary as an object, or `None`
-/// when the trailer holds no direct one.
-fn with_indirect_encrypt_dictionary(bytes: &[u8]) -> Option<Vec<u8>> {
-    let (trailer, id, previous) = SourcePdf::trailer_for_append(&bytes, bytes.len() as u64).ok()?;
-    let Ok(Object::Dictionary(encrypt)) = trailer.get(b"Encrypt") else {
+/// writes it so) and references inside it. Some files also lack an `/ID`, which
+/// then counts as empty, or have a version 4 dictionary with a short RC4 key.
+/// lopdf reads none of these. Returns `bytes` with an incremental section that
+/// spells the same encryption as lopdf reads it, or `None` when the file does.
+fn with_plain_encryption(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (mut trailer, id, previous, mut changed) =
+        SourcePdf::encryption_for_append(&bytes, bytes.len() as u64).ok()?;
+    let mut encrypt = trailer.get(b"Encrypt").ok()?.as_dict().ok()?.clone();
+    changed |= spell_key_length(&mut encrypt);
+    let has_id = trailer
+        .get(b"ID")
+        .and_then(Object::as_array)
+        .is_ok_and(|ids| ids.first().is_some_and(|id| id.as_str().is_ok()));
+    if !has_id {
+        changed = true;
+        trailer.set("ID", vec![Object::string_literal(""); 2]);
+    }
+    if !changed {
         return None;
-    };
+    }
     let header = bytes.windows(5).position(|window| window == b"%PDF-")?;
 
     let mut section = Dictionary::new();
@@ -1960,13 +1982,49 @@ fn with_indirect_encrypt_dictionary(bytes: &[u8]) -> Option<Vec<u8>> {
     out.push(b'\n');
     let object = out.len() - header;
     out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
-    write_direct_dictionary(&mut out, encrypt).ok()?;
+    write_direct_dictionary(&mut out, &encrypt).ok()?;
     out.extend_from_slice(b"\nendobj\n");
     let table = out.len() - header;
     out.extend_from_slice(format!("xref\n{id} 1\n{object:010} 00000 n \ntrailer\n").as_bytes());
     write_direct_dictionary(&mut out, &section).ok()?;
     out.extend_from_slice(format!("\nstartxref\n{table}\n%%EOF\n").as_bytes());
     Some(out)
+}
+
+/// Version 4 names 128-bit keys, but other readers take the `/Length` of an RC4
+/// key as given. With one such filter for everything, version 2 means the same.
+/// Any other `/Length` is a mistake, as versions 4 and 5 have one length each.
+fn spell_key_length(encrypt: &mut Dictionary) -> bool {
+    let number = |key: &[u8]| encrypt.get(key).and_then(Object::as_i64).ok();
+    let name = |dict: &Dictionary, key: &[u8]| {
+        let name = dict.get(key).and_then(Object::as_name);
+        name.ok().map(<[u8]>::to_vec)
+    };
+    let (Some(version @ 4..=5), Some(length)) = (number(b"V"), number(b"Length")) else {
+        return false;
+    };
+    if length == [128, 256][version as usize - 4] {
+        return false;
+    }
+    let filter =
+        name(encrypt, b"StmF").filter(|filter| name(encrypt, b"StrF").as_ref() == Some(filter));
+    let method = filter.and_then(|filter| {
+        let filters = encrypt.get(b"CF").and_then(Object::as_dict).ok()?;
+        name(filters.get(&filter).and_then(Object::as_dict).ok()?, b"CFM")
+    });
+    if version == 4
+        && method.as_deref() == Some(b"V2")
+        && (40..128).contains(&length)
+        && length % 8 == 0
+    {
+        encrypt.set("V", 2);
+        for key in [b"CF".as_slice(), b"StmF", b"StrF"] {
+            encrypt.remove(key);
+        }
+    } else {
+        encrypt.remove(b"Length");
+    }
+    true
 }
 
 /// Best-effort read of the `/Encrypt` dictionary's `/Filter` name for inputs
@@ -2780,11 +2838,46 @@ mod tests {
     }
 
     #[test]
-    fn preflight_refuses_an_indirect_length_without_an_index() {
-        let mut bytes = b"%PDF-1.7\n1 0 obj << /Length 2 0 R >>\nstream\nab".to_vec();
-        bytes.extend_from_slice(b"\nendstream\nendobj\n2 0 obj 2 endobj\n");
-        assert_corrupt_xref(
-            preflight_pdf_structure(&bytes, policy(bytes.len(), 1_024, 3, 2)).unwrap_err(),
+    fn preflight_measures_an_indirect_length_without_an_index() {
+        // A repair reads a file without startxref; the scan still admits
+        // every object after the body.
+        for end in ["\nendstream\nendobj", "\nendobj"] {
+            let mut bytes = b"%PDF-1.7\n1 0 obj << /Length 2 0 R >>\nstream\n<<ab".to_vec();
+            bytes.extend_from_slice(end.as_bytes());
+            bytes.extend_from_slice(b"\n2 0 obj 2 endobj\n");
+            preflight_pdf_structure(&bytes, policy(bytes.len() + 99, 1_024, 3, 2)).unwrap();
+            bytes.extend_from_slice(b"3 0 obj << /Type /ObjStm /N 999 >> endobj\n");
+            assert_too_large(
+                preflight_pdf_structure(&bytes, policy(bytes.len(), 1_024, 3, 2)).unwrap_err(),
+            );
+        }
+    }
+
+    #[test]
+    fn preflight_admits_a_stream_without_its_end_word() {
+        let pdf = |end: &str, length: &str| {
+            let mut bytes = b"%PDF-1.7\n".to_vec();
+            let mut objects = page_objects();
+            objects.push((
+                4,
+                format!("<< /Length {length} >>\nstream\n0 0 m 9 9 l S\n{end}"),
+            ));
+            objects.push((5, "null".into()));
+            append_revision(&mut bytes, &objects, &[], None, 6);
+            bytes
+        };
+        for (end, length) in [("", "13"), ("", "99999"), ("endstrem", "13"), ("", "5 0 R")] {
+            let bytes = pdf(end, length);
+            preflight_pdf_structure(&bytes, policy(bytes.len(), 1_024, 10, 2)).unwrap();
+            let source =
+                crate::pdf_source::SourcePdf::open(&bytes[..], bytes.len() as u64).unwrap();
+            let len = source.stream_range((4, 0)).unwrap().2;
+            assert!((13..=22).contains(&len), "{end:?} {length}: {len}");
+        }
+        // What a repair could still find in such a body is not stepped over.
+        let bytes = pdf("8 0 obj << /Type /ObjStm /N 999 >>", "13");
+        assert_too_large(
+            preflight_pdf_structure(&bytes, policy(bytes.len(), 1_024, 10, 2)).unwrap_err(),
         );
     }
 

@@ -100,6 +100,8 @@ struct ResourceBudget {
 pub(crate) struct Inflater {
     inflate: Option<Inflate>,
     scratch: Vec<u8>,
+    /// Whether the last stream was read to an end that its writer put there.
+    ended: bool,
 }
 
 impl ResourceBudget {
@@ -232,6 +234,7 @@ pub(crate) fn validate_page_resources(
     images: crate::ImageBudget,
 ) -> Result<PageResources, NativeError> {
     let mut budget = ResourceBudget::new(images);
+    budget.bands.page_partial = page.raw().get::<bool>(PARTIAL_SCAN) == Some(true);
     let streams = page_content_streams(page.raw(), budget.object_limit)?;
     // Page::page_stream concatenates every occurrence, including repeated
     // references. Count them all, even when an early one needs streaming.
@@ -451,7 +454,10 @@ fn measure_page_contents(
 ) -> Result<usize, NativeError> {
     let mut bytes = 0;
     for stream in streams {
+        budget.inflater.ended = true;
         bytes += validate_stream_decompression(stream, limit - bytes, false, budget)?;
+        // What was cut off is lost to every tile. The rest is still drawn.
+        budget.bands.page_partial |= !budget.inflater.ended;
     }
     Ok(bytes)
 }
@@ -884,7 +890,8 @@ fn scan_non_image_stream(
     budget.charge_decoded(decoded_len)
 }
 
-/// Set by the reader on the tiles of a scan that it had to cut short.
+/// Set by the reader on the tiles of a scan that it had to cut short, and on a
+/// page of which it had to leave something out.
 const PARTIAL_SCAN: &[u8] = b"EVBPartial";
 
 /// Whether an image stream of `decoded` bytes ends before the picture's last
@@ -942,7 +949,7 @@ pub(crate) fn misses_rows(
     let mut samples = decoded as u64;
     let expander = filters
         .iter()
-        .find(|(filter, _)| matches!(filter, StreamFilter::Flate | StreamFilter::Lzw));
+        .rfind(|(filter, _)| matches!(filter, StreamFilter::Flate | StreamFilter::Lzw));
     if let Some((_, params)) = expander {
         let param = |key: &[u8], default| params.get::<u32>(key).unwrap_or(default);
         if param(b"Predictor", 1) >= 10 {
@@ -1274,16 +1281,25 @@ fn validate_stream_decompression(
     }
 
     let filters = parse_stream_filters(dict)?;
-    let mut expanding = false;
-    for (filter, params) in &filters {
+    let expands = |filter: StreamFilter| {
+        matches!(
+            filter,
+            StreamFilter::Flate | StreamFilter::Lzw | StreamFilter::RunLength
+        )
+    };
+    let last_expander = filters.iter().rposition(|(filter, _)| expands(*filter));
+    for (index, (filter, params)) in filters.iter().enumerate() {
         match filter {
-            StreamFilter::Flate | StreamFilter::Lzw | StreamFilter::RunLength => {
-                if expanding {
+            // Another expander can only follow plain Flate, whose output is
+            // read here within the same limit.
+            filter if expands(*filter) && Some(index) != last_expander => {
+                if *filter != StreamFilter::Flate
+                    || params.get::<u32>(b"Predictor").unwrap_or(1) > 1
+                {
                     return Err(too_large(
                         "Chained expanding PDF stream filters are not allowed",
                     ));
                 }
-                expanding = true;
             }
             StreamFilter::CcittFax if is_image => check_ccitt_params(dict, params)?,
             _ => {}
@@ -1303,6 +1319,21 @@ fn validate_stream_decompression(
             }
             StreamFilter::Ascii85 => {
                 data = Cow::Owned(decode_ascii85(&data, max_decoded_bytes)?);
+            }
+            StreamFilter::Flate if Some(index) != last_expander => {
+                let mut decoded = Vec::new();
+                let len = inflate(
+                    &data,
+                    max_decoded_bytes,
+                    &mut budget.inflater,
+                    &mut |part| decoded.extend_from_slice(part),
+                )?;
+                if is_image {
+                    budget.charge_image_decoded(len)?;
+                } else {
+                    budget.charge_decoded(len)?;
+                }
+                data = Cow::Owned(decoded);
             }
             StreamFilter::Flate => {
                 return inflate(&data, max_decoded_bytes, &mut budget.inflater, &mut |_| ());
@@ -1394,7 +1425,13 @@ pub(crate) fn inflate(
     each: &mut dyn FnMut(&[u8]),
 ) -> Result<usize, NativeError> {
     let mut input = zlib_body(data).unwrap_or(data);
-    let Inflater { inflate, scratch } = inflater;
+    let Inflater {
+        inflate,
+        scratch,
+        ended,
+    } = inflater;
+    // Some writers flush the compressor and never close it.
+    *ended = data.is_empty() || data.trim_ascii_end().ends_with(&[0, 0, 0xff, 0xff]);
     let inflater = match inflate {
         Some(inflater) => {
             inflater.reset(false);
@@ -1421,7 +1458,10 @@ pub(crate) fn inflate(
         input = input.get(consumed..).unwrap_or_default();
 
         match res {
-            Ok(Status::StreamEnd) => break,
+            Ok(Status::StreamEnd) => {
+                *ended = true;
+                break;
+            }
             Ok(Status::Ok) => {
                 if consumed == 0 && produced == 0 {
                     break;
@@ -1432,7 +1472,10 @@ pub(crate) fn inflate(
                     break;
                 }
             }
-            Err(_) => break,
+            Err(_) => {
+                *ended = false;
+                break;
+            }
         }
     }
 

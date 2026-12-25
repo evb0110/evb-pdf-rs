@@ -462,13 +462,38 @@ impl<S: ByteSource> SourcePdf<S> {
 
     /// The merged trailer, with the object number and `/Prev` offset an
     /// appended revision would use.
-    pub(crate) fn trailer_for_append(bytes: &S, len: u64) -> Result<(Dictionary, u32, u64)> {
+    fn trailer_for_append(bytes: &S, len: u64) -> Result<(Dictionary, u32, u64)> {
         let mut reader = Reader::new(bytes, len)?;
         reader.track_reals = false;
         let index = reader.index()?;
         let free = index.max_number.checked_add(1);
         let free = free.ok_or_else(|| corrupt("PDF has no free object number"))?;
         Ok((index.trailer, free, index.start))
+    }
+
+    /// Like `trailer_for_append`, with `/Encrypt` and `/ID` spelled out in
+    /// place, and whether the file spells them otherwise.
+    pub(crate) fn encryption_for_append(
+        bytes: &S,
+        len: u64,
+    ) -> Result<(Dictionary, u32, u64, bool)> {
+        let mut reader = Reader::new(bytes, len)?;
+        reader.track_reals = false;
+        let index = reader.index()?;
+        let free = index.max_number.checked_add(1);
+        let free = free.ok_or_else(|| corrupt("PDF has no free object number"))?;
+        let mut trailer = index.trailer.clone();
+        let mut followed = 0;
+        let named = matches!(trailer.get(b"Encrypt"), Ok(Object::Reference(_)));
+        let mut loader = Loader::new(&reader, &index);
+        for key in [b"Encrypt".as_slice(), b"ID"] {
+            if let Ok(value) = trailer.get_mut(key) {
+                *value =
+                    loader.in_place(std::mem::replace(value, Object::Null), 0, &mut followed)?;
+            }
+        }
+        // One reference, to the dictionary itself, is what lopdf follows.
+        Ok((trailer, free, index.start, !named || followed > 1))
     }
 
     /// The effective trailer's non-null `/Encrypt` entry, read from the index alone.
@@ -1579,6 +1604,22 @@ pub fn open_append_base_index<'a, S: ByteSource>(
         return Err(corrupt("PDF has bytes before its header"));
     }
     let index = reader.index_at(reader.qpdf_start()?)?;
+    if index.trailer.has(b"Encrypt") {
+        return Err(unlock_encrypted_error());
+    }
+    Ok((reader, index))
+}
+
+/// The index for a report on a file that is not written, such as its
+/// bookmarks. It takes every file whose pages the viewer shows, also one that
+/// `open_append_base_index` refuses because nothing can be appended to it.
+pub fn open_report_index<'a, S: ByteSource>(
+    bytes: &'a S,
+    len: u64,
+) -> Result<(Reader<'a, S>, XrefIndex)> {
+    let mut reader = Reader::new(bytes, len)?;
+    reader.object_headers = ObjectHeaders::Viewer;
+    let index = reader.index()?;
     if index.trailer.has(b"Encrypt") {
         return Err(unlock_encrypted_error());
     }
@@ -2698,6 +2739,12 @@ fn is_parse_error(error: &(dyn Error + 'static)) -> bool {
         .is_some_and(|n| matches!(n.code, NativeErrorCode::InvalidRequest))
 }
 
+fn is_corrupt(error: &(dyn Error + 'static)) -> bool {
+    error
+        .downcast_ref::<NativeError>()
+        .is_some_and(|n| matches!(n.code, NativeErrorCode::CorruptXref))
+}
+
 fn map_parse_at_error(offset: u64, error: ParseFailure) -> Box<dyn Error> {
     match error {
         Crowded => too_many_elements(format!("at offset {offset}")),
@@ -3162,6 +3209,16 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
         Ok((entries, dictionary.clone(), XrefType::CrossReferenceStream))
     }
 
+    /// Whether the header of object `id` is at `offset`.
+    fn names_object(&self, offset: u64, id: ObjectId) -> bool {
+        self.parse_at(offset, |cursor| {
+            let number = u32::try_from(cursor.unsigned_header(false)?).map_err(|_| Invalid)?;
+            let generation = u16::try_from(cursor.unsigned_header(false)?).map_err(|_| Invalid)?;
+            Ok((number, generation) == id && cursor.token()? == b"obj")
+        })
+        .unwrap_or(false)
+    }
+
     /// The object at `offset`, its number, where its stream data starts when
     /// it is a stream, and the reals it spells beyond `f32`.
     fn indirect_object(
@@ -3237,7 +3294,8 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
     /// The data range of a stream starting at `data` (counted from the
     /// header) as absolute file offsets. A declared length must end at
     /// `endstream` before `bound`, where the next object starts; otherwise
-    /// the data ends at the only `endstream` before it, as lopdf recovers it.
+    /// the data ends at the only `endstream` before it, as lopdf recovers it,
+    /// or, when that word is missing, at the only `endobj`.
     fn stream_extent(
         &self,
         data: u64,
@@ -3257,33 +3315,49 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
             return Err(corrupt("PDF stream /Length does not end at endstream"));
         }
         const ENDSTREAM: &[u8] = b"endstream";
+        const ENDOBJ: &[u8] = b"endobj";
+        let ambiguous = || corrupt("PDF stream length is wrong and its end is ambiguous");
         let end = bound.map_or(self.len, |bound| (self.base + bound).min(self.len));
         let mut found = None;
+        let mut object_end = None;
         let mut position = start;
         while position < end {
             let chunk = Self::read(self.bytes, end, position, 1 << 20)?;
             let mut search = 0;
-            while let Some(hit) = find_bytes(&chunk[search..], ENDSTREAM) {
+            while let Some(hit) = find_bytes(&chunk[search..], b"end") {
+                let word = &chunk[search + hit..];
                 let at = position + (search + hit) as u64;
                 search += hit + 1;
+                let ends_object = word.starts_with(ENDOBJ);
+                if !ends_object && !word.starts_with(ENDSTREAM) {
+                    continue;
+                }
                 let around = Self::read(self.bytes, self.len, at.saturating_sub(2), 64)?;
                 let eol = match &around[..2.min(around.len())] {
                     [b'\r', b'\n'] => 2,
                     [_, b'\n' | b'\r'] => 1,
                     _ => continue,
                 };
+                if ends_object {
+                    // Every further stream would be scanned as far, so an
+                    // unterminated one is given up at its second candidate.
+                    let candidate = Some(at.saturating_sub(eol).max(start));
+                    if found.is_none() && object_end.is_some_and(|_| object_end != candidate) {
+                        return Err(ambiguous());
+                    }
+                    object_end = object_end.or(candidate);
+                    continue;
+                }
                 let after = &around[(2 + ENDSTREAM.len()).min(around.len())..];
                 let skipped = after
                     .iter()
                     .take_while(|byte| is_pdf_whitespace(**byte))
                     .count();
-                if at - eol < start || !after[skipped..].starts_with(b"endobj") {
+                if at - eol < start || !after[skipped..].starts_with(ENDOBJ) {
                     continue;
                 }
                 if found.is_some() {
-                    return Err(corrupt(
-                        "PDF stream length is wrong and its end is ambiguous",
-                    ));
+                    return Err(ambiguous());
                 }
                 found = Some(at - eol);
             }
@@ -3292,6 +3366,7 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
             position += chunk.len().saturating_sub(ENDSTREAM.len() - 1).max(1) as u64;
         }
         found
+            .or(object_end)
             .map(|end| (start, end - start))
             .ok_or_else(|| corrupt("PDF stream has no endstream"))
     }
@@ -3508,6 +3583,10 @@ pub(crate) struct Loader<'r, 'a, S: ?Sized> {
     reals: HashMap<ObjectId, RealSpellings>,
     /// The values every object parsed so far holds.
     values: usize,
+    /// Read an object that is where the index says but cannot be parsed as
+    /// null, as other viewers do, and note in `skipped` that this happened.
+    skip_malformed: bool,
+    skipped: bool,
 }
 
 impl<'r, 'a, S: ByteSource + ?Sized> Loader<'r, 'a, S> {
@@ -3523,6 +3602,8 @@ impl<'r, 'a, S: ByteSource + ?Sized> Loader<'r, 'a, S> {
             streams: HashMap::new(),
             reals: HashMap::new(),
             values: 0,
+            skip_malformed: false,
+            skipped: false,
         }
     }
 
@@ -3588,16 +3669,65 @@ impl<'r, 'a, S: ByteSource + ?Sized> Loader<'r, 'a, S> {
         Ok(object)
     }
 
+    /// `object` with the objects that it refers to in place of the references.
+    fn in_place(&mut self, object: Object, depth: usize, followed: &mut usize) -> Result<Object> {
+        const MAX_DEPTH: usize = 16;
+        const MAX_REFERENCES: usize = 64;
+        if depth > MAX_DEPTH || *followed > MAX_REFERENCES {
+            return Err(corrupt(
+                "PDF encryption dictionary refers to too many objects",
+            ));
+        }
+        Ok(match object {
+            Object::Reference(id) => {
+                *followed += 1;
+                let object = self.load(id)?;
+                self.in_place(object, depth + 1, followed)?
+            }
+            Object::Array(mut items) => {
+                for value in &mut items {
+                    let object = std::mem::replace(value, Object::Null);
+                    *value = self.in_place(object, depth + 1, followed)?;
+                }
+                Object::Array(items)
+            }
+            Object::Dictionary(mut dict) => {
+                for (_, value) in dict.iter_mut() {
+                    let object = std::mem::replace(value, Object::Null);
+                    *value = self.in_place(object, depth + 1, followed)?;
+                }
+                Object::Dictionary(dict)
+            }
+            other => other,
+        })
+    }
+
     /// The object at `offset`, a stream as its dictionary with an empty
     /// body, with its reals and, for a stream, its data's range.
     fn direct(&mut self, id: ObjectId, offset: u64) -> Result<DirectObject> {
-        let (_, object, data, reals) = self.reader.indirect_object(offset, Some(id))?;
+        let (_, object, data, reals) = match self.reader.indirect_object(offset, Some(id)) {
+            // An object elsewhere is a fault of the index, which a repair mends.
+            Err(error)
+                if self.skip_malformed
+                    && is_corrupt(error.as_ref())
+                    && self.reader.names_object(offset, id) =>
+            {
+                self.skipped = true;
+                return Ok((Object::Null, RealSpellings::default(), None));
+            }
+            read => read?,
+        };
         let (data, mut dict) = match (data, object) {
             (Some(data), Object::Dictionary(dict)) => (data, dict),
             (_, object) => return Ok((object, reals, None)),
         };
         let declared = match dict.get(b"Length") {
-            Ok(Object::Reference(length)) => self.length(*length)?,
+            Ok(Object::Reference(length)) => match self.length(*length) {
+                Err(error) if self.reader.strict || !is_corrupt(error.as_ref()) => {
+                    return Err(error)
+                }
+                length => length.unwrap_or_default(),
+            },
             Ok(length) => length.as_i64().ok(),
             Err(_) => None,
         }
@@ -3890,6 +4020,8 @@ impl<'r, 'a, S: ByteSource + ?Sized> Loader<'r, 'a, S> {
 pub struct IndirectStreamEnds<'a> {
     bytes: &'a [u8],
     indexed: Option<RevisionHistory<'a>>,
+    /// The file has no cross-references to measure by.
+    unindexed: bool,
 }
 
 struct RevisionHistory<'a> {
@@ -3937,6 +4069,7 @@ impl<'a> IndirectStreamEnds<'a> {
         Self {
             bytes,
             indexed: None,
+            unindexed: false,
         }
     }
 
@@ -4000,9 +4133,31 @@ impl<'a> IndirectStreamEnds<'a> {
     /// whose `/Length` is `length`, if any: its value in the revision that
     /// wrote the body, when the body ends there at `endstream` before the
     /// next object; otherwise, as the indexed reader recovers it, the only
-    /// `endstream` before the next object. A file whose cross-references
-    /// cannot be read, or a body with no single end, is refused.
+    /// `endstream` before the next object. A body with no single end is
+    /// refused. A file whose cross-references cannot be read is one a repair
+    /// scans from its start, stepping over each body to the first
+    /// `endstream`, so its bodies end there.
     pub fn body_len(&mut self, length: Option<ObjectId>, data: u64) -> Result<u64> {
+        if !self.unindexed {
+            match self.indexed() {
+                Err(error) if is_corrupt(error.as_ref()) => self.unindexed = true,
+                Err(error) => return Err(error),
+                Ok(_) => {}
+            }
+        }
+        if self.unindexed {
+            // The scan goes on after the end found, so each byte is searched
+            // a fixed number of times.
+            let body = usize::try_from(data)
+                .ok()
+                .and_then(|data| self.bytes.get(data..))
+                .unwrap_or_default();
+            let object = find_bytes(body, b"endobj");
+            return find_bytes(&body[..object.unwrap_or(body.len())], b"endstream")
+                .or(object)
+                .map(|len| len as u64)
+                .ok_or_else(|| corrupt("PDF stream has no endstream"));
+        }
         let indexed = self.indexed()?;
         let data = data
             .checked_sub(indexed.reader.base)
@@ -5091,7 +5246,7 @@ mod tests {
     }
 
     #[test]
-    fn object_stream_lengths_held_in_a_chain_of_streams_stop_at_their_nesting_ceiling() {
+    fn object_stream_lengths_held_in_a_chain_of_streams_are_followed_to_a_ceiling() {
         // Stream k keeps its /Length in stream k + 1; the last one is direct.
         let chain = |streams: usize| {
             object_stream_pdf(streams, 2, &[(0, 0)], move |stream| {
@@ -5101,12 +5256,11 @@ mod tests {
         let shallow = chain(MAX_OBJECT_STREAM_NESTING);
         let source = SourcePdf::open(&shallow[..], shallow.len() as u64).unwrap();
         assert_eq!(member_value(&source.document, 0, 0), 1_000);
-        let deep = chain(MAX_OBJECT_STREAM_NESTING + 2);
-        let error = SourcePdf::open(&deep[..], deep.len() as u64).err().unwrap();
-        assert_eq!(
-            error.downcast_ref::<NativeError>().unwrap().code,
-            NativeErrorCode::CorruptXref
-        );
+        // At the ceiling the declared length is given up. The end of the data
+        // is then found as for any other wrong length.
+        let deep = chain(200);
+        let source = SourcePdf::open(&deep[..], deep.len() as u64).unwrap();
+        assert_eq!(member_value(&source.document, 0, 0), 1_000);
     }
 
     #[test]

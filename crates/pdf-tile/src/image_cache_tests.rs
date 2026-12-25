@@ -1113,7 +1113,10 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
     let exceeded = SinglePageSlice::open(pdf(16001, "")).unwrap_err();
     assert!(exceeded.message.contains("10000x16001 (160010000 px)"));
     assert!(exceeded.message.contains("160000000 px ceiling"));
-    assert!(SinglePageSlice::open(pdf(15999, "")).is_err());
+    // A frame that announces more rows than the dictionary shows those of the
+    // dictionary.
+    assert!(fit(pdf(15999, "")).chunks_exact(4).take(100 * 78).all(red));
+    assert!(fit(pdf(15999, "")).chunks_exact(4).skip(100 * 82).all(blue));
     let masked = SinglePageSlice::open(pdf(16000, "/Mask [0 0 0 0 0 0]")).unwrap_err();
     assert!(masked.message.contains("64000000 px ceiling"));
 }

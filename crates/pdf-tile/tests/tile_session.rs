@@ -1032,10 +1032,17 @@ fn decompression_and_resource_work_caps_reject_bombs_before_decode() {
         assert_eq!(err.code, NativeErrorCode::TooLarge);
     }
 
-    // 6. Chained expanding filters [/FlateDecode /FlateDecode] rejected
-    {
+    // 6. Chained expanding filters: a bomb behind plain Flate, and one behind
+    // a filter whose output is not read here
+    let bomb = build_deflate_zero_bomb(17 * 1024 * 1024);
+    let packed_bomb = compressed_rows(bomb.len(), bomb.len(), |_, row| row.copy_from_slice(&bomb));
+    for (filters, data) in [
+        ("[/FlateDecode /FlateDecode]", packed_bomb.as_slice()),
+        ("[/LZWDecode /FlateDecode]", b"abc"),
+        ("[/RunLengthDecode /FlateDecode]", b"abc"),
+    ] {
         let mut b = MiniPdfBuilder::new();
-        let c_id = b.add_obj(stream_obj("/Filter [/FlateDecode /FlateDecode]", b"abc"));
+        let c_id = b.add_obj(stream_obj(&format!("/Filter {filters}"), data));
         let p_id = b.add_obj(format!(
             "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents {c_id} 0 R >>"
         ));
@@ -3207,5 +3214,128 @@ fn a_job_refuses_a_page_without_its_unreadable_picture() {
             !job_accepts(codec_page(64, &dict, &[0x55; 500], b"")),
             "{filter}"
         );
+    }
+}
+
+fn job_tile(pdf: Vec<u8>, size: u32) -> Rendered {
+    let mut page =
+        SinglePageSlice::open_with_image_budget(pdf, evb_pdf_tile::ImageBudget::for_job()).unwrap();
+    page.render_tile(
+        size,
+        size,
+        TileBackground::OpaqueWhite,
+        [1., 0., 0., -1., 0., f64::from(size)],
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_page_of_instructions_in_two_expanding_filters_is_drawn() {
+    // Run-length data: ten literal bytes at a time.
+    let mut packed = Vec::new();
+    for part in b"1 0 0 rg 0 0 100 100 re f ".chunks(10) {
+        packed.push(part.len() as u8 - 1);
+        packed.extend_from_slice(part);
+    }
+    packed.push(128);
+    let flate = |data: &[u8]| {
+        let data = data.to_vec();
+        compressed_rows(data.len(), data.len(), move |_, row| {
+            row.copy_from_slice(&data)
+        })
+    };
+    let once = flate(&packed);
+    for (filters, data) in [
+        ("[/FlateDecode /RunLengthDecode]", once.clone()),
+        ("[/FlateDecode /FlateDecode /RunLengthDecode]", flate(&once)),
+    ] {
+        let mut b = MiniPdfBuilder::new();
+        let content = b.add_obj(stream_obj(&format!("/Filter {filters}"), &data));
+        let pdf = finish_drawing(b, &format!("{content} 0 R"), "");
+        let rgba = job_tile(pdf, 100).complete().unwrap();
+        assert_eq!(pixel_at(&rgba, 100, 50, 50), [255, 0, 0, 255], "{filters}");
+    }
+}
+
+#[test]
+fn a_page_whose_instructions_break_off_is_partial() {
+    let mut text = b"1 0 0 rg 0 0 100 100 re f\n".to_vec();
+    for step in 0..4000 {
+        text.extend_from_slice(format!("0 0 1 rg {} 0 .1 .1 re f\n", step % 97).as_bytes());
+    }
+    let whole = compressed_rows(text.len(), text.len(), |_, row| row.copy_from_slice(&text));
+    // A writer that flushed its compressor and never closed it.
+    let start = &text[..26];
+    let mut flushed = vec![0x78, 0x9c, 0, 26, 0, 229, 255];
+    flushed.extend_from_slice(start);
+    flushed.extend_from_slice(&[0, 0, 0, 0xff, 0xff]);
+    let half = whole[..whole.len() / 2].to_vec();
+    for (name, data, partial) in [
+        ("whole", whole, false),
+        ("without a last block", flushed, false),
+        ("empty", Vec::new(), false),
+        ("cut off", half, true),
+    ] {
+        let mut b = MiniPdfBuilder::new();
+        let empty = data.is_empty();
+        let content = b.add_obj(stream_obj("/Filter /FlateDecode", &data));
+        let tile = job_tile(finish_drawing(b, &format!("{content} 0 R"), ""), 100);
+        assert_eq!(tile.clone().complete().is_err(), partial, "{name}");
+        let (rgba, says) = tile.shown();
+        assert_eq!(says, partial, "{name}");
+        // What could be read is there.
+        let want = if empty { [255; 4] } else { [255, 0, 0, 255] };
+        assert_eq!(pixel_at(&rgba, 100, 50, 50), want, "{name}");
+    }
+}
+
+#[test]
+fn a_page_that_the_reader_marked_is_partial() {
+    let mut b = MiniPdfBuilder::new();
+    b.add_obj(stream_obj("", b"1 0 0 rg 0 0 100 100 re f"));
+    b.add_obj(
+        "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 100 100] /Contents 1 0 R /EVBPartial true >>",
+    );
+    b.add_obj("<< /Type /Pages /Kids [2 0 R] /Count 1 >>");
+    let catalog = b.add_obj("<< /Type /Catalog /Pages 3 0 R >>");
+    let (rgba, partial) = job_tile(b.finish(catalog), 100).shown();
+    assert!(partial);
+    assert_eq!(pixel_at(&rgba, 100, 50, 50), [255, 0, 0, 255]);
+}
+
+#[test]
+fn a_job_draws_a_flate_scan_larger_than_one_decoded_picture() {
+    let (w, h) = (9000, 9000);
+    let dict = format!(
+        "/Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"
+    );
+    let scan = |rows: usize| direct_scan(&dict, &flate_plane(w * rows, 53), SCAN_DRAW);
+    let rgba = job_tile(scan(h), 100).complete().unwrap();
+    assert_eq!(pixel_at(&rgba, 100, 50, 99), [53, 53, 53, 255]);
+    // One that lacks rows must not get into a file.
+    assert!(job_tile(scan(h / 2), 100).complete().is_err());
+}
+
+#[test]
+fn multiply_in_a_plain_group_sees_the_page_below() {
+    for (group, want) in [
+        ("/S /Transparency", [0, 0, 0, 255]),
+        ("/S /Transparency /I false /K false", [0, 0, 0, 255]),
+        // An isolated group starts from nothing, so its yellow covers the blue.
+        ("/S /Transparency /I true", [255, 255, 0, 255]),
+    ] {
+        let mut b = MiniPdfBuilder::new();
+        let form = b.add_obj(stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << {group} >> \
+                 /Resources << /ExtGState << /M << /BM /Multiply >> >> >>"
+            ),
+            b"/M gs 1 1 0 rg 0 0 100 100 re f",
+        ));
+        let content = b.add_obj(stream_obj("", b"0 0 1 rg 0 0 100 100 re f /G Do"));
+        let resources = format!("/XObject << /G {form} 0 R >>");
+        let pdf = finish_drawing(b, &format!("{content} 0 R"), &resources);
+        let rgba = job_tile(pdf, 100).complete().unwrap();
+        assert_eq!(pixel_at(&rgba, 100, 50, 50), want, "{group}");
     }
 }

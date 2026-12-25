@@ -126,6 +126,10 @@ const STRIPPED_NON_PAINT_KEYS: &[&[u8]] = &[
     b"PTData",
 ];
 
+/// Tells the renderer that the page lacks something. The page dictionary of a
+/// slice holds known keys only, so a file cannot set it.
+const PARTIAL_PAGE: &str = "EVBPartial";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VisitKind {
     General,
@@ -202,12 +206,17 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
         output.set(None);
     }
     let mut candidate = None;
-    let (catalog_dict, page_dict, admitted, alias_map, forbidden_ids, parts) = {
+    // Whether something the page needs is unreadable and left out of the slice.
+    let mut partial = false;
+    let (catalog_dict, mut page_dict, admitted, alias_map, forbidden_ids, parts) = {
         let page_tree = indexes.page_tree_cache();
         let (reader, index, object_streams) = indexes.reader(source, len, ObjectHeaders::Viewer)?;
         let mut target = TargetedLoader::sharing_object_streams(&reader, index, object_streams);
         let (verified_page_id, raw_ancestors) =
             target.load_verified_viewer_page_branch(page_number, &page_tree)?;
+        // The page itself is sound. One unreadable font or picture of it is no
+        // reason to show nothing.
+        target.loader.skip_malformed = true;
 
         let mut alias_map: HashMap<ObjectId, Option<ObjectId>> = HashMap::new();
         let mut forbidden_ids: HashSet<ObjectId> = HashSet::new();
@@ -252,6 +261,13 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
             &mut page_dict,
             Some(&resolved_ancestors),
         )?;
+        if page_dict
+            .get_deref(b"Resources", &target.document)
+            .is_ok_and(|value| !matches!(value, Object::Dictionary(_) | Object::Null))
+        {
+            page_dict.remove(b"Resources");
+            partial = true;
+        }
 
         // Copy only direct non-inheritable paint-relevant page keys (never
         // clone the full page dictionary, which may carry a large inline /Annots).
@@ -282,8 +298,13 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
         }
 
         options.select(&mut target, resolved_page_id, page_number, &mut page_dict)?;
-        let streams =
-            validate_page_contents(&mut target, &mut page_dict, &mut alias_map, &forbidden_ids)?;
+        let streams = validate_page_contents(
+            &mut target,
+            &mut page_dict,
+            &mut alias_map,
+            &forbidden_ids,
+            &mut partial,
+        )?;
         // A single-annotation slice has no page content and edits may
         // introduce new references. Selected appearances that inherit page
         // resources are scanned with the page content.
@@ -315,7 +336,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
         let mut admitted_set: HashSet<ObjectId> = HashSet::new();
         let mut admitted_stream_bytes: u64 = 0;
 
-        while let Some((raw_id, kind)) = pending.pop() {
+        while let Some((raw_id, mut kind)) = pending.pop() {
             if forbidden_ids.contains(&raw_id) {
                 continue;
             }
@@ -341,7 +362,9 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
                         Some(Object::Dictionary(_))
                     ) =>
                 {
-                    return Err(corrupt("PDF /Resources must be a dictionary"));
+                    // The form or font draws what it can without them.
+                    kind = VisitKind::General;
+                    partial = true;
                 }
                 VisitKind::OcConfig
                     if !matches!(
@@ -410,6 +433,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
             }
         }
 
+        partial |= target.loader.skipped;
         (
             catalog_dict,
             page_dict,
@@ -419,6 +443,10 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
             target.into_parts(),
         )
     };
+
+    if partial {
+        page_dict.set(PARTIAL_PAGE, true);
+    }
 
     let mut source_objects = parts.document.objects;
     let source_streams = parts.streams;
@@ -824,19 +852,17 @@ fn preload_inherited_page_keys<S: ByteSource + ?Sized>(
         };
         match value {
             Object::Null => continue,
-            Object::Dictionary(_) => break,
             Object::Reference(id) => {
                 let Some(terminal) = resolve_alias_strict(target, id, alias_map, forbidden_ids)?
                 else {
                     continue;
                 };
                 match target.document.objects.get(&terminal) {
-                    Some(Object::Dictionary(_)) => break,
                     Some(Object::Null) | None => continue,
-                    Some(_) => return Err(corrupt("PDF page /Resources must be a dictionary")),
+                    Some(_) => break,
                 }
             }
-            _ => return Err(corrupt("PDF page /Resources must be a dictionary")),
+            _ => break,
         }
     }
     Ok(())
@@ -1101,54 +1127,69 @@ fn validate_page_contents<S: ByteSource + ?Sized>(
     page_dict: &mut Dictionary,
     alias_map: &mut HashMap<ObjectId, Option<ObjectId>>,
     forbidden_ids: &HashSet<ObjectId>,
+    partial: &mut bool,
 ) -> Result<Vec<ObjectId>> {
-    let Some(contents_value) = page_dict.get(b"Contents").ok().cloned() else {
-        return Ok(Vec::new());
+    // A null part draws nothing. One that the index does not list may still be
+    // in the file, where a repair finds it.
+    let mut resolve = |target: &mut TargetedLoader<'_, '_, S>, id: ObjectId| {
+        let terminal = resolve_alias_strict(target, id, alias_map, forbidden_ids)?;
+        if terminal.is_none() && target.loader.index.entry(id.0).is_none() {
+            return Err(corrupt("PDF page /Contents reference is missing"));
+        }
+        Ok(terminal)
     };
-    let resolved = match contents_value {
-        Object::Null => {
+    let resolved = match page_dict.get(b"Contents").ok().cloned() {
+        None => return Ok(Vec::new()),
+        Some(Object::Reference(id)) => match resolve(target, id)? {
+            None => Object::Null,
+            Some(terminal) => match target.document.objects.get(&terminal) {
+                Some(Object::Stream(_)) => return Ok(vec![terminal]),
+                other => other.cloned().unwrap_or(Object::Null),
+            },
+        },
+        Some(other) => other,
+    };
+
+    let items = match resolved {
+        Object::Array(items) => items,
+        other => {
+            *partial |= !matches!(other, Object::Null);
             page_dict.remove(b"Contents");
             return Ok(Vec::new());
         }
-        Object::Reference(id) => {
-            let terminal = resolve_alias_strict(target, id, alias_map, forbidden_ids)?
-                .ok_or_else(|| corrupt("PDF page /Contents reference is missing or null"))?;
-            match target.document.objects.get(&terminal) {
-                Some(Object::Stream(_)) => return Ok(vec![terminal]),
-                other => other.cloned(),
-            }
-        }
-        other => Some(other),
     };
-
-    match resolved {
-        Some(Object::Array(items)) => {
-            let mut streams = Vec::new();
-            let collect = items.len() <= MAX_SCAN_STREAMS;
-            for item in items {
-                let Object::Reference(item_id) = item else {
-                    return Err(corrupt(
-                        "PDF page /Contents array entry must be a stream reference",
-                    ));
-                };
-                let terminal = resolve_alias_strict(target, item_id, alias_map, forbidden_ids)?
-                    .ok_or_else(|| corrupt("PDF page /Contents stream is missing or null"))?;
-                if !matches!(
-                    target.document.objects.get(&terminal),
-                    Some(Object::Stream(_))
-                ) {
-                    return Err(corrupt("PDF page /Contents entry is not a readable stream"));
-                }
-                if collect {
-                    streams.push(terminal);
-                }
+    let count = items.len();
+    let mut kept = Vec::with_capacity(count);
+    let mut streams = Vec::new();
+    for item in items {
+        let terminal = match item {
+            Object::Reference(id) => resolve(target, id)?,
+            Object::Null => None,
+            _ => {
+                *partial = true;
+                None
             }
-            Ok(streams)
+        };
+        let Some(terminal) = terminal else {
+            continue;
+        };
+        if matches!(
+            target.document.objects.get(&terminal),
+            Some(Object::Stream(_))
+        ) {
+            kept.push(item);
+            streams.push(terminal);
+        } else {
+            *partial = true;
         }
-        _ => Err(corrupt(
-            "PDF page /Contents must be a stream or array of streams",
-        )),
     }
+    if kept.len() != count {
+        page_dict.set("Contents", kept);
+    }
+    if count > MAX_SCAN_STREAMS {
+        streams.clear();
+    }
+    Ok(streams)
 }
 
 fn build_sanitized_catalog<S: ByteSource + ?Sized>(
@@ -1190,21 +1231,17 @@ fn build_sanitized_catalog<S: ByteSource + ?Sized>(
                 }
                 other => Some(other),
             };
-            match resolved_kind {
-                None | Some(Object::Null) => {}
-                Some(Object::Array(_)) => {
-                    let mut entry = intents_obj;
-                    sanitize_and_collect_object(
-                        &mut entry,
-                        VisitKind::General,
-                        forbidden_ids,
-                        pending,
-                    )?;
-                    catalog.set("OutputIntents", entry);
-                }
-                Some(_) => {
-                    return Err(corrupt("PDF catalog /OutputIntents must be an array"));
-                }
+            // A print shop's color target, not something to draw. One of the
+            // wrong kind is left out.
+            if let Some(Object::Array(_)) = resolved_kind {
+                let mut entry = intents_obj;
+                sanitize_and_collect_object(
+                    &mut entry,
+                    VisitKind::General,
+                    forbidden_ids,
+                    pending,
+                )?;
+                catalog.set("OutputIntents", entry);
             }
         }
     }
@@ -1645,3 +1682,7 @@ fn rewrite_dict_references<'a>(
 #[cfg(all(test, not(any(target_family = "wasm", target_os = "android"))))]
 #[path = "viewer_file_scan_tests.rs"]
 mod file_scan_tests;
+
+#[cfg(test)]
+#[path = "viewer_partial_tests.rs"]
+mod partial_tests;
