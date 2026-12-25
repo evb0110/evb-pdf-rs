@@ -354,7 +354,15 @@ impl SinglePageSlice {
         background: TileBackground,
         pdf_to_target: [f64; 6],
     ) -> Result<Vec<u8>, NativeError> {
-        match self.render_at_once(scratch, width, height, background, pdf_to_target)? {
+        let blends = |page: &Self| page.pdf.with_dependent(|_, cache| cache.blends.get());
+        let blended = blends(self);
+        let mut pixels = self.render_at_once(scratch, width, height, background, pdf_to_target)?;
+        if pixels.is_none() && !blended && blends(self) {
+            // The first blend came after an early part was painted. Now that it
+            // is known, the scenes stay whole, and the tile may well fit.
+            pixels = self.render_at_once(scratch, width, height, background, pdf_to_target)?;
+        }
+        match pixels {
             Some(pixels) => Ok(pixels),
             None => self.render_halves(scratch, width, height, background, pdf_to_target),
         }
