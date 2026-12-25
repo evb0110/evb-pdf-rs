@@ -979,12 +979,11 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                             (state.text_matrix, 0.0)
                         };
                         let middle = 0.25 * state.font_size;
-                        if state.font.as_ref().is_some_and(|font| font.is_vertical()) {
-                            self.note_lost_text(&state, matrix, 0.0, down - middle)?;
-                        } else {
-                            let x = middle * state.text_h_scale;
-                            self.note_lost_text(&state, matrix, x, down)?;
-                        }
+                        let (x, y) = match &state.font {
+                            Some(font) if font.is_vertical() => (0.0, down - middle),
+                            _ => (middle * state.text_h_scale, down),
+                        };
+                        self.note_lost_text(&state, matrix, x, y)?;
                     }
                 }
                 outcome => outcome?,
@@ -1101,6 +1100,8 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
     }
 
     /// Tells the links that text is missing at a point of the text space.
+    // One copy: the web modules are close to their size limit.
+    #[inline(never)]
     fn note_lost_text(
         &mut self,
         state: &TextState,
