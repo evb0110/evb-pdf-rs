@@ -28,7 +28,7 @@ use vello_cpu::color::palette::css::TRANSPARENT;
 use vello_cpu::peniko::{Compose, Fill, Mix};
 use vello_cpu::{peniko, Mask, Pixmap, RenderContext, Resources, TargetInit};
 
-mod ccitt_fast;
+pub(crate) mod ccitt_fast;
 mod clip;
 mod direct;
 mod glyph;

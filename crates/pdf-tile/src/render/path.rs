@@ -14,7 +14,10 @@ impl Renderer<'_> {
         let mut line_width = stroke_props.line_width.max(0.01 / min_factor);
         let transformed_width = line_width * min_factor;
 
-        if transformed_width < threshold && !self.inside_pattern {
+        // The lines of a pattern keep their own width, or a dense hatch turns
+        // solid. Zero is not a width: it asks for the thinnest line there is.
+        if transformed_width < threshold && (!self.inside_pattern || stroke_props.line_width == 0.0)
+        {
             line_width /= transformed_width;
             line_width *= threshold;
         }

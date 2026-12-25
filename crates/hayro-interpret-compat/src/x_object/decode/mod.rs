@@ -103,11 +103,17 @@ fn decode_context<'a>(
         .or(dict_bpc)
         .unwrap_or(fallback_bpc);
 
-    let decode_arr = dict
+    let mut decode_arr = color_space.default_decode_arr(bits_per_component as f32);
+    let given = dict
         .get::<Array<'_>>(D)
-        .or_else(|| dict.get::<Array<'_>>(DECODE))
-        .map(|a| a.iter::<(f32, f32)>().collect::<SmallVec<_>>())
-        .unwrap_or(color_space.default_decode_arr(bits_per_component as f32));
+        .or_else(|| dict.get::<Array<'_>>(DECODE));
+    // An array that lacks a component is no reason to lose the picture.
+    for (range, given) in decode_arr
+        .iter_mut()
+        .zip(given.iter().flat_map(|array| array.iter::<(f32, f32)>()))
+    {
+        *range = given;
+    }
 
     Some(DecodeContext {
         decoded,
