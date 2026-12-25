@@ -3,8 +3,8 @@
 //! `fixtures/boxes.ttf` draws every character as one box: U+65E5 at 100..900 by
 //! 0..800, U+3001 at 100..300 by 0..200 and, in vertical text, at 600..800 by
 //! 600..800, U+0411 at 100..500 by 0..700, `A` at 200..300 by 0..700, and the hyphen at
-//! 100..300 by 300..400. It has U+30FC without a shape for vertical text, and no
-//! soft hyphen.
+//! 100..300 by 300..400, the bullet at 100..300 by 200..400, and U+25AA at 100..300
+//! by 100..300. It has U+30FC without a shape for vertical text, and no soft hyphen.
 
 use evb_pdf_tile::{
     set_system_fonts, CjkCollection, SinglePageSlice, SystemFont, SystemFontQuery, TileBackground,
@@ -201,8 +201,101 @@ fn a_code_without_a_glyph_is_no_lost_text() {
     assert!(lacks(unused, "81"));
     assert!(!lacks("<</Type/Font/Subtype/Type1/BaseFont/Symbol>>", "80"));
     // The codes of a TrueType Symbol are not all known.
-    let symbol = "<</Type/Font/Subtype/TrueType/BaseFont/Symbol/Encoding/WinAnsiEncoding>>";
+    let symbol = "<</Type/Font/Subtype/TrueType/BaseFont/Symbol>>";
     assert!(lacks(symbol, "81"));
+    // This font has a name like Symbol, but it has letters.
+    assert!(lacks(
+        "<</Type/Font/Subtype/Type1/BaseFont/ItcSymbol-Book>>",
+        "80"
+    ));
+}
+
+const BULLET: Option<[u32; 4]> = Some([25, 70, 35, 80]);
+const SQUARE: Option<[u32; 4]> = Some([25, 65, 35, 75]);
+
+/// Draws one code of a TrueType font with 600 units for each code.
+fn code(name: &str, more: &str, code: u32) -> Drawn {
+    let widths = "600 ".repeat(256);
+    let font = format!(
+        "<</Type/Font/Subtype/TrueType/BaseFont/{name}/FirstChar 0/LastChar 255\
+         /Widths[{widths}]{more}>>"
+    );
+    let content = format!("BT /F 50 Tf 20 60 Td <{code:02X}> Tj ET");
+    draw(page(&font, &[], &content))
+}
+
+#[test]
+fn a_free_code_of_windows_text_is_a_bullet() {
+    let windows = "/Encoding/WinAnsiEncoding";
+    for free in [0x7F, 0x81, 0x8D, 0x8F, 0x90, 0x9D] {
+        let drawn = code("Symbol", windows, free);
+        assert_eq!(drawn.ink, BULLET, "{free:x}");
+        assert!(!drawn.lacks_text);
+    }
+    let based = "/Encoding<</BaseEncoding/WinAnsiEncoding/Differences[127/.notdef/odd]>>";
+    let unused = code("Symbol", based, 0x7F);
+    assert!(unused.ink.is_none() && !unused.lacks_text);
+    assert_eq!(code("Symbol", based, 0x81).ink, BULLET);
+    // Without that encoding, or in a font with its own, nobody knows the sign.
+    let symbolic = "/Encoding/WinAnsiEncoding\
+                    /FontDescriptor<</Type/FontDescriptor/FontName/Symbol/Flags 4>>";
+    for more in ["", "/Encoding/MacRomanEncoding", symbolic] {
+        let drawn = code("Symbol", more, 0x7F);
+        assert!(drawn.ink.is_none() && drawn.lacks_text, "{more}");
+    }
+}
+
+#[test]
+fn a_font_of_signs_never_shows_the_letters_of_its_codes() {
+    let windows = "/Encoding/WinAnsiEncoding";
+    for name in ["Wingdings", "Wingdings-Regular", "ABCDEF+Wingdings,Bold"] {
+        for more in ["", windows] {
+            let drawn = code(name, more, 0xA7);
+            assert_eq!(drawn.ink, SQUARE, "{name} {more}");
+            assert!(!drawn.lacks_text);
+        }
+    }
+    let blank = code("Wingdings", "", 0x20);
+    assert!(blank.ink.is_none() && !blank.lacks_text);
+    for (name, more, unknown) in [
+        // No installed font has the sign.
+        ("Wingdings", "", 0x6C),
+        // Published tables differ.
+        ("Wingdings", "", 0x77),
+        ("Wingdings", "/Encoding/MacRomanEncoding", 0xA7),
+        ("Wingdings", "/Encoding<</Differences[167/section]>>", 0xA7),
+        ("Wingdings2", "", 0xA7),
+        ("Webdings", windows, 0x61),
+    ] {
+        let drawn = code(name, more, unknown);
+        assert!(
+            drawn.ink.is_none() && drawn.lacks_text,
+            "{name} {unknown:x}"
+        );
+    }
+}
+
+#[test]
+fn the_table_of_signs_has_each_sign_at_its_code() {
+    for (sign, character) in [
+        (0x21, '\u{1F589}'),
+        (0x4A, '☺'),
+        (0x6C, '⚫'),
+        (0x6E, '◼'),
+        (0x76, '❖'),
+        (0x9F, '•'),
+        (0xAB, '★'),
+        (0xD8, '\u{2B9A}'),
+        (0xE0, '\u{1F86A}'),
+        (0xFC, '✓'),
+        (0xFE, '\u{1F5F9}'),
+    ] {
+        let name = format!("TableTest+Wingdings,{sign:x}");
+        code(&name, "", sign);
+        let asked = asked(&name);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].character, character, "{sign:x}");
+    }
 }
 
 #[test]
