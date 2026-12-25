@@ -355,8 +355,7 @@ impl LinkTextIntersector {
         self.last_char = None;
         // One gap between words may be seen as a space, an omitted glyph and a
         // distance.
-        if !self.previous_hits.is_empty()
-            && !(ch == " " && self.separator.ends_with(' '))
+        if !(self.previous_hits.is_empty() || ch == " " && self.separator.ends_with(' '))
             && self.separator.len() + ch.len() <= MAX_EXTRA_CHARS_BYTES
         {
             self.separator.push_str(ch);
