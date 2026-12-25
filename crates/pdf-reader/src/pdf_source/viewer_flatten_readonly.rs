@@ -6,7 +6,7 @@
 //! without pulling in EVB's FreeText/markup synthesis (`print_layout`,
 //! `harfrust`, `subsetter`, or bundled annotation fonts).
 use crate::page_geometry::{
-    number_object, object_to_f64, read_normalized_rect, resolve_page_rotation, resolve_page_view,
+    object_to_f64, read_normalized_rect, resolve_page_rotation, resolve_page_view,
 };
 use crate::types::{
     annotation_print_flags, PdfObjectSource, PdfRect, Result, ANNOTATION_FLAG_HIDDEN,
@@ -223,15 +223,10 @@ fn valid_blend_mode(document: &Document, object: &Object) -> Option<Object> {
     valid.then_some(value)
 }
 
+/// The annotation's own opacity is not applied: it is for making an appearance
+/// anew, and the one there is has its opacity inside (ISO 32000-1 Table 170).
 fn annotation_graphics_state(document: &Document, annotation: &Dictionary) -> Option<Dictionary> {
     let mut state = Dictionary::new();
-    if let Ok(opacity) = annotation.get(b"CA") {
-        let opacity = object_to_f64(document.dereference(opacity).ok()?.1)
-            .ok()
-            .filter(|value| (0.0..=1.0).contains(value))?;
-        state.set("ca", number_object(opacity));
-        state.set("CA", number_object(opacity));
-    }
     if let Ok(blend_mode) = annotation.get(b"BM") {
         let value = valid_blend_mode(document, blend_mode)?;
         state.set("BM", value);

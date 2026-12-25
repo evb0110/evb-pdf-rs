@@ -883,8 +883,14 @@ fn readonly_slice_flattens_ap_n_widget_states_opacity_and_norotate() {
         .unwrap();
     assert!(
         !ext_gstate.is_empty(),
-        "expected ExtGState for /CA 0.5 and /BM /Multiply"
+        "expected ExtGState for /BM /Multiply"
     );
+    for (_, state) in ext_gstate {
+        let state = sliced_doc.dereference(state).unwrap().1.as_dict().unwrap();
+        assert_eq!(state.get(b"BM").unwrap().as_name().unwrap(), b"Multiply");
+        // The appearance has its opacity inside.
+        assert!(!state.has(b"ca") && !state.has(b"CA"));
+    }
     let content = sliced_doc.get_page_content(sliced_page_id);
     let content_str = String::from_utf8_lossy(&content);
     assert!(content_str.contains("Do"), "expected Do paint commands");
@@ -1148,4 +1154,190 @@ fn a_direct_encrypt_dictionary_opens_with_either_password_only() {
     let restricted = direct_encrypt_dictionary_pdf("");
     let opened = decrypt_source_to_vec(restricted.as_slice(), restricted.len() as u64, None);
     assert!(opened.unwrap().is_some());
+}
+
+/// A document of `pages` empty pages with these entries in its catalog.
+fn paged_document(
+    pages: usize,
+    add: impl FnOnce(&mut Document, &mut lopdf::Dictionary),
+) -> Vec<u8> {
+    let mut doc = Document::with_version("1.7");
+    let tree = doc.new_object_id();
+    let kids: Vec<Object> = (0..pages)
+        .map(|_| {
+            doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => tree,
+                "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            })
+            .into()
+        })
+        .collect();
+    doc.objects.insert(
+        tree,
+        dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => pages as i64 }.into(),
+    );
+    let mut catalog = dictionary! { "Type" => "Catalog", "Pages" => tree };
+    add(&mut doc, &mut catalog);
+    let catalog = doc.add_object(catalog);
+    doc.trailer.set("Root", catalog);
+    save_doc(&mut doc)
+}
+
+fn read_outline(bytes: &[u8]) -> Value {
+    let mut session = ViewerSourceSession::persistent(bytes, bytes.len() as u64).unwrap();
+    serde_json::from_slice(&session.read_viewer_data(br#"{"kind":"outline"}"#).unwrap()).unwrap()
+}
+
+#[test]
+fn a_bookmark_that_gives_its_page_by_number_leads_there() {
+    let bytes = paged_document(3, |doc, catalog| {
+        let outlines = doc.new_object_id();
+        let item = |target: Object| {
+            dictionary! { "Title" => Object::string_literal("x"), "Parent" => outlines,
+            "Dest" => vec![target, Object::Name(b"XYZ".to_vec()), 0.into(), 600.into(), Object::Null] }
+        };
+        let last = doc.add_object(item(3.into()));
+        let mut first = item(1.into());
+        first.set("Next", last);
+        let first = doc.add_object(first);
+        doc.objects.insert(
+            outlines,
+            dictionary! { "Type" => "Outlines", "First" => first, "Last" => last, "Count" => 2 }
+                .into(),
+        );
+        catalog.set("Outlines", outlines);
+    });
+    let outline = read_outline(&bytes);
+    let items = outline["items"].as_array().unwrap();
+    assert_eq!(items[0]["pageIndex"], 1);
+    assert_eq!(items[0]["pageYRatio"], 0.25);
+    assert_eq!(items[0]["originalDestination"]["sourceTarget"], 1);
+    // There is no fourth page.
+    assert!(items[1]["pageIndex"].is_null());
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_bookmark_of_a_tagged_document_does_not_read_its_structure() {
+    let bytes = paged_document(1, |doc, catalog| {
+        let root = doc.new_object_id();
+        let kids: Vec<Object> = (0..1000)
+            .map(|_| {
+                doc.add_object(dictionary! { "Type" => "StructElem", "S" => "P", "P" => root })
+                    .into()
+            })
+            .collect();
+        let element = kids[0].clone();
+        doc.objects.insert(
+            root,
+            dictionary! { "Type" => "StructTreeRoot", "K" => kids }.into(),
+        );
+        let outlines = doc.new_object_id();
+        let item = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("x"), "Parent" => outlines, "SE" => element,
+        });
+        doc.objects.insert(
+            outlines,
+            dictionary! { "Type" => "Outlines", "First" => item, "Last" => item, "Count" => 1 }
+                .into(),
+        );
+        catalog.set("Outlines", outlines);
+        catalog.set("StructTreeRoot", root);
+    });
+    crate::pdf_source::reset_source_pdf_loaded_object_count();
+    assert_eq!(read_outline(&bytes)["items"][0]["title"], "x");
+    let loaded = crate::pdf_source::source_pdf_loaded_object_count();
+    assert!(loaded < 20, "read {loaded} objects");
+}
+
+#[test]
+fn the_last_of_a_repeated_key_counts() {
+    use crate::pdf_source::SourcePdf;
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, body) in [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200.0000001 100] /MediaBox [0 0 300 400] \
+         /Rotate 90 /Rotate 0 >>",
+    ]
+    .iter()
+    .enumerate()
+    {
+        offsets.push(bytes.len());
+        bytes.extend(format!("{} 0 obj\n{body}\nendobj\n", index + 1).bytes());
+    }
+    let xref = bytes.len();
+    bytes.extend(b"xref\n0 4\n0000000000 65535 f \n");
+    for offset in offsets {
+        bytes.extend(format!("{offset:010} 00000 n \n").bytes());
+    }
+    bytes.extend(format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").bytes());
+    let pdf = SourcePdf::open(bytes.as_slice(), bytes.len() as u64).unwrap();
+    let page = pdf.document.get_dictionary((3, 0)).unwrap();
+    let media: Vec<i64> = page
+        .get(b"MediaBox")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|side| side.as_i64().unwrap())
+        .collect();
+    assert_eq!(media, [0, 0, 300, 400]);
+    assert_eq!(page.get(b"Rotate").unwrap().as_i64().unwrap(), 0);
+    // The spelling of the number that no longer counts is gone with it.
+    assert!(pdf.reals().values().all(|reals| reals.is_empty()));
+}
+
+/// Many writers give all pages one list of all pictures. A page takes only its
+/// own, also when that list stands beside an ordinary graphics state.
+#[test]
+fn a_page_takes_only_its_own_pictures_from_a_shared_list() {
+    let slice_images = |state: lopdf::Dictionary| {
+        let mut doc = Document::with_version("1.7");
+        let tree = doc.new_object_id();
+        let picture = |doc: &mut Document| {
+            doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image", "Width" => 1, "Height" => 1,
+                    "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+                },
+                vec![7],
+            ))
+        };
+        let (a, b) = (picture(&mut doc), picture(&mut doc));
+        let resources = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "A" => a, "B" => b },
+            "ExtGState" => dictionary! { "G" => state },
+        });
+        let content = doc.add_object(Stream::new(dictionary! {}, b"/G gs /A Do".to_vec()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => tree, "Resources" => resources, "Contents" => content,
+            "MediaBox" => vec![0.into(), 0.into(), 9.into(), 9.into()],
+        });
+        doc.objects.insert(
+            tree,
+            dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }.into(),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+        doc.trailer.set("Root", catalog);
+        let bytes = save_doc(&mut doc);
+        let mut session =
+            ViewerSourceSession::persistent(bytes.as_slice(), bytes.len() as u64).unwrap();
+        let slice = session
+            .read_viewer_slice_with_prefix(1, br#"{"intent":"display"}"#, 0)
+            .unwrap();
+        let slice = Document::load_mem(&slice).unwrap();
+        slice
+            .objects
+            .values()
+            .filter_map(|object| object.as_stream().ok())
+            .filter(|stream| stream.dict.has(b"ColorSpace"))
+            .count()
+    };
+    assert_eq!(slice_images(dictionary! { "ca" => 0.5_f32 }), 1);
+    assert_eq!(slice_images(dictionary! { "SMask" => "None" }), 1);
+    // A mask can lead to pictures of its own, so nothing is left out.
+    let mask = dictionary! { "SMask" => dictionary! { "S" => "Alpha" } };
+    assert_eq!(slice_images(mask), 2);
 }

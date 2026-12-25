@@ -244,7 +244,10 @@ impl<'a> ImageXObject<'a> {
     fn has_mask(&self) -> bool {
         let dict = self.stream.dict();
 
-        dict.contains_key(SMASK_IN_DATA) || dict.contains_key(SMASK) || dict.contains_key(MASK)
+        // Zero, the default, says that the data has no mask.
+        dict.get::<u8>(SMASK_IN_DATA).is_some_and(|kind| kind > 0)
+            || dict.contains_key(SMASK)
+            || dict.contains_key(MASK)
     }
 }
 

@@ -91,12 +91,17 @@ impl<'a> SoftMask<'a> {
             .map(TransferFunction::new);
         let (mask_type, background) = match dict.get::<Name<'_>>(S)?.deref() {
             LUMINOSITY => {
-                let cs = ColorSpace::new(
-                    group.dict.get::<Dict<'_>>(GROUP)?.get::<Object<'_>>(CS)?,
-                    &context.interpreter_cache.object_cache,
-                )?;
-                let color = dict
-                    .get::<ColorComponents>(BC)
+                let backdrop = dict.get::<ColorComponents>(BC);
+                // Some writers leave the color space out. The mask still counts.
+                let cs = match group.dict.get::<Dict<'_>>(GROUP)?.get::<Object<'_>>(CS) {
+                    Some(cs) => ColorSpace::new(cs, &context.interpreter_cache.object_cache)?,
+                    None => match backdrop.as_ref().map(|c| c.len()) {
+                        Some(3) => ColorSpace::device_rgb(),
+                        Some(4) => ColorSpace::device_cmyk(),
+                        _ => ColorSpace::device_gray(),
+                    },
+                };
+                let color = backdrop
                     .map(|c| Color::new(cs, c, 1.0))
                     .unwrap_or(Color::new(ColorSpace::device_gray(), smallvec![0.0], 1.0));
 

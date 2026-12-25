@@ -10,6 +10,7 @@ use zune_jpeg::zune_core::{bytestream::ZCursor, options::DecoderOptions};
 use zune_jpeg::JpegDecoder;
 
 use crate::bands::{jpeg, ImageBudget};
+use crate::render::ccitt_fast::try_decode_group4_packed;
 use crate::validate::{
     decode_ascii85, decode_ascii_hex, image_dimensions, inflate, measure_lzw_bounded,
     measure_run_length_bounded, misses_rows, parse_stream_filters, Inflater, StreamFilter,
@@ -57,6 +58,7 @@ impl CodecData<'_> {
                     strict: false,
                     cancel: None,
                 },
+                &Stop::default(),
             ),
             Self::Jpeg {
                 data,
@@ -207,10 +209,24 @@ fn fax_is_cut(data: &[u8], dict: &Dict<'_>, params: &Dict<'_>, stop: &Stop) -> b
         strict: false,
         cancel: fax_cancel(stop),
     };
-    fax_rows_are_missing(data, &settings)
+    fax_rows_are_missing(data, &settings, stop)
 }
 
-fn fax_rows_are_missing(data: &[u8], settings: &hayro_ccitt::DecodeSettings) -> bool {
+fn fax_rows_are_missing(data: &[u8], settings: &hayro_ccitt::DecodeSettings, stop: &Stop) -> bool {
+    // The fast decoder gives rows only when it could read every one of them.
+    if settings.encoding == hayro_ccitt::EncodingMode::Group4
+        && try_decode_group4_packed(
+            data,
+            settings.columns,
+            settings.rows,
+            settings.rows_are_byte_aligned,
+            0xFF,
+            stop,
+        )
+        .is_some()
+    {
+        return false;
+    }
     let mut count = 0;
     let read = hayro_ccitt::decode(data, &mut FaxRows(&mut |_| count += 1), settings);
     // Fewer rows than the dictionary says, but closed by the encoder: the

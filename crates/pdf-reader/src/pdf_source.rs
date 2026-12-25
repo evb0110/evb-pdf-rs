@@ -1873,8 +1873,15 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                 if let Object::Dictionary(dict) = object {
                     if matches!(
                         dict.get(b"Type").and_then(Object::as_name),
-                        Ok(b"Page" | b"Pages" | b"Catalog")
+                        Ok(b"Page" | b"Pages" | b"Catalog" | b"StructTreeRoot")
                     ) {
+                        continue;
+                    }
+                    // A bookmark's structure element leads to all others.
+                    if dict.has(b"SE") {
+                        let mut rest = dict.clone();
+                        rest.remove(b"SE");
+                        collect_object_references(&Object::Dictionary(rest), &mut pending);
                         continue;
                     }
                 }
@@ -4381,25 +4388,29 @@ impl<'a> Cursor<'a> {
                         }
                         b'/' => {
                             let key = self.name()?;
+                            // The last of duplicate keys counts, as other
+                            // viewers read it. Strict verification refuses
+                            // duplicate keys just as strict qpdf exit 0 does.
+                            let repeated = dictionary.has(&key);
+                            if repeated && self.strict {
+                                return Err(DuplicateKey(
+                                    String::from_utf8_lossy(&key).into_owned(),
+                                ));
+                            }
                             let value = if self.track_reals {
                                 let mark = self.path.len();
                                 path_key(&mut self.path, &key);
+                                if repeated {
+                                    let path = &self.path;
+                                    self.reals.retain(|real, _| !real.starts_with(path));
+                                }
                                 let value = self.object(depth + 1)?;
                                 self.path.truncate(mark);
                                 value
                             } else {
                                 self.object(depth + 1)?
                             };
-                            // The first of duplicate keys counts, as qpdf
-                            // and pypdf read it. Strict verification refuses
-                            // duplicate keys just as strict qpdf exit 0 does.
-                            if !dictionary.has(&key) {
-                                dictionary.set(key, value);
-                            } else if self.strict {
-                                return Err(DuplicateKey(
-                                    String::from_utf8_lossy(&key).into_owned(),
-                                ));
-                            }
+                            dictionary.set(key, value);
                         }
                         _ => return Err(Invalid),
                     }

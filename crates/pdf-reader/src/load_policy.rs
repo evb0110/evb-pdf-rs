@@ -1067,9 +1067,6 @@ struct AdmissionDictionary {
     length: Option<u64>,
     /// Present when `length` is the object number of an indirect `/Length`.
     length_generation: Option<u64>,
-    /// A `/Length` key was met, whether or not its value parsed: the first
-    /// of duplicate keys counts, as the indexed reader reads it.
-    length_seen: bool,
     largest_index_end: Option<u64>,
     width_count: Option<usize>,
     largest_width: Option<u64>,
@@ -1077,17 +1074,14 @@ struct AdmissionDictionary {
 }
 
 impl AdmissionDictionary {
-    /// Reads the value that follows key `name`, unless it repeats a
-    /// `/Length` already met, whose first value stands.
+    /// Reads the value that follows key `name`. A `/Length` met again forgets
+    /// the one before: the last counts, as the indexed reader reads it.
     fn expect_value_of(&mut self, name: &[u8]) {
-        self.pending_key = match admission_key(name) {
-            Some(AdmissionKey::Length) if self.length_seen => None,
-            Some(AdmissionKey::Length) => {
-                self.length_seen = true;
-                Some(AdmissionKey::Length)
-            }
-            key => key,
-        };
+        self.pending_key = admission_key(name);
+        if matches!(self.pending_key, Some(AdmissionKey::Length)) {
+            self.length = None;
+            self.length_generation = None;
+        }
     }
 }
 
@@ -2892,10 +2886,10 @@ mod tests {
     }
 
     #[test]
-    fn preflight_takes_the_first_of_duplicate_lengths() {
-        // As the indexed reader reads the dictionary: 4, not the 999999 after.
+    fn preflight_takes_the_last_of_duplicate_lengths() {
+        // As the indexed reader reads the dictionary: 4, not the 999999 before.
         let bytes =
-            b"%PDF-1.7\n1 0 obj << /Length 4 /Length 999999 >>\nstream\nAAAA\nendstream\nendobj\n";
+            b"%PDF-1.7\n1 0 obj << /Length 999999 /Length 4 >>\nstream\nAAAA\nendstream\nendobj\n";
         preflight_pdf_structure(bytes, policy(bytes.len(), 1_024, 10, 2)).unwrap();
     }
 

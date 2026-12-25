@@ -1378,3 +1378,160 @@ fn a_request_can_stop_anywhere_and_leaves_nothing_behind() {
         }
     }
 }
+
+/// The colour at each point of a 100 point page, from the left and the top.
+fn colours<const N: usize>(
+    objects: Vec<Vec<u8>>,
+    resources: &str,
+    content: &str,
+    points: [(usize, usize); N],
+) -> [[u8; 3]; N] {
+    let pixels = page_pixels(objects, resources, content);
+    points.map(|(x, y)| {
+        let at = (y * 100 + x) * 4;
+        [pixels[at], pixels[at + 1], pixels[at + 2]]
+    })
+}
+
+fn page_pixels(objects: Vec<Vec<u8>>, resources: &str, content: &str) -> Vec<u8> {
+    let pdf = page_pdf(objects, (100., 100.), resources, content);
+    let mut slice = SinglePageSlice::open(pdf).unwrap();
+    let matrix = [1., 0., 0., -1., 0., 100.];
+    let tile = slice.render_tile(100, 100, TileBackground::OpaqueWhite, matrix);
+    tile.unwrap().shown().0
+}
+
+fn picture(dict: &str, data: &[u8]) -> Vec<u8> {
+    let dict = format!("/Type /XObject /Subtype /Image /BitsPerComponent 8 {dict}");
+    stream(&dict, data)
+}
+
+const RED: [u8; 3] = [255, 0, 0];
+const GREEN: [u8; 3] = [0, 255, 0];
+const BLACK: [u8; 3] = [0, 0, 0];
+const WHITE: [u8; 3] = [255, 255, 255];
+
+#[test]
+fn a_colour_table_that_ends_early_keeps_the_colours_it_has() {
+    let table = "/Width 3 /Height 1 /ColorSpace [/Indexed /DeviceRGB 255 <FF000000FF00>]";
+    let seen = colours(
+        vec![picture(table, &[0, 1, 2])],
+        "/XObject << /P 1 0 R >>",
+        "q 90 0 0 100 0 0 cm /P Do Q",
+        [(15, 50), (45, 50), (75, 50)],
+    );
+    assert_eq!(seen, [RED, GREEN, BLACK]);
+}
+
+#[test]
+fn a_picture_whose_profile_does_not_unpack_keeps_its_colours() {
+    let seen = colours(
+        vec![
+            picture(
+                "/Width 1 /Height 1 /ColorSpace [/ICCBased 2 0 R]",
+                &[255, 0, 0],
+            ),
+            stream("/N 3 /Filter /ASCIIHexDecode", b"not a profile"),
+        ],
+        "/XObject << /P 1 0 R >>",
+        "q 100 0 0 100 0 0 cm /P Do Q",
+        [(50, 50)],
+    );
+    assert_eq!(seen, [RED]);
+}
+
+#[test]
+fn a_short_decode_array_does_not_lose_the_picture() {
+    let seen = colours(
+        vec![picture(
+            "/Width 1 /Height 1 /ColorSpace /DeviceRGB /Decode [1 0]",
+            &[0, 255, 0],
+        )],
+        "/XObject << /P 1 0 R >>",
+        "q 100 0 0 100 0 0 cm /P Do Q",
+        [(50, 50)],
+    );
+    assert_eq!(seen, [[255, 255, 0]]);
+}
+
+#[test]
+fn the_letters_of_an_uncoloured_pattern_take_its_colour() {
+    let pattern = stream(
+        "/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 100 100] /XStep 100 /YStep 100 \
+         /Resources << /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> >> >>",
+        b"BT /F 120 Tf 10 5 Td (I) Tj ET",
+    );
+    let pixels = page_pixels(
+        vec![pattern],
+        "/ColorSpace << /C [/Pattern /DeviceRGB] >> /Pattern << /P 1 0 R >>",
+        "/C cs 1 0 0 /P scn 0 0 100 100 re f",
+    );
+    let count = |colour: [u8; 3]| pixels.chunks(4).filter(|p| p[..3] == colour).count();
+    assert!(count(RED) > 500);
+    assert_eq!(count(BLACK), 0);
+}
+
+#[test]
+fn a_line_of_no_width_in_a_pattern_is_one_pixel_wide() {
+    let pattern = |width: &str| {
+        stream(
+            "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] /XStep 100 /YStep 100 /Resources << >>",
+            format!("{width} w 50.5 0 m 50.5 100 l S").as_bytes(),
+        )
+    };
+    let seen = |width: &str| {
+        let [line] = colours(
+            vec![pattern(width)],
+            "/Pattern << /P 1 0 R >>",
+            "/Pattern cs /P scn 0 0 100 100 re f",
+            [(50, 50)],
+        );
+        line[0]
+    };
+    assert_eq!(seen("0"), 0);
+    // A thin line keeps its width, or a dense hatch turns solid.
+    assert!((190..220).contains(&seen(".2")));
+}
+
+/// Black on the left half, white on the right one.
+fn half_mask(colour_space: &str) -> Vec<u8> {
+    stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency {colour_space} >>"
+        ),
+        b"0 g 0 0 50 100 re f 1 g 50 0 50 100 re f",
+    )
+}
+
+#[test]
+fn a_picture_that_denies_a_mask_of_its_own_keeps_the_one_of_the_page() {
+    let resources =
+        "/XObject << /P 1 0 R >> /ExtGState << /G << /SMask << /S /Luminosity /G 2 0 R >> >> >>";
+    let seen = |own: &str| {
+        colours(
+            vec![
+                picture(
+                    &format!("/Width 1 /Height 1 /ColorSpace /DeviceRGB {own}"),
+                    &[255, 0, 0],
+                ),
+                half_mask("/CS /DeviceGray"),
+            ],
+            resources,
+            "/G gs q 100 0 0 100 0 0 cm /P Do Q",
+            [(25, 50), (75, 50)],
+        )
+    };
+    assert_eq!(seen(""), [WHITE, RED]);
+    assert_eq!(seen("/SMaskInData 0"), [WHITE, RED]);
+}
+
+#[test]
+fn a_luminosity_mask_without_a_colour_space_still_masks() {
+    let seen = colours(
+        vec![half_mask("")],
+        "/ExtGState << /G << /SMask << /S /Luminosity /G 1 0 R >> >> >>",
+        "/G gs 1 0 0 rg 0 0 100 100 re f",
+        [(25, 50), (75, 50)],
+    );
+    assert_eq!(seen, [WHITE, RED]);
+}
