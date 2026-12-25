@@ -18,7 +18,8 @@ fn lend_boxes() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let data: &'static [u8] = include_bytes!("fixtures/boxes.ttf");
-        let boxes = SystemFont::new(Arc::new(data), 0, 400.0).unwrap();
+        let boxes = SystemFont::new(Arc::new(data), "TestBoxes", 400.0).unwrap();
+        assert!(SystemFont::new(Arc::new(data), "Other", 400.0).is_none());
         set_system_fonts(Arc::new(move |query| {
             ASKED.lock().unwrap().push(query.clone());
             boxes.has(query.character).then(|| boxes.clone())
@@ -155,6 +156,35 @@ fn a_simple_font_asks_only_for_what_the_built_in_font_lacks() {
     let asked = asked("SimpleTest-Bold");
     assert_eq!(asked.len(), 1);
     assert!(asked[0].character == 'Б' && asked[0].bold);
+}
+
+#[test]
+fn one_missing_letter_leaves_the_others_to_the_built_in_font() {
+    let font = |name: &str, last: &str| {
+        format!(
+            "<</Type/Font/Subtype/TrueType/BaseFont/{name}\
+             /Encoding<</Differences[65/Lslash/A/Scaron/{last}]>>\
+             /FirstChar 65/LastChar 68/Widths[600 600 600 600]>>"
+        )
+    };
+    for code in ["A", "B", "C"] {
+        let content = format!("BT /F 50 Tf 20 60 Td ({code}) Tj ET");
+        let plain = draw(page(&font("PlainTest", "B"), &[], &content));
+        let mixed = draw(page(&font("MixedTest", "uni0411"), &[], &content));
+        assert!(plain.ink.is_some() && plain.ink == mixed.ink, "{code}");
+    }
+    assert!(asked("MixedTest").is_empty());
+}
+
+#[test]
+fn glyph_names_tell_the_character() {
+    let font = "<</Type/Font/Subtype/TrueType/BaseFont/NamesTest\
+                /Encoding<</Differences[65/Lslash/aogonek/Omega/uni042F/Delta/Scaron]>>\
+                /FirstChar 65/LastChar 70/Widths[600 600 600 600 600 600]>>";
+    assert!(draw(page(font, &[], "BT /F 20 Tf 20 60 Td (ABCDEF) Tj ET")).lacks_text);
+    let asked: String = asked("NamesTest").iter().map(|q| q.character).collect();
+    assert_eq!(asked, "ąΩЯΔ");
+    assert!(!draw(page(font, &[], "BT /F 20 Tf 20 60 Td (AF) Tj ET")).lacks_text);
 }
 
 #[test]

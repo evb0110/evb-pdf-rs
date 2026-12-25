@@ -16,6 +16,7 @@ use hayro_syntax::object::{Array, Dict, Name, String as PdfString};
 use kurbo::BezPath;
 use skrifa::raw::TableProvider;
 use skrifa::raw::tables::gsub::{SingleSubst, SubstitutionSubtables};
+use skrifa::string::{LocalizedStrings, StringId};
 use skrifa::{DrawMemory, PathSink, ScalerFont, Tag};
 use std::ops::Deref;
 use std::sync::Arc;
@@ -27,6 +28,7 @@ const ITALIC: u32 = 1 << 6;
 const FORCE_BOLD: u32 = 1 << 18;
 
 /// Finds an installed font for a character of a font that the PDF does not carry.
+/// It must not panic: it is called while the page's fonts are locked.
 pub type SystemFontFn = Arc<dyn Fn(&SystemFontQuery) -> Option<SystemFont> + Send + Sync>;
 
 /// One of Adobe's East Asian character collections.
@@ -38,7 +40,7 @@ pub enum CjkCollection {
     SimplifiedChinese,
     /// Adobe-CNS1.
     TraditionalChinese,
-    /// Adobe-Korea1.
+    /// Adobe-Korea1, or Adobe-KR, whose characters only the PDF itself can tell.
     Korean,
 }
 
@@ -49,7 +51,8 @@ pub struct SystemFontQuery {
     pub character: char,
     /// The collection of a CID font, which tells one language's Han from another's.
     pub collection: Option<CjkCollection>,
-    /// The font name as the PDF writes it, which may not be UTF-8.
+    /// The font name as the PDF writes it, which may not be UTF-8. It is for a
+    /// comparison with known names, never for a path.
     pub name: Vec<u8>,
     /// Whether the font has serifs.
     pub serif: bool,
@@ -71,11 +74,17 @@ struct Inner {
 }
 
 impl SystemFont {
-    /// Open one font of a font file. A variable font is set to `weight`.
-    pub fn new(data: super::FontData, index: u32, weight: f32) -> Option<Self> {
+    /// Open the first font of a font file whose PostScript name starts with
+    /// `face`. A variable font is set to `weight`.
+    ///
+    /// Open an installed font once and return clones of it. Each call makes a
+    /// font of its own, whose shapes are not shared with an earlier one.
+    pub fn new(data: super::FontData, face: &str, weight: f32) -> Option<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-        let mut font = skrifa::Font::new(data, index)?;
+        let mut font = (0..)
+            .map_while(|index| skrifa::Font::new(data.clone(), index))
+            .find(|font| face.is_empty() || postscript_name(font).starts_with(face))?;
         let charmap = font.charmap();
         if !charmap.has_unicode() || charmap.unicode_is_symbol() || charmap.unicode_is_mac_roman() {
             return None;
@@ -95,28 +104,45 @@ impl SystemFont {
         self.0.font.charmap().map_unicode(character).is_some()
     }
 
-    fn glyph(&self, text: Text, vertical: bool) -> Option<skrifa::GlyphId> {
+    /// The glyph for a character. `vertical` has the language of vertical text.
+    fn glyph(&self, text: Text, vertical: Option<Tag>) -> Option<skrifa::GlyphId> {
         let charmap = self.0.font.charmap();
         let glyph = text
             .selector
             .and_then(|selector| charmap.map_unicode_variant(text.character, selector))
             .or_else(|| charmap.map_unicode(text.character))?;
-        if !vertical {
+        let Some(language) = vertical else {
             return Some(glyph);
-        }
-        match self.vertical_glyph(glyph) {
+        };
+        match self.vertical_glyph(glyph, language) {
             Some(vertical) => Some(vertical),
             None => (!turns_in_vertical_text(text.character)).then_some(glyph),
         }
     }
 
-    fn vertical_glyph(&self, glyph: skrifa::GlyphId) -> Option<skrifa::GlyphId> {
+    fn vertical_glyph(&self, glyph: skrifa::GlyphId, language: Tag) -> Option<skrifa::GlyphId> {
         let gsub = self.0.font.tables().gsub().ok()?;
         let features = gsub.feature_list().ok()?;
         let lookups = gsub.lookup_list().ok()?.lookups();
-        let indices = features
-            .feature_records()
+        let scripts = gsub.script_list().ok()?;
+        // A font for several languages has a `vert` feature for each.
+        let of_language = scripts
+            .script_records()
             .iter()
+            .filter_map(|record| record.script(scripts.offset_data()).ok())
+            .flat_map(|script| {
+                let records = script.lang_sys_records().iter();
+                records
+                    .filter(|record| record.lang_sys_tag() == language)
+                    .filter_map(|record| record.lang_sys(script.offset_data()).ok())
+                    .flat_map(|system| system.feature_indices())
+                    .map(|index| usize::from(index.get()))
+                    .collect::<Vec<_>>()
+            });
+        let records = features.feature_records();
+        let indices = of_language
+            .chain(0..records.len())
+            .filter_map(|index| records.get(index))
             .filter(|record| record.feature_tag() == Tag::new(b"vert"))
             .filter_map(|record| record.feature(features.offset_data()).ok())
             .flat_map(|feature| feature.lookup_list_indices());
@@ -164,19 +190,40 @@ impl SystemFont {
     }
 }
 
-/// The shape drawn in place of a glyph of the PDF font.
-#[derive(Clone, Debug)]
-pub(super) struct SystemShape {
-    pub(super) key: u128,
-    pub(super) path: Arc<BezPath>,
+fn postscript_name(font: &skrifa::Font) -> String {
+    let names = font.tables().name().ok();
+    names
+        .and_then(|names| {
+            LocalizedStrings::from_name_table(names, StringId::POSTSCRIPT_NAME).english_or_first()
+        })
+        .map(|name| name.chars().collect())
+        .unwrap_or_default()
 }
 
+/// What is drawn in place of a glyph of the PDF font: a glyph of a system font,
+/// or nothing. It does not hold the outline, which the renderer keeps once for
+/// all fonts of a page.
+#[derive(Clone)]
+pub(super) struct SystemShape(Option<(SystemFont, skrifa::GlyphId)>);
+
 impl SystemShape {
-    fn empty() -> Self {
-        Self {
-            key: u128::MAX,
-            path: Arc::default(),
-        }
+    pub(super) fn key(&self) -> u128 {
+        // Keys of glyphs that are not lent are 128-bit hashes.
+        self.0.as_ref().map_or(u128::MAX, |(font, glyph)| {
+            (u128::from(font.0.id) << 32) | u128::from(glyph.to_u32())
+        })
+    }
+
+    pub(super) fn outline(&self) -> BezPath {
+        (self.0.as_ref())
+            .and_then(|(font, glyph)| font.outline(*glyph))
+            .unwrap_or_default()
+    }
+}
+
+impl std::fmt::Debug for SystemShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SystemShape").field(&self.key()).finish()
     }
 }
 
@@ -264,7 +311,7 @@ impl SystemText {
         }
         let text = text.and_then(single_character);
         if text.is_some_and(|text| is_blank(text.character)) {
-            glyph.lend(SystemShape::empty(), key);
+            glyph.lend(SystemShape(None), key);
             return;
         }
         // The built-in fonts look better with Latin text than an East Asian font does,
@@ -288,7 +335,7 @@ impl SystemText {
                 1.0
             };
         } else if !latin {
-            glyph.lend(SystemShape::empty(), key);
+            glyph.lend(SystemShape(None), key);
             (self.warning_sink)(InterpreterWarning::TextNotDrawn);
         }
     }
@@ -298,13 +345,16 @@ impl SystemText {
             character: text.character,
             ..self.query.clone()
         })?;
-        let glyph = font.glyph(text, vertical)?;
-        let shape = SystemShape {
-            // Keys of glyphs that are not lent are 128-bit hashes.
-            key: (u128::from(font.0.id) << 32) | u128::from(glyph.to_u32()),
-            path: Arc::new(font.outline(glyph)?),
+        let language = match self.query.collection {
+            Some(CjkCollection::SimplifiedChinese) => b"ZHS ",
+            Some(CjkCollection::TraditionalChinese) => b"ZHT ",
+            Some(CjkCollection::Korean) => b"KOR ",
+            _ => b"JAN ",
         };
-        Some((shape, font.advance(glyph)))
+        let glyph = font.glyph(text, vertical.then(|| Tag::new(language)))?;
+        font.outline(glyph)?;
+        let advance = font.advance(glyph);
+        Some((SystemShape(Some((font, glyph))), advance))
     }
 }
 
@@ -318,6 +368,9 @@ fn collection(font: &Dict<'_>) -> Option<CjkCollection> {
     let info = font.get::<Dict<'_>>(CIDSYSTEMINFO)?;
     let registry = info.get::<PdfString<'_>>(REGISTRY)?;
     let ordering = info.get::<PdfString<'_>>(ORDERING)?;
+    if registry.deref() == b"Adobe" && ordering.deref() == b"KR" {
+        return Some(CjkCollection::Korean);
+    }
     match CidFamily::from_registry_ordering(registry.deref(), ordering.deref()) {
         CidFamily::AdobeJapan1 => Some(CjkCollection::Japanese),
         CidFamily::AdobeGB1 => Some(CjkCollection::SimplifiedChinese),
@@ -332,6 +385,12 @@ fn single_character(text: BfString) -> Option<Text> {
     let text = match text {
         // Some PDFs write this for a glyph that they do not know.
         BfString::Char('\0') => return None,
+        // Adobe's names of these Greek letters stand for the signs that look the same.
+        BfString::Char('\u{2126}') => BfString::Char('\u{3A9}'),
+        BfString::Char('\u{2206}') => BfString::Char('\u{394}'),
+        text => text,
+    };
+    let text = match text {
         BfString::Char(character) => {
             return Some(Text {
                 character,

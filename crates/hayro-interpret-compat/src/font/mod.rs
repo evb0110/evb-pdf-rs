@@ -45,7 +45,7 @@ impl OutlineGlyph {
 
     #[cfg(not(target_family = "wasm"))]
     fn lend(&mut self, shape: system::SystemShape, key: &mut u128) {
-        *key = shape.key;
+        *key = shape.key();
         self.lent = Some(shape);
     }
 
@@ -53,7 +53,7 @@ impl OutlineGlyph {
     pub fn outline(&self) -> BezPath {
         #[cfg(not(target_family = "wasm"))]
         if let Some(shape) = &self.lent {
-            return BezPath::clone(&shape.path);
+            return shape.outline();
         }
         self.glyph.outline()
     }
@@ -72,7 +72,7 @@ impl OutlineGlyph {
         GlyphIdentifier {
             glyph: self.glyph.identifier(),
             #[cfg(not(target_family = "wasm"))]
-            lent: self.lent.as_ref().map(|shape| shape.key),
+            lent: self.lent.as_ref().map(system::SystemShape::key),
         }
     }
 
