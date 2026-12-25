@@ -257,18 +257,25 @@ impl SinglePageSlice {
         };
         let pdf = Arc::clone(self.pdf.borrow_owner());
         let drawing = self.drawing.clone();
-        let (partial, job) = (self.pdf)
-            .with_dependent(|_, cache| (cache.bands.partial(), cache.bands.budget.is_job()));
+        let (partial, job, lost_text) = self.pdf.with_dependent(|_, cache| {
+            let bands = &cache.bands;
+            (
+                bands.partial(),
+                bands.budget.is_job(),
+                bands.lost_text.clone(),
+            )
+        });
         let mut done = Vec::with_capacity(count);
         let cancelled = thread::scope(|scope| {
             let helpers: Vec<_> = (1..threads.min(count))
                 .filter_map(|_| {
                     let (pdf, drawing, draw) = (Arc::clone(&pdf), drawing.clone(), &draw);
-                    let partial = partial.clone();
+                    let (partial, lost_text) = (partial.clone(), lost_text.clone());
                     thread::Builder::new()
                         .spawn_scoped(scope, move || {
                             let mut done = Vec::new();
-                            let mut page = Self::strip_painter(pdf, drawing, partial, job);
+                            let mut page =
+                                Self::strip_painter(pdf, drawing, partial, job, lost_text);
                             while draw(&mut page, &mut done) {}
                             done
                         })
@@ -314,10 +321,14 @@ impl SinglePageSlice {
         drawing: Option<Arc<crate::drawing::Drawing>>,
         partial: HashMap<ObjectIdentifier, bool>,
         job: bool,
+        lost_text: Arc<AtomicBool>,
     ) -> Self {
         Self {
             pdf: CachedPdf::new(pdf, |_| {
-                RenderCache::new(false, crate::bands::Bands::with_partial(partial, job))
+                RenderCache::new(
+                    false,
+                    crate::bands::Bands::with_partial(partial, job, lost_text),
+                )
             }),
             drawing,
             view: None,

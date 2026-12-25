@@ -20,6 +20,11 @@ use std::fmt;
 use std::sync::{Arc, MutexGuard};
 pub use view::ViewRect;
 
+#[cfg(not(target_family = "wasm"))]
+pub use hayro_interpret::font::{
+    CjkCollection, FontData, SystemFont, SystemFontFn, SystemFontQuery,
+};
+
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
 use hayro_interpret::{InterpreterSettings, RenderContent};
@@ -102,6 +107,20 @@ pub const MAX_STREAM_FILTERS: usize = 4;
 const MAX_CACHED_LINEAR_TRANSFORMS: usize = 4;
 /// Tiles larger than this are drawn in halves if one replay is not enough.
 const MIN_SPLIT_TILE: u32 = 256;
+
+#[cfg(not(target_family = "wasm"))]
+static SYSTEM_FONTS: std::sync::OnceLock<SystemFontFn> = std::sync::OnceLock::new();
+
+/// Lend shapes to text whose font the PDF does not carry, on every page that
+/// this process draws from now on. The host sets this once, so that the screen,
+/// a print and an exported picture agree. It is asked once for each character
+/// of a font on a page, from any thread that draws.
+///
+/// Without it such text has only the built-in Latin fonts, as in the browser.
+#[cfg(not(target_family = "wasm"))]
+pub fn set_system_fonts(fonts: SystemFontFn) {
+    let _ = SYSTEM_FONTS.set(fonts);
+}
 
 /// Tile backdrop mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,6 +362,16 @@ impl SinglePageSlice {
             .with_dependent(|_, cache| cache.bands.budget.has_less_detail())
     }
 
+    /// Whether a page drawn since it was opened has text that is not in the
+    /// pixels, because no font has its shapes. Known once one tile is drawn.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn lacks_text(&self) -> bool {
+        self.pdf.with_dependent(|_, cache| {
+            (cache.bands.lost_text).load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
     fn render_tile_with_scratch(
         &mut self,
         scratch: &mut RenderScratch,
@@ -443,6 +472,8 @@ impl SinglePageSlice {
             warning_sink: self
                 .pdf
                 .with_dependent(|_, cache| cache.bands.warning_sink()),
+            #[cfg(not(target_family = "wasm"))]
+            system_fonts: SYSTEM_FONTS.get().cloned(),
             ..InterpreterSettings::default()
         };
         let render_settings = HayroRenderSettings {

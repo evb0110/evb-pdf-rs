@@ -419,6 +419,8 @@ pub(crate) struct Bands {
     drew_partial: Cell<bool>,
     /// Whether the current tile lacks a picture that no codec could read.
     lost_picture: Arc<AtomicBool>,
+    /// Shared with the threads that draw strips of the same page.
+    pub lost_text: Arc<AtomicBool>,
     inflater: RefCell<Inflater>,
 }
 
@@ -434,13 +436,19 @@ impl Bands {
             partial: RefCell::default(),
             drew_partial: Cell::new(false),
             lost_picture: Arc::default(),
+            lost_text: Arc::default(),
             inflater: RefCell::default(),
         }
     }
 
     /// For another thread that draws strips of the same page.
-    pub fn with_partial(partial: HashMap<ObjectIdentifier, bool>, job: bool) -> Self {
+    pub fn with_partial(
+        partial: HashMap<ObjectIdentifier, bool>,
+        job: bool,
+        lost_text: Arc<AtomicBool>,
+    ) -> Self {
         Self {
+            lost_text,
             partial: RefCell::new(partial),
             ..Self::new(ImageBudget {
                 job,
@@ -490,14 +498,15 @@ impl Bands {
         }
     }
 
-    /// The interpreter leaves out a picture that it cannot decode, and only
-    /// tells it here.
+    /// The interpreter leaves out a picture that it cannot decode or text that
+    /// it has no font for, and only tells it here.
     pub fn warning_sink(&self) -> WarningSinkFn {
-        let lost = self.lost_picture.clone();
-        Arc::new(move |warning| {
-            if matches!(warning, InterpreterWarning::ImageDecodeFailure) {
-                lost.store(true, Ordering::Relaxed);
-            }
+        let picture = self.lost_picture.clone();
+        let text = self.lost_text.clone();
+        Arc::new(move |warning| match warning {
+            InterpreterWarning::ImageDecodeFailure => picture.store(true, Ordering::Relaxed),
+            InterpreterWarning::TextNotDrawn => text.store(true, Ordering::Relaxed),
+            _ => {}
         })
     }
 

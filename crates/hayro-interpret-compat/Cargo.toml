@@ -80,6 +80,10 @@ version = "1"
 [dependencies.smallvec]
 version = "1"
 
+# The version that hayro-font uses. The web modules have no system fonts.
+[target.'cfg(not(target_family = "wasm"))'.dependencies.skrifa]
+version = "0.50"
+
 [dev-dependencies.image]
 version = "0.25"
 features = ["png"]

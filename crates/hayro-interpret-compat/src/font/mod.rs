@@ -9,16 +9,102 @@ use crate::{CacheKey, InterpreterSettings, Paint};
 use hayro_cmap::{BfString, WritingMode};
 use hayro_syntax::page::Resources;
 use hayro_syntax::xref::XRef;
-use kurbo::{Affine, Rect};
+use kurbo::{Affine, BezPath, Rect};
 use std::ops::Deref;
 
+#[cfg(not(target_family = "wasm"))]
+mod system;
 mod type3;
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use system::SystemText;
+#[cfg(not(target_family = "wasm"))]
+pub use system::{CjkCollection, SystemFont, SystemFontFn, SystemFontQuery};
 
 pub(crate) use hayro_font::{CharCode, Font, FontCache, FontGlyph, UNITS_PER_EM};
 pub use hayro_font::{
-    FallbackFontQuery, FontData, FontQuery, FontStretch, GlyphId, GlyphIdentifier, HintingCache,
-    OutlineFontData, OutlineGlyph, StandardFont,
+    FallbackFontQuery, FontData, FontQuery, FontStretch, GlyphId, HintingCache, StandardFont,
 };
+
+/// A glyph defined by an outline, of the PDF font or lent by a system font.
+#[derive(Clone, Debug)]
+pub struct OutlineGlyph {
+    glyph: hayro_font::OutlineGlyph,
+    #[cfg(not(target_family = "wasm"))]
+    lent: Option<system::SystemShape>,
+}
+
+impl OutlineGlyph {
+    pub(crate) fn new(glyph: hayro_font::OutlineGlyph) -> Self {
+        Self {
+            glyph,
+            #[cfg(not(target_family = "wasm"))]
+            lent: None,
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn lend(&mut self, shape: system::SystemShape, key: &mut u128) {
+        *key = shape.key;
+        self.lent = Some(shape);
+    }
+
+    /// Return the outline of the glyph, assuming an upem value of 1000.
+    pub fn outline(&self) -> BezPath {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(shape) = &self.lent {
+            return BezPath::clone(&shape.path);
+        }
+        self.glyph.outline()
+    }
+
+    /// Return the outline of the glyph hinted at `ppem`, or `None` if its font can't be hinted.
+    pub fn hinted_outline(&self, ppem: f32, cache: &HintingCache) -> Option<BezPath> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.lent.is_some() {
+            return None;
+        }
+        self.glyph.hinted_outline(ppem, cache)
+    }
+
+    /// Return the identifier of the glyph.
+    pub fn identifier(&self) -> GlyphIdentifier {
+        GlyphIdentifier {
+            glyph: self.glyph.identifier(),
+            #[cfg(not(target_family = "wasm"))]
+            lent: self.lent.as_ref().map(|shape| shape.key),
+        }
+    }
+
+    /// Return the Unicode text of the glyph, if it can be determined.
+    pub fn as_unicode(&self) -> Option<BfString> {
+        self.glyph.as_unicode()
+    }
+
+    /// Return the character code that selected this glyph.
+    pub fn char_code(&self) -> u32 {
+        self.glyph.char_code()
+    }
+}
+
+/// An identifier for the outline of a glyph and the font it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GlyphIdentifier {
+    glyph: hayro_font::GlyphIdentifier,
+    #[cfg(not(target_family = "wasm"))]
+    lent: Option<u128>,
+}
+
+impl GlyphIdentifier {
+    /// Return a key that uniquely identifies the outline of the glyph.
+    pub fn glyph_key(&self) -> u128 {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(key) = self.lent {
+            return key;
+        }
+        self.glyph.glyph_key()
+    }
+}
 
 /// A glyph that can be drawn.
 pub enum Glyph<'a> {
@@ -157,7 +243,7 @@ pub(crate) fn get_glyph<'a>(
     resources: &Resources<'a>,
 ) -> Glyph<'a> {
     match font.glyph(glyph, char_code) {
-        FontGlyph::Outline(outline) => Glyph::Outline(outline),
+        FontGlyph::Outline(outline) => Glyph::Outline(OutlineGlyph::new(outline)),
         FontGlyph::Type3(glyph) => {
             let nesting_depth = ctx.nesting_depth().saturating_add(1);
 

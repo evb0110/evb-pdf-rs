@@ -472,6 +472,7 @@ dependencies = [
  "moxcms",
  "rustc-hash",
  "siphasher",
+ "skrifa 0.50.0",
  "smallvec",
 ]
 

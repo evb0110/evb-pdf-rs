@@ -33,6 +33,9 @@ pub(crate) const MAX_NESTED_INTERPRETATION_DEPTH: u32 = 50;
 pub(crate) struct FontCodeTable {
     single_byte: Box<[Option<CachedCodeInfo>; 256]>,
     multi_byte: FxHashMap<(u32, u8), CachedCodeInfo>,
+    /// For a font that the PDF does not carry.
+    #[cfg(not(target_family = "wasm"))]
+    system: Option<crate::font::SystemText>,
 }
 
 #[derive(Clone, Debug)]
@@ -44,6 +47,9 @@ pub(crate) struct CachedCodeInfo {
     /// Pre-resolved outline glyph and its precomputed `glyph_key()`, or `None`
     /// for Type 3 fonts whose glyphs capture dynamic graphics state.
     pub(crate) outline: Option<(OutlineGlyph, u128)>,
+    /// Whether the system was asked for a better outline.
+    #[cfg(not(target_family = "wasm"))]
+    settled: bool,
 }
 
 impl FontCodeTable {
@@ -51,22 +57,35 @@ impl FontCodeTable {
         Self {
             single_byte: Box::new(core::array::from_fn(|_| None)),
             multi_byte: FxHashMap::default(),
+            #[cfg(not(target_family = "wasm"))]
+            system: None,
         }
     }
 
     #[inline]
-    pub(crate) fn get_or_compute(&mut self, font: &Font<'_>, code: CharCode) -> &CachedCodeInfo {
-        if code.len == 1 {
-            let slot = &mut self.single_byte[code.value as usize];
-            if slot.is_none() {
-                *slot = Some(Self::compute(font, code));
-            }
-            slot.as_ref().expect("populated above")
+    pub(crate) fn get_or_compute(
+        &mut self,
+        font: &Font<'_>,
+        code: CharCode,
+        #[cfg_attr(target_family = "wasm", expect(unused_variables))] visible: bool,
+    ) -> &CachedCodeInfo {
+        let info = if code.len == 1 {
+            self.single_byte[code.value as usize].get_or_insert_with(|| Self::compute(font, code))
         } else {
             self.multi_byte
                 .entry((code.value, code.len))
                 .or_insert_with(|| Self::compute(font, code))
+        };
+        // Hidden text, such as that of a scan, needs no shapes.
+        #[cfg(not(target_family = "wasm"))]
+        if visible
+            && !info.settled
+            && let Some(system) = &self.system
+        {
+            info.settled = true;
+            system.settle(font, code, info);
         }
+        info
     }
 
     fn compute(font: &Font<'_>, code: CharCode) -> CachedCodeInfo {
@@ -77,7 +96,7 @@ impl FontCodeTable {
         let outline = match font.glyph(glyph_id, code) {
             crate::font::FontGlyph::Outline(outline) => {
                 let key = outline.identifier().glyph_key();
-                Some((outline, key))
+                Some((OutlineGlyph::new(outline), key))
             }
             crate::font::FontGlyph::Type3(_) => None,
         };
@@ -87,6 +106,8 @@ impl FontCodeTable {
             glyph_id,
             glyph_stretch,
             outline,
+            #[cfg(not(target_family = "wasm"))]
+            settled: false,
         }
     }
 }
@@ -119,12 +140,23 @@ impl<'a> InterpreterCache<'a> {
         }
     }
 
-    pub(crate) fn code_table_for(&self, key: u128) -> Arc<Mutex<FontCodeTable>> {
+    pub(crate) fn code_table_for(
+        &self,
+        font_dict: &Dict<'_>,
+        #[cfg_attr(target_family = "wasm", expect(unused_variables))]
+        settings: &InterpreterSettings,
+    ) -> Arc<Mutex<FontCodeTable>> {
         self.font_code_cache
             .lock()
             .unwrap()
-            .entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(FontCodeTable::new())))
+            .entry(font_dict.cache_key())
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(FontCodeTable {
+                    #[cfg(not(target_family = "wasm"))]
+                    system: crate::font::SystemText::new(font_dict, settings),
+                    ..FontCodeTable::new()
+                }))
+            })
             .clone()
     }
 }
@@ -478,7 +510,9 @@ impl<'a> Context<'a> {
         );
 
         if let Some(resolved) = resolved {
-            let table = self.interpreter_cache.code_table_for(font_dict.cache_key());
+            let table = self
+                .interpreter_cache
+                .code_table_for(font_dict, &self.settings);
             Some(TextStateFont::Font(resolved, table))
         } else {
             (self.settings.warning_sink)(InterpreterWarning::UnsupportedFont);
