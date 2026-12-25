@@ -141,7 +141,7 @@ export function createPdfEngineDocument({
                     return null;
                 }
                 const { width, height } = size;
-                const { pixels } = await awaitWithAbort(
+                const { pixels, partial } = await awaitWithAbort(
                     readTile(
                         {
                             pageNumber,
@@ -156,7 +156,7 @@ export function createPdfEngineDocument({
                     ),
                     active,
                 );
-                return pixels?.byteLength === width * height * 4 ? { width, height, pixels } : null;
+                return pixels?.byteLength === width * height * 4 ? { width, height, pixels, ...(partial ? { partial } : {}) } : null;
             },
             render(options) {
                 return renderPdfPageTiles(pageNumber, options, readTile, signal);

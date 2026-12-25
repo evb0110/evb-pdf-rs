@@ -1659,6 +1659,34 @@ fn only_a_page_that_draws_a_partial_picture_is_partial() {
 }
 
 #[test]
+fn a_session_says_when_its_last_tile_lacks_rows() {
+    let page = |rows: usize| {
+        scan_pdf(
+            &[&scan_image(
+                "/Width 100 /Height 100 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+                &flate_plane(100 * rows, 53),
+            )],
+            &["q 100 0 0 100 0 0 cm /Scan Do Q"],
+            "/XObject << /Scan 1 0 R >>",
+        )
+    };
+    let render = encode_render(100, 100, 1, [1., 0., 0., -1., 0., 100.]);
+    let mut session = TileSession::new();
+    for (rows, partial) in [(90, true), (100, false), (90, true)] {
+        session.handle_request(&encode_open(&page(rows))).unwrap();
+        assert!(!session.drew_partial(), "{rows} rows, opened");
+        // The second tile reads the kept picture.
+        for _ in 0..2 {
+            let pixels = session.handle_request(&render).unwrap();
+            assert_eq!(pixels.len(), 100 * 100 * 4);
+            assert_eq!(session.drew_partial(), partial, "{rows} rows");
+        }
+    }
+    session.handle_request(&encode_close()).unwrap();
+    assert!(!session.drew_partial());
+}
+
+#[test]
 fn a_damaged_opacity_plane_keeps_the_rows_that_both_planes_have() {
     let mask = flate_plane(6000 * 2000, 255);
     let mut page = SinglePageSlice::open_with_image_budget(

@@ -131,6 +131,7 @@ export const PDF_ENGINE_WORKER_TO_MAIN_SCHEMA = v.variant('type', [
         id: positiveSafeInteger,
         ok: v.literal(true),
         pixels: tilePixelsResultSchema,
+        partial: v.exactOptional(v.literal(true)),
     }),
     v.strictObject({
         type: v.literal('tile-result'),

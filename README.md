@@ -115,6 +115,8 @@ try {
 }
 ```
 
+A picture whose data ends early is shown with blank last rows. The result then has `partial: true`, and so has the task of `page.render`. Tell the reader, and do not store such a page as if it were complete.
+
 ### Password-Protected Documents
 
 - **Owner-locked PDFs (empty user password)** decrypt automatically on `evb-pdf-reader.wasm` without supplying `password`.

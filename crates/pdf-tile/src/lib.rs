@@ -550,6 +550,7 @@ impl SinglePageSlice {
 pub struct TileSession {
     slice: Option<SinglePageSlice>,
     scratch: Option<RenderScratch>,
+    drew_partial: bool,
 }
 
 impl TileSession {
@@ -558,6 +559,7 @@ impl TileSession {
         Self {
             slice: None,
             scratch: None,
+            drew_partial: false,
         }
     }
 
@@ -565,6 +567,12 @@ impl TileSession {
     pub fn close(&mut self) {
         self.slice = None;
         self.scratch = None;
+    }
+
+    /// Whether the last request drew a picture whose data ends early. Its last
+    /// rows are blank in the tile, see [`Rendered::Partial`].
+    pub const fn drew_partial(&self) -> bool {
+        self.drew_partial
     }
 
     /// Whether a single-page slice is currently open.
@@ -592,6 +600,7 @@ impl TileSession {
     }
 
     fn handle_operation(&mut self, operation: u32, request: &[u8]) -> Result<Vec<u8>, NativeError> {
+        self.drew_partial = false;
         match operation {
             OP_OPEN => {
                 // Always clear any previously open slice before validating/opening the new one.
@@ -636,10 +645,11 @@ impl TileSession {
                     read_f64_le(request, 64),
                 ];
                 let scratch = self.scratch.get_or_insert_with(RenderScratch::default);
-                // The browser only shows tiles. Its protocol has no room for a notice.
-                slice
-                    .render_tile_with_scratch(scratch, width, height, background, matrix)
-                    .map(|tile| tile.shown().0)
+                let tile =
+                    slice.render_tile_with_scratch(scratch, width, height, background, matrix)?;
+                let (pixels, partial) = tile.shown();
+                self.drew_partial = partial;
+                Ok(pixels)
             }
             OP_CLOSE => {
                 if request.len() != REQUEST_HEADER_BYTES {
