@@ -332,6 +332,17 @@ impl SinglePageSlice {
         result
     }
 
+    /// Whether a picture that a job drew since it opened the page may lack
+    /// detail. All its rows are there, so the pixels are complete, but its
+    /// JPEG ends without scans that add detail. An encoder can do that on
+    /// purpose, or the file was cut there. Only the job can tell its user.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn may_lack_detail(&self) -> bool {
+        self.pdf
+            .with_dependent(|_, cache| cache.bands.budget.has_less_detail())
+    }
+
     fn render_tile_with_scratch(
         &mut self,
         scratch: &mut RenderScratch,

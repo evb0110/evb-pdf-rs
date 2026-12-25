@@ -2961,91 +2961,124 @@ fn a_job_with_its_own_decoder_gets_the_same_verdict() {
     }
 }
 
-fn jpeg_is_whole(jpeg: &[u8], (width, height): (u32, u32)) -> bool {
+/// The verdict on a JPEG in a job. `Err` tells that rows are missing, `Ok(true)`
+/// that detail may be.
+fn jpeg_verdict(jpeg: &[u8], (width, height): (u32, u32)) -> Result<bool, ()> {
     let image = scan_image(
         &format!("/Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode"),
         jpeg,
     );
     let page = scan_pdf(&[&image], &[SCAN_DRAW], "/XObject << /Scan 1 0 R >>");
-    let accepted = job_accepts(page);
+    let accepted = job_accepts(page.clone());
+    let mut page =
+        SinglePageSlice::open_with_image_budget(page, evb_pdf_tile::ImageBudget::for_job())
+            .unwrap();
+    assert!(!page.may_lack_detail());
+    let (white, matrix) = (TileBackground::OpaqueWhite, [1., 0., 0., -1., 0., 100.]);
+    let _ = page.render_tile(100, 100, white, matrix).unwrap();
     let data = CodecData::Jpeg {
         data: jpeg,
         width,
         height,
     };
     assert_eq!(!data.is_cut(), accepted);
-    accepted
+    assert_eq!(data.may_lack_detail(), page.may_lack_detail());
+    if accepted {
+        Ok(page.may_lack_detail())
+    } else {
+        assert!(!page.may_lack_detail());
+        Err(())
+    }
 }
 
-/// A name, the JPEG, its size, and where to cut it.
-type CutCase<'a> = (&'a str, &'a [u8], (u32, u32), &'a [usize]);
+fn jpeg_is_whole(jpeg: &[u8], size: (u32, u32)) -> bool {
+    jpeg_verdict(jpeg, size) == Ok(false)
+}
+
+/// A name, the JPEG, its size, where a cut loses rows, and where it may cost no
+/// more than detail.
+type CutCase<'a> = (&'a str, &'a [u8], (u32, u32), &'a [usize], &'a [usize]);
 
 #[test]
 fn an_end_marker_does_not_make_a_cut_jpeg_whole() {
     let (base, progressive) = (codec_data("base.jpg"), codec_data("prog.jpg"));
     let (spectral, gray) = (codec_data("spectral.jpg"), codec_data("prog-gray.jpg"));
     let small = (43, 49);
-    // The cuts lie inside of scans and between them. The last scan of the
-    // progressive picture begins at 4233, and only adds precision.
+    // A cut between two scans of a progressive picture is also what a whole
+    // file looks like whose encoder left out the detail. A scan that only adds
+    // bits (from 2744 in the first progressive one) is not followed. A cut in a
+    // table (3934 in the gray one) hides the end marker.
     let cases: [CutCase; 8] = [
-        ("base", &base, (128, 128), &[900, 2000, 3700, 6000, 7180]),
+        (
+            "base",
+            &base,
+            (128, 128),
+            &[900, 2000, 3700, 6000, 7180],
+            &[],
+        ),
         (
             "progressive",
             &progressive,
             (128, 128),
-            &[
-                487, 900, 1346, 1379, 1426, 2000, 2744, 3400, 4069, 4153, 4233,
-            ],
+            &[300, 456, 900, 1322, 1356, 1389, 2000, 2707],
+            &[458, 487, 1346, 1379, 1426, 2744, 3400, 4069, 4153, 4233],
         ),
         // This one sends the color at once and then all detail of a component.
-        // A cut between its scans is also what a whole file looks like whose
-        // encoder left out the detail, so that is refused as well.
         (
             "progressive without later bits",
             &spectral,
             (128, 128),
-            &[314, 536, 3628, 6710, 6743],
+            &[314, 485, 3628, 6686],
+            &[487, 536, 6710, 6743],
         ),
         (
             "gray progressive",
             &gray,
             (128, 128),
-            &[257, 815, 1911, 3232, 3934, 3968],
+            &[257, 815, 1911, 3934],
+            &[374, 1247, 2565, 3232, 3968],
         ),
         (
             "interleaved",
             include_bytes!("fixtures/red-blue-interleaved.jpg"),
             small,
             &[320, 347, 370],
+            &[],
         ),
         (
             "planar",
             include_bytes!("fixtures/red-blue-planar.jpg"),
             small,
             &[262, 285, 360, 372, 447],
+            &[],
         ),
         (
             "mixed, with restarts",
             include_bytes!("fixtures/red-blue-mixed.jpg"),
             small,
             &[350, 397, 480],
+            &[],
         ),
         (
             "restarts",
             include_bytes!("fixtures/red-blue-restart.jpg"),
             small,
             &[300, 357, 440, 461, 545],
+            &[],
         ),
     ];
-    for (name, jpeg, size, cuts) in cases {
+    for (name, jpeg, size, cuts, doubtful) in cases {
         assert!(jpeg_is_whole(jpeg, size), "{name}");
         // Bytes that do not belong there cost nothing.
         let header = 4 + usize::from(jpeg[5]);
         let odd = [&jpeg[..header], &[0x11; 8], &jpeg[header..]].concat();
         assert!(jpeg_is_whole(&odd, size), "{name}: odd header");
+        let closed = |cut| [&jpeg[..cut], &[0xff, 0xd9]].concat();
         for &cut in cuts {
-            let closed = [&jpeg[..cut], &[0xff, 0xd9]].concat();
-            assert!(!jpeg_is_whole(&closed, size), "{name}: {cut}");
+            assert_eq!(jpeg_verdict(&closed(cut), size), Err(()), "{name}: {cut}");
+        }
+        for &cut in doubtful {
+            assert_eq!(jpeg_verdict(&closed(cut), size), Ok(true), "{name}: {cut}");
         }
     }
 }

@@ -15,6 +15,8 @@ use crate::validate::{
 };
 use crate::MAX_IMAGE_DECODED_BYTES;
 
+mod jpeg_scan;
+
 /// The data of one codec, without the filters around it.
 #[derive(Debug, Clone, Copy)]
 pub enum CodecData<'a> {
@@ -62,6 +64,23 @@ impl CodecData<'_> {
             } => jpeg_is_cut(data, width, height, &ImageBudget::for_job()),
             Self::Jpx(data) => jpx_is_cut(data),
         }
+    }
+
+    /// Whether a picture that is not cut may still lack detail, see
+    /// [`crate::SinglePageSlice::may_lack_detail`].
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn may_lack_detail(self) -> bool {
+        let Self::Jpeg {
+            data,
+            width,
+            height,
+        } = self
+        else {
+            return false;
+        };
+        let budget = ImageBudget::for_job();
+        !jpeg_is_cut(data, width, height, &budget) && budget.has_less_detail()
     }
 }
 
@@ -250,25 +269,35 @@ fn jpeg_headers(data: &[u8]) -> Option<JpegHeaders> {
     }
 }
 
-/// Whether scans are missing in front of the end marker: a component without
-/// any, or, in a progressive picture, coefficients without a scan or without
-/// their last bits. An encoder may leave out a scan that holds only zeros, but
-/// such a file looks the same as a cut one, and common encoders never do it.
-fn jpeg_lacks_scans(data: &[u8], frame: usize, scan: usize) -> Option<bool> {
+/// What a JPEG with an end marker lacks in front of it.
+enum JpegLoss {
+    Nothing,
+    /// Coefficients without a scan, or without their last bits. An encoder may
+    /// leave them out on purpose, and then the file looks the same as one that
+    /// was cut between two scans.
+    Detail,
+    /// A component without any scan, or the end of a scan.
+    Rows,
+}
+
+/// `None` if the scans cannot be followed.
+fn jpeg_loss(data: &[u8], frame: usize, scan: usize) -> Option<JpegLoss> {
+    const NO_SCAN: u8 = u8::MAX;
     let progressive = is_progressive(data, frame);
     let count = usize::from(*data.get(frame + 9)?);
     let components = data.get(frame + 10..frame + 10 + 3 * count)?;
-    // How many low bits of each coefficient are still to come, or one if it
-    // had no scan yet.
-    let mut open = vec![[1u8; 64]; count];
+    // How many low bits of each coefficient are still to come.
+    let mut open = vec![[NO_SCAN; 64]; count];
+    let mut last_scan = scan;
     let mut at = scan;
     loop {
         at += data.get(at..)?.iter().position(|byte| *byte == 0xff)?;
         match data.get(at + 1)? {
             0xff => at += 1,
             0x00 | 0x01 | 0xd0..=0xd8 => at += 2,
-            0xd9 => return Some(open.iter().flatten().any(|bits| *bits > 0)),
+            0xd9 => break,
             0xda => {
+                last_scan = at;
                 let end = at + 5 + 2 * usize::from(*data.get(at + 4)?);
                 let [first, last, precision] = *data.get(end..)?.first_chunk::<3>()?;
                 let (coefficients, bits) = if progressive {
@@ -289,6 +318,15 @@ fn jpeg_lacks_scans(data: &[u8], frame: usize, scan: usize) -> Option<bool> {
             _ => at += 2 + u16_at(data, at + 2)?,
         }
     }
+    Some(if open.iter().flatten().all(|bits| *bits == 0) {
+        JpegLoss::Nothing
+    } else if open.iter().any(|open| open[0] == NO_SCAN)
+        || jpeg_scan::holds_all_blocks(data, frame, last_scan).is_none()
+    {
+        JpegLoss::Rows
+    } else {
+        JpegLoss::Detail
+    })
 }
 
 fn is_progressive(data: &[u8], frame: usize) -> bool {
@@ -317,14 +355,19 @@ fn jpeg_is_cut(data: &[u8], width: u32, height: u32, budget: &ImageBudget) -> bo
         if !budget.is_job() {
             return false;
         }
-        if jpeg_lacks_scans(data, frame, scan).unwrap_or(true) {
-            return true;
-        }
-        // The decoder does not tell where a progressive scan ran out of data.
-        // Since a later scan is then missing too, only the last one can hide
-        // it, and that one holds no more than detail of one component.
-        if is_progressive(data, frame) {
-            return false;
+        match jpeg_loss(data, frame, scan) {
+            None | Some(JpegLoss::Rows) => return true,
+            Some(JpegLoss::Detail) => {
+                budget.note_less_detail();
+                return false;
+            }
+            // The decoder does not tell where a progressive scan ran out of
+            // data. If that was not the last one, scans are missing too. A cut
+            // inside the last one stays unseen. What it costs depends on what
+            // the encoder sent last: often the last bits of one component, but
+            // it can be more, and of several components.
+            Some(JpegLoss::Nothing) if is_progressive(data, frame) => return false,
+            Some(JpegLoss::Nothing) => {}
         }
     } else if has_inner_markers {
         // The decoder takes any marker for the end of a part, so with more than

@@ -140,6 +140,8 @@ struct PendingChunk {
     font_name: Option<String>,
     has_eol: bool,
     is_actual_text: bool,
+    /// Whether nothing in it is painted.
+    hidden: bool,
     has_content: bool,
     space_count: u32,
     space_width_sum: f64,
@@ -194,6 +196,7 @@ impl Default for PendingChunk {
             font_name: None,
             has_eol: false,
             is_actual_text: false,
+            hidden: false,
             has_content: false,
             space_count: 0,
             space_width_sum: 0.0,
@@ -267,6 +270,12 @@ struct TextExtractor<'a, 'b, S: ByteSource> {
     fonts: FontCache,
     items: Vec<PdfTextContentEntry>,
     output_bytes: usize,
+    /// The last item with text at each place, to find a second copy of it.
+    // The key is a hash with the type of an object id, and the value a number,
+    // because the web module already has this map.
+    placed: HashMap<ObjectId, u32>,
+    /// Whether the last item was such a copy.
+    in_copy: bool,
     styles: BTreeMap<String, PdfTextStyle>,
     font_char_widths: HashMap<String, BTreeMap<String, Option<u16>>>,
     has_unsupported_actual_text: bool,
@@ -300,6 +309,8 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             fonts: FontCache::new(context.limits, context.options, context.session_fonts),
             items: Vec::new(),
             output_bytes: 0,
+            placed: HashMap::new(),
+            in_copy: false,
             styles: BTreeMap::new(),
             font_char_widths: HashMap::new(),
             has_unsupported_actual_text: false,
@@ -408,8 +419,18 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         }
     }
 
-    fn push_entry(&mut self, entry: PdfTextContentEntry) -> Result<(), Decline> {
-        if let PdfTextContentEntry::Item(ref item) = entry {
+    // One copy: the web modules are close to their size limit.
+    #[inline(never)]
+    fn push_entry(&mut self, mut entry: PdfTextContentEntry) -> Result<(), Decline> {
+        if let PdfTextContentEntry::Item(ref mut item) = entry {
+            if self.options.keeps_readable_text() && self.is_copy(item) {
+                // A copy that comes word by word can bring the line's end.
+                if !item.has_eol || self.text_end == TextEnd::LineStart {
+                    return Ok(());
+                }
+                item.str.clear();
+                (item.width, item.height, item.space_width) = (0.0, 0.0, None);
+            }
             let new_line = std::mem::take(&mut self.pending_boundary_eol);
             let need_space = self.text_end == TextEnd::Omission
                 && !item.str.is_empty()
@@ -429,6 +450,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                     has_eol: new_line,
                     actual_text: false,
                     space_width: None,
+                    hidden: false,
                 }))?;
             }
             if item.has_eol {
@@ -438,8 +460,50 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             } else if !item.str.is_empty() {
                 self.text_end = TextEnd::Word;
             }
+            if !item.str.is_empty() {
+                self.placed.insert(place(item), self.items.len() as u32);
+            }
         }
         self.push_entry_raw(entry)
+    }
+
+    /// Whether the page already has this text at this place. Some writers draw
+    /// a text twice, mostly an invisible one behind a scan. Like in other
+    /// readers, Find and Copy get it once.
+    fn is_copy(&mut self, item: &PdfTextItem) -> bool {
+        // An item without text only ends a line, and a space after a space
+        // parts nothing, so they go with the text before them.
+        let blank = item.str.trim().is_empty();
+        if item.str.is_empty() || (blank && self.in_copy && self.text_end != TextEnd::Word) {
+            return self.in_copy;
+        }
+        self.in_copy = false;
+        // A space at the place of another can still part two words, when an
+        // accent was drawn between them.
+        if blank && self.text_end == TextEnd::Word {
+            return false;
+        }
+        let first = self.placed.get(&place(item));
+        let Some(PdfTextContentEntry::Item(first)) =
+            first.and_then(|&at| self.items.get_mut(at as usize))
+        else {
+            return false;
+        };
+        let same_extent =
+            (first.width - item.width).abs() < 0.01 && (first.height - item.height).abs() < 0.01;
+        if first.str != item.str || (first.hidden == item.hidden && !same_extent) {
+            return false;
+        }
+        // Hidden text can be spaced differently, so the selection has to
+        // follow the text that is seen.
+        if first.hidden && !item.hidden {
+            *first = PdfTextItem {
+                has_eol: first.has_eol,
+                ..item.clone()
+            };
+        }
+        self.in_copy = true;
+        true
     }
 
     fn push_entry_raw(&mut self, entry: PdfTextContentEntry) -> Result<(), Decline> {
@@ -1490,9 +1554,12 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         font: &ResolvedFont,
         chunk: &mut PendingChunk,
     ) -> Result<(), Decline> {
+        let hidden = matches!(state.rendering_mode, 3 | 7);
         if chunk.initialized {
+            chunk.hidden &= hidden;
             return Ok(());
         }
+        chunk.hidden = hidden;
         if self.intersector.is_none() {
             self.styles
                 .entry(font.style_name.clone())
@@ -1872,6 +1939,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 has_eol: true,
                 actual_text: false,
                 space_width: None,
+                hidden: false,
             }))?;
         }
         Ok(())
@@ -1898,6 +1966,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             has_eol: false,
             actual_text: false,
             space_width: None,
+            hidden: false,
         }))
     }
 
@@ -1937,6 +2006,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             has_eol: chunk.has_eol,
             actual_text: chunk.is_actual_text,
             space_width,
+            hidden: chunk.hidden,
         };
         chunk.initialized = false;
         chunk.is_actual_text = false;
@@ -1975,6 +2045,17 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         }
         Ok(())
     }
+}
+
+/// A hash of where an item stands and how large it is, to a hundredth of a unit.
+fn place(item: &PdfTextItem) -> ObjectId {
+    let hash = item.transform.iter().fold(0u64, |hash, value| {
+        let value = (value * 100.0).round() as i64 as u64;
+        (hash ^ value)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(29)
+    });
+    (hash as u32, (hash >> 32) as u16)
 }
 
 /// Page units per text unit along the writing direction.
