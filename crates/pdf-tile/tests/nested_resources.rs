@@ -1,4 +1,4 @@
-use evb_pdf_tile::{SinglePageSlice, TileBackground};
+use evb_pdf_tile::{Rendered, SinglePageSlice, TileBackground};
 
 /// A page of 100 by 100 points that draws the form `/Fm`. The page names a
 /// black picture `/Im`, a gray `/Cs`, a pattern `/Pt`, a state `/Gs` and the
@@ -68,6 +68,7 @@ fn dark_pixels(pdf: &[u8]) -> usize {
             TileBackground::OpaqueWhite,
             [1.0, 0.0, 0.0, -1.0, 0.0, 100.0],
         )
+        .and_then(Rendered::complete)
         .unwrap();
     pixels.chunks_exact(4).filter(|pixel| pixel[0] < 64).count()
 }
