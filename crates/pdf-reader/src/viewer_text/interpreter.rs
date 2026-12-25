@@ -953,7 +953,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 // Other viewers ignore an operator that closes what is not open.
                 Err(Decline::InvalidNesting) if tolerant => {}
                 Err(Decline::MalformedOperator | Decline::ShowWithoutFont) if tolerant => {
-                    self.has_unmapped_text = true;
+                    self.note_gap(&mut chunk, &mut two_last_chars, &mut two_last_chars_pos)?;
                     // The text after a lost font operator is in an unknown font.
                     if op == "Tf"
                         || matches!(
@@ -1300,12 +1300,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 }
                 if category.is_whitespace || omitted {
                     if omitted {
-                        self.has_unmapped_text = true;
-                        self.flush_chunk(chunk)?;
-                        reset_last_chars(two_last_chars, two_last_chars_pos);
-                        if self.text_end == TextEnd::Word {
-                            self.text_end = TextEnd::Omission;
-                        }
+                        self.note_gap(chunk, two_last_chars, two_last_chars_pos)?;
                     } else {
                         if self.options.include_char_metrics
                             && !vertical
@@ -1898,6 +1893,24 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         chunk.has_content = false;
         chunk.reset_space_metrics();
         self.push_entry(PdfTextContentEntry::Item(item))
+    }
+
+    /// Text may be missing here, so the words around this place stay apart.
+    // One copy: the web modules are close to their size limit.
+    #[inline(never)]
+    fn note_gap(
+        &mut self,
+        chunk: &mut PendingChunk,
+        two_last_chars: &mut [char; 2],
+        two_last_chars_pos: &mut usize,
+    ) -> Result<(), Decline> {
+        self.has_unmapped_text = true;
+        self.flush_chunk(chunk)?;
+        reset_last_chars(two_last_chars, two_last_chars_pos);
+        if self.text_end == TextEnd::Word {
+            self.text_end = TextEnd::Omission;
+        }
+        Ok(())
     }
 
     fn close_actual_text_frame(

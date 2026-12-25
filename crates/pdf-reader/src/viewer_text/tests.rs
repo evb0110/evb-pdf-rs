@@ -7041,6 +7041,12 @@ fn a_shown_page_keeps_the_text_around_damaged_content() {
         (b"BT /F1 12 Tf 72 720 Td (One) Tj 0 -20 Td (Two) Tj ET 1 0 ] 0 rg BT /F1 12 Tf 72 680 Td (Three) Tj ET", "One\nTwo\nThree", false),
         (b"BT /F1 12 Tf 72 720 Td (One) Tj BOGUS 0 -20 Td (Two) Tj ET", "One\nTwo", true),
         (b"BT /F1 12 Tf 72 720 Td (One) Tj 12 Tj 0 -20 Td (Two) Tj ET", "One\nTwo", true),
+        // Lost text in the middle of a line does not join the words around it.
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj 12 Tj (Two) Tj ET", "One Two", true),
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj 12 TJ (Two) Tj ET", "One Two", true),
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj (lost) Tq (Two) Tj ET", "One Two", true),
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj 1 Td (Two) Tj ET", "One Two", true),
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj 12 Tj 12 Tj (Two) Tj 12 Tj ET", "One Two", true),
         // Nothing after an unclosed string is certain.
         (b"BT /F1 12 Tf 72 720 Td (One) Tj ET (BT (Two) Tj ET", "One", true),
         (b"BT /F1 12 Tf 72 720 Td (One) Tj ET 7", "One", true),
