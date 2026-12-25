@@ -979,7 +979,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                         }
                         let vertical = lost.font.as_ref().is_some_and(|font| font.is_vertical());
                         let advance = lost.font_size * if vertical { -0.5 } else { 0.5 };
-                        self.note_lost_text(&lost, vertical, advance)?;
+                        self.note_lost_text(lost, vertical, advance)?;
                     }
                 }
                 outcome => outcome?,
@@ -1098,21 +1098,21 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
     /// Tells the links that the text at the pen, `advance` long, is missing.
     fn note_lost_text(
         &mut self,
-        state: &TextState,
+        mut pen: TextState,
         vertical: bool,
         advance: f64,
     ) -> Result<(), Decline> {
         let Some(intersector) = self.intersector.as_deref_mut() else {
             return Ok(());
         };
-        let mut middle = state.clone();
-        if vertical {
-            middle.translate_text_matrix(0.0, 0.5 * advance)?;
+        let (x, y) = if vertical {
+            (0.0, 0.5 * advance)
         } else {
-            middle.translate_text_matrix(0.5 * advance * state.text_h_scale, 0.0)?;
-        }
-        let at = middle.current_text_transform()?;
-        intersector.add_unmapped_glyph(at.e, at.f)
+            (0.5 * advance * pen.text_h_scale, 0.0)
+        };
+        pen.translate_text_matrix(x, y)?;
+        let middle = pen.current_text_transform()?;
+        intersector.add_unmapped_glyph(middle.e, middle.f)
     }
 
     fn ensure_state_font(
@@ -1339,7 +1339,9 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                     if omitted {
                         self.has_unmapped_text = true;
                         self.unmapped_glyphs += 1;
-                        self.note_lost_text(state, vertical, scaled_dim)?;
+                        if self.intersector.is_some() {
+                            self.note_lost_text(state.clone(), vertical, scaled_dim)?;
+                        }
                         self.flush_chunk(chunk)?;
                         reset_last_chars(two_last_chars, two_last_chars_pos);
                         if self.text_end == TextEnd::Word {
