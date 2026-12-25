@@ -2977,13 +2977,16 @@ fn jpeg_is_whole(jpeg: &[u8], (width, height): (u32, u32)) -> bool {
     accepted
 }
 
+/// A name, the JPEG, its size, and where to cut it.
+type CutCase<'a> = (&'a str, &'a [u8], (u32, u32), &'a [usize]);
+
 #[test]
 fn an_end_marker_does_not_make_a_cut_jpeg_whole() {
     let (base, progressive) = (codec_data("base.jpg"), codec_data("prog.jpg"));
     let small = (43, 49);
     // The cuts lie inside of scans and between them. The last scan of the
     // progressive picture begins at 4233, and only adds precision.
-    let cases: [(&str, &[u8], (u32, u32), &[usize]); 6] = [
+    let cases: [CutCase; 6] = [
         ("base", &base, (128, 128), &[900, 2000, 3700, 6000, 7180]),
         (
             "progressive",
