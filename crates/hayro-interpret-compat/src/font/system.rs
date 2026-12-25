@@ -9,9 +9,9 @@ use crate::context::CachedCodeInfo;
 use crate::{InterpreterSettings, InterpreterWarning, WarningSinkFn};
 use hayro_cmap::{BfString, CidFamily};
 use hayro_syntax::object::dict::keys::{
-    BASE_FONT, CIDSYSTEMINFO, DESCENDANT_FONTS, DIFFERENCES, ENCODING, FLAGS, FONT_DESC, FONT_FILE,
-    FONT_FILE2, FONT_FILE3, FONT_WEIGHT, ITALIC_ANGLE, ORDERING, REGISTRY, SUBTYPE, TYPE0, TYPE1,
-    TYPE3,
+    BASE_ENCODING, BASE_FONT, CIDSYSTEMINFO, DESCENDANT_FONTS, DIFFERENCES, ENCODING, FLAGS,
+    FONT_DESC, FONT_FILE, FONT_FILE2, FONT_FILE3, FONT_WEIGHT, ITALIC_ANGLE, ORDERING, REGISTRY,
+    SUBTYPE, TYPE0, TYPE1, TYPE3,
 };
 use hayro_syntax::object::{Array, Dict, Name, Object, String as PdfString};
 use kurbo::BezPath;
@@ -20,13 +20,17 @@ use skrifa::raw::tables::gsub::{SingleSubst, SubstitutionSubtables};
 use skrifa::string::{LocalizedStrings, StringId};
 use skrifa::{DrawMemory, PathSink, ScalerFont, Tag};
 use std::ops::Deref;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 const SERIF: u32 = 1 << 1;
 const FIXED_PITCH: u32 = 1 << 0;
 const ITALIC: u32 = 1 << 6;
+const SYMBOLIC: u32 = 1 << 2;
 const FORCE_BOLD: u32 = 1 << 18;
+
+/// Codes that `WinAnsiEncoding` leaves free. PDF 32000-1, D.2: they show a bullet.
+const FREE_IN_WIN_ANSI: [u32; 6] = [0x7F, 0x81, 0x8D, 0x8F, 0x90, 0x9D];
 
 /// Finds an installed font for a character of a font that the PDF does not carry.
 /// It must not panic: it is called while the page's fonts are locked.
@@ -207,22 +211,36 @@ fn postscript_name(font: &skrifa::Font) -> String {
 }
 
 /// What is drawn in place of a glyph of the PDF font: a glyph of a system font,
-/// or nothing. It does not hold the outline, which the renderer keeps once for
-/// all fonts of a page.
+/// or nothing.
 #[derive(Clone)]
-pub(super) struct SystemShape(Option<(SystemFont, skrifa::GlyphId)>);
+pub(super) struct SystemShape(Option<LentGlyph>);
+
+#[derive(Clone)]
+struct LentGlyph {
+    font: SystemFont,
+    glyph: skrifa::GlyphId,
+    /// The outline from the search, for the first who draws it. The renderer keeps
+    /// it from then on, once for all fonts of a page.
+    found: Arc<Mutex<Option<BezPath>>>,
+}
 
 impl SystemShape {
+    const NOTHING: Self = Self(None);
+
     pub(super) fn key(&self) -> u128 {
         // Keys of glyphs that are not lent are 128-bit hashes.
-        self.0.as_ref().map_or(u128::MAX, |(font, glyph)| {
-            (u128::from(font.0.id) << 32) | u128::from(glyph.to_u32())
+        self.0.as_ref().map_or(u128::MAX, |lent| {
+            (u128::from(lent.font.0.id) << 32) | u128::from(lent.glyph.to_u32())
         })
     }
 
     pub(super) fn outline(&self) -> BezPath {
-        (self.0.as_ref())
-            .and_then(|(font, glyph)| font.outline(*glyph))
+        let Some(lent) = &self.0 else {
+            return BezPath::new();
+        };
+        let found = lent.found.lock().ok().and_then(|mut found| found.take());
+        found
+            .or_else(|| lent.font.outline(lent.glyph))
             .unwrap_or_default()
     }
 }
@@ -243,8 +261,13 @@ pub(crate) struct SystemText {
     pictures: bool,
     /// Whether that font has all glyphs of the PDF font, because it takes its place.
     complete: bool,
-    /// Codes that a simple font says it has no glyph for.
-    unused: Vec<u32>,
+    /// The codes that a simple font names itself, and whether it says that it
+    /// has a glyph for them.
+    named: Vec<(u32, bool)>,
+    /// Whether the free codes of `WinAnsiEncoding` show a bullet.
+    free_codes_are_bullets: bool,
+    /// The signs of a simple font whose built-in stand-in would draw letters.
+    signs: Option<Signs>,
 }
 
 impl std::fmt::Debug for SystemText {
@@ -285,6 +308,12 @@ impl SystemText {
         let named = |words: &[&str]| words.iter().any(|word| lower.contains(word));
         let flags = descriptor.get::<u32>(FLAGS).unwrap_or(0);
         let pictures = named(&["symbol", "dingbats"]);
+        let face = name.rsplit(|byte| *byte == b'+').next().unwrap_or(&name);
+        let face = face.split(|byte| *byte == b',').next().unwrap_or(face);
+        let encoding = (!composite).then(|| Encoding::of(dict));
+        let signs = encoding.and_then(|encoding| Signs::of(face, encoding));
+        let complete =
+            subtype.deref() == TYPE1 && matches!(face, b"Symbol" | b"SymbolMT" | b"ZapfDingbats");
         Some(Self {
             fonts,
             warning_sink: settings.warning_sink.clone(),
@@ -303,14 +332,16 @@ impl SystemText {
                 fixed_pitch: flags & FIXED_PITCH != 0,
                 name,
             },
-            unused: if composite {
+            named: if composite {
                 Vec::new()
             } else {
-                unused_codes(dict)
+                named_codes(dict)
             },
+            free_codes_are_bullets: encoding == Some(Encoding::WinAnsi) && flags & SYMBOLIC == 0,
+            signs,
             composite,
             pictures,
-            complete: pictures && subtype.deref() == TYPE1,
+            complete,
         })
     }
 
@@ -322,19 +353,34 @@ impl SystemText {
         };
         // A simple font finds its built-in glyph by name, so any that it finds is right.
         let built_in = !self.composite && info.glyph_id != GlyphId::NOTDEF;
-        let text = glyph.as_unicode();
-        if !self.composite && (built_in || code.value < 0x20) {
+        if !self.composite && (code.value < 0x20 || (built_in && self.signs.is_none())) {
             return;
+        }
+        let mut text = glyph.as_unicode();
+        let named = self.named.iter().rfind(|(named, _)| *named == code.value);
+        let unused = named.is_some_and(|(_, has_glyph)| !has_glyph);
+        if let Some(signs) = &self.signs {
+            // Letters of the stand-in say nothing about the sign, and neither does
+            // the text that the PDF gives for a search.
+            text = if named.is_some() {
+                None
+            } else {
+                signs.sign(code.value).map(BfString::Char)
+            };
+        } else if self.free_codes_are_bullets
+            && named.is_none()
+            && FREE_IN_WIN_ANSI.contains(&code.value)
+        {
+            text = Some(BfString::Char('•'));
         }
         // Nothing is lost where there never was a glyph. Symbol and
         // ZapfDingbats have all their glyphs built in.
-        if !self.composite && text.is_none() && (self.complete || self.unused.contains(&code.value))
-        {
+        if text.is_none() && (self.complete || unused) {
             return;
         }
         let text = text.and_then(single_character);
         if text.is_some_and(|text| is_blank(text.character)) {
-            glyph.lend(SystemShape(None), key);
+            glyph.lend(SystemShape::NOTHING, key);
             return;
         }
         // The built-in fonts look better with Latin text than an East Asian font does,
@@ -358,7 +404,7 @@ impl SystemText {
                 1.0
             };
         } else if !latin {
-            glyph.lend(SystemShape(None), key);
+            glyph.lend(SystemShape::NOTHING, key);
             (self.warning_sink)(InterpreterWarning::TextNotDrawn);
         }
     }
@@ -380,9 +426,14 @@ impl SystemText {
             _ => b"JAN ",
         };
         let glyph = font.glyph(text, vertical.then(|| Tag::new(language)))?;
-        font.outline(glyph)?;
+        let outline = font.outline(glyph)?;
         let advance = font.advance(glyph);
-        Some((SystemShape(Some((font, glyph))), advance))
+        let lent = LentGlyph {
+            font,
+            glyph,
+            found: Arc::new(Mutex::new(Some(outline))),
+        };
+        Some((SystemShape(Some(lent)), advance))
     }
 }
 
@@ -392,26 +443,113 @@ struct Text {
     selector: Option<char>,
 }
 
-fn unused_codes(font: &Dict<'_>) -> Vec<u32> {
+fn named_codes(font: &Dict<'_>) -> Vec<(u32, bool)> {
     let differences = font
         .get::<Dict<'_>>(ENCODING)
         .and_then(|encoding| encoding.get::<Array<'_>>(DIFFERENCES));
-    let mut unused = Vec::new();
+    let mut named = Vec::new();
     let mut code = 0_u32;
     for entry in differences.iter().flat_map(Array::iter::<Object<'_>>) {
         match entry {
             Object::Number(number) => code = u32::try_from(number.as_i64()).unwrap_or(u32::MAX),
             Object::Name(name) => {
-                if name.deref() == b".notdef" && code < 256 {
-                    unused.push(code);
+                if code < 256 {
+                    named.push((code, name.deref() != b".notdef"));
                 }
                 code = code.saturating_add(1);
             }
             _ => {}
         }
     }
-    unused
+    named
 }
+
+/// What a simple font says about its codes, apart from those it names itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    /// The codes are those of the font.
+    Own,
+    WinAnsi,
+    MacRoman,
+    Other,
+}
+
+impl Encoding {
+    fn of(font: &Dict<'_>) -> Self {
+        let name = font.get::<Name<'_>>(ENCODING).or_else(|| {
+            let encoding = font.get::<Dict<'_>>(ENCODING)?;
+            encoding.get::<Name<'_>>(BASE_ENCODING)
+        });
+        match name.as_deref() {
+            None => Self::Own,
+            Some(b"WinAnsiEncoding") => Self::WinAnsi,
+            Some(b"MacRomanEncoding") => Self::MacRoman,
+            Some(_) => Self::Other,
+        }
+    }
+}
+
+/// The signs of a font that has signs in the places of letters.
+struct Signs {
+    /// From code 0x21 on. 0: not known for certain.
+    table: &'static [u32],
+    encoding: Encoding,
+}
+
+impl Signs {
+    fn of(face: &[u8], encoding: Encoding) -> Option<Self> {
+        let table: &[u32] = match face {
+            b"Wingdings" | b"Wingdings-Regular" => &WINGDINGS,
+            _ if face.starts_with(b"Wingdings") || face.starts_with(b"Webdings") => &[],
+            _ => return None,
+        };
+        Some(Self { table, encoding })
+    }
+
+    fn sign(&self, code: u32) -> Option<char> {
+        if code == 0x20 {
+            return Some(' ');
+        }
+        // Some PDFs give the codes the names of letters. A name leads back to its
+        // code in Windows, which is the code of the sign.
+        let known = match self.encoding {
+            Encoding::Own => true,
+            Encoding::WinAnsi => !FREE_IN_WIN_ANSI.contains(&code) && !matches!(code, 0xA0 | 0xAD),
+            // The name leads through the Macintosh table of the font, which has the
+            // same sign at each code as the Windows table. 0xCA is a second space.
+            Encoding::MacRoman => !matches!(code, 0x7F | 0xCA),
+            Encoding::Other => false,
+        };
+        let index = usize::try_from(code.checked_sub(0x21)?).ok()?;
+        let sign = *self.table.get(index)?;
+        (known && sign != 0).then(|| char::from_u32(sign))?
+    }
+}
+
+/// Wingdings by code from 0x21 to 0xFE. The signs came to Unicode 7.0 from this
+/// font. 0 stands where published tables differ.
+#[rustfmt::skip]
+const WINGDINGS: [u32; 222] = [
+    0x1F589, 0x2702, 0x2701, 0x1F453, 0x1F56D, 0x1F56E, 0x1F56F, 0x1F57F, 0x2706, 0x1F582, 0x1F583, 0x1F4EA,
+    0x1F4EB, 0x1F4EC, 0x1F4ED, 0x1F5C0, 0x1F5C1, 0x1F5CE, 0x1F5CF, 0x1F5D0, 0x1F5C4, 0, 0x1F5AE, 0x1F5B0,
+    0x1F5B2, 0x1F5B3, 0x1F5B4, 0x1F5AB, 0x1F5AC, 0x2707, 0x270D, 0x1F58E, 0x270C, 0x1F58F, 0x1F44D, 0x1F44E,
+    0x261C, 0x261E, 0x261D, 0, 0x1F590, 0x263A, 0x1F610, 0x2639, 0x1F4A3, 0x1F571, 0x1F3F3, 0x1F3F1,
+    0x2708, 0x263C, 0x1F322, 0x2744, 0x1F546, 0x271E, 0x1F548, 0x2720, 0x2721, 0x262A, 0x262F, 0x1F549,
+    0x2638, 0x2648, 0x2649, 0x264A, 0x264B, 0x264C, 0x264D, 0x264E, 0x264F, 0x2650, 0x2651, 0x2652,
+    0x2653, 0x1F670, 0x1F675, 0x26AB, 0x1F53E, 0x25FC, 0x1F78F, 0x1F790, 0x2751, 0x2752, 0x1F79F, 0x29EB,
+    0x25C6, 0x2756, 0, 0x2327, 0x2BB9, 0x2318, 0x1F3F5, 0x1F3F6, 0x1F676, 0x1F677, 0, 0x1F10B,
+    0x2780, 0x2781, 0x2782, 0x2783, 0x2784, 0x2785, 0x2786, 0x2787, 0x2788, 0x2789, 0x1F10C, 0x278A,
+    0x278B, 0x278C, 0x278D, 0x278E, 0x278F, 0x2790, 0x2791, 0x2792, 0x2793, 0x1F662, 0x1F660, 0x1F661,
+    0x1F663, 0x1F65E, 0x1F65C, 0x1F65D, 0x1F65F, 0x2219, 0x2022, 0x2B1D, 0x2B58, 0x1F786, 0x1F788, 0x1F78A,
+    0x1F78B, 0x1F53F, 0x25AA, 0x1F78E, 0x1F7C1, 0x1F7C5, 0x2605, 0x1F7CB, 0x1F7CF, 0x1F7D3, 0x1F7D1, 0x2BD0,
+    0x2316, 0x2BCE, 0x2BCF, 0x2BD1, 0x272A, 0x2730, 0x1F550, 0x1F551, 0x1F552, 0x1F553, 0x1F554, 0x1F555,
+    0x1F556, 0x1F557, 0x1F558, 0x1F559, 0x1F55A, 0x1F55B, 0x2BB0, 0x2BB1, 0x2BB2, 0x2BB3, 0x2BB4, 0x2BB5,
+    0x2BB6, 0x2BB7, 0x1F66A, 0x1F66B, 0x1F655, 0x1F654, 0x1F657, 0x1F656, 0x1F650, 0x1F651, 0x1F652, 0x1F653,
+    0x232B, 0x2326, 0x2B98, 0x2B9A, 0x2B99, 0x2B9B, 0x2B88, 0x2B8A, 0x2B89, 0x2B8B, 0x1F868, 0x1F86A,
+    0x1F869, 0x1F86B, 0x1F86C, 0x1F86D, 0x1F86F, 0x1F86E, 0x1F878, 0x1F87A, 0x1F879, 0x1F87B, 0x1F87C, 0x1F87D,
+    0x1F87F, 0x1F87E, 0x21E6, 0x21E8, 0x21E7, 0x21E9, 0x2B04, 0x21F3, 0x2B01, 0x2B00, 0x2B03, 0x2B02,
+    0x1F8AC, 0x1F8AD, 0x1F5F6, 0x2713, 0x1F5F7, 0x1F5F9,
+];
 
 fn collection(font: &Dict<'_>) -> Option<CjkCollection> {
     let info = font.get::<Dict<'_>>(CIDSYSTEMINFO)?;
