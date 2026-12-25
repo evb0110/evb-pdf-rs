@@ -4506,6 +4506,53 @@ fn type3_extracts_public_compound_paint_fixture_via_op54_matching_pdfjs() {
     assert_eq!(env["content"]["styles"][t3_font]["vertical"], false);
 }
 
+/// Chrome writes an emoji or a variable font with glyphs that have y down.
+#[test]
+fn a_type3_font_with_y_down_reads_like_one_with_y_up() {
+    let read = |scale_y: f32, content: &'static [u8]| -> serde_json::Value {
+        let mut spec = Type3TestSpec::with_to_unicode(content, TYPE3_BASIC_TO_UNICODE);
+        spec.font_matrix = Some(vec![
+            0.002_f32.into(),
+            0.into(),
+            0.into(),
+            scale_y.into(),
+            0.into(),
+            0.into(),
+        ]);
+        spec.font_bbox = Some(vec![0.into(), (-400).into(), 300.into(), 100.into()]);
+        let (bytes, page_id) = build_type3_single_page_pdf(spec);
+        serde_json::from_slice(&open_and_read(&bytes, page_id, &TextOptions::default())).unwrap()
+    };
+    for content in [
+        b"BT /F1 12 Tf 72 700 Td <0102> Tj ET".as_slice(),
+        b"BT /F1 0.5 Tf 72 700 Td <0102> Tj ET",
+    ] {
+        let down = read(-0.002, content);
+        assert_eq!(down["items"][0]["str"], "Hi");
+        assert_eq!(down, read(0.002, content));
+    }
+
+    let mut flat = Type3TestSpec::with_to_unicode(
+        b"BT /F1 12 Tf 72 700 Td <0102> Tj ET",
+        TYPE3_BASIC_TO_UNICODE,
+    );
+    flat.font_matrix = Some(vec![
+        0.001_f32.into(),
+        0.into(),
+        0.into(),
+        0.into(),
+        0.into(),
+        0.into(),
+    ]);
+    let (bytes, page_id) = build_type3_single_page_pdf(flat);
+    assert_declines(
+        &bytes,
+        page_id,
+        Decline::UnsupportedFontMetrics,
+        "flat glyph space",
+    );
+}
+
 #[test]
 fn type3_tounicode_fontmatrix_spacing_transforms_bounds_and_op54_never_reads_charprocs() {
     // 1. Standard FontMatrix [0.001 0 0 0.001 0 0] + [0 0 0 0] FontBBox + ToUnicode
