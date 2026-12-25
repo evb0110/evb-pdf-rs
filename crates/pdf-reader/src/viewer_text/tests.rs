@@ -1621,6 +1621,36 @@ ET";
 }
 
 #[test]
+fn text_drawn_twice_at_one_place_is_given_once() {
+    let layer = "BT 3 Tr /F1 12 Tf 1 0 0 1 72 700 Tm (First line) Tj 1 0 0 1 72 680 Tm (Second line) Tj ET\n";
+    let shown = TextOptions {
+        omit_unmapped_text: true,
+        include_char_metrics: true,
+        ..TextOptions::default()
+    };
+    let text = |content: &str, options: &TextOptions| {
+        let (bytes, page) = single_page_helv_pdf(content.as_bytes());
+        joined_text(&open_and_read_json(&bytes, page, options))
+    };
+    let once = text(layer, &shown);
+    assert_eq!(once.trim_end(), "First line\nSecond line");
+    let twice = layer.repeat(2);
+    assert_eq!(text(&twice, &shown).trim_end(), once.trim_end());
+    // Text after the copy still begins a line of its own.
+    let more = format!("{twice}BT /F1 12 Tf 72 660 Td (Third line) Tj ET");
+    assert_eq!(text(&more, &shown), "First line\nSecond line\nThird line");
+    // Each line can come twice before the next one.
+    let lines = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (One) Tj 1 0 0 1 72 700 Tm (One) Tj 1 0 0 1 72 680 Tm (Two) Tj 1 0 0 1 72 680 Tm (Two) Tj ET";
+    assert_eq!(text(lines, &shown), "One\nTwo");
+    // The same word at another place, or another word at the same one, stays.
+    let kept = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (One) Tj 1 0 0 1 72 680 Tm (One) Tj 1 0 0 1 72 680 Tm (Two) Tj ET";
+    assert_eq!(text(kept, &shown), "One\nOneTwo");
+    // A caller that checks a page gets everything that is on it.
+    let all = text(&twice, &TextOptions::default());
+    assert_eq!(all.matches("First line").count(), 2);
+}
+
+#[test]
 fn macroman_tj_text_rise_extgstate_font_and_rotation_eol() {
     let mut doc = Document::with_version("1.7");
     let f1 = doc.add_object(dictionary! {

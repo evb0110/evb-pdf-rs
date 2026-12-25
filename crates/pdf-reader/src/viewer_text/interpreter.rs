@@ -267,6 +267,10 @@ struct TextExtractor<'a, 'b, S: ByteSource> {
     fonts: FontCache,
     items: Vec<PdfTextContentEntry>,
     output_bytes: usize,
+    /// The last item with text at each place, to find a second copy of it.
+    placed: HashMap<[i32; 6], usize>,
+    /// Whether the last item was such a copy.
+    in_copy: bool,
     styles: BTreeMap<String, PdfTextStyle>,
     font_char_widths: HashMap<String, BTreeMap<String, Option<u16>>>,
     has_unsupported_actual_text: bool,
@@ -300,6 +304,8 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             fonts: FontCache::new(context.limits, context.options, context.session_fonts),
             items: Vec::new(),
             output_bytes: 0,
+            placed: HashMap::new(),
+            in_copy: false,
             styles: BTreeMap::new(),
             font_char_widths: HashMap::new(),
             has_unsupported_actual_text: false,
@@ -408,8 +414,16 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         }
     }
 
-    fn push_entry(&mut self, entry: PdfTextContentEntry) -> Result<(), Decline> {
-        if let PdfTextContentEntry::Item(ref item) = entry {
+    fn push_entry(&mut self, mut entry: PdfTextContentEntry) -> Result<(), Decline> {
+        if let PdfTextContentEntry::Item(ref mut item) = entry {
+            if self.options.keeps_readable_text() && self.is_copy(item) {
+                // A copy that comes word by word can bring the line's end.
+                if !item.has_eol || self.text_end == TextEnd::LineStart {
+                    return Ok(());
+                }
+                item.str.clear();
+                (item.width, item.height, item.space_width) = (0.0, 0.0, None);
+            }
             let new_line = std::mem::take(&mut self.pending_boundary_eol);
             let need_space = self.text_end == TextEnd::Omission
                 && !item.str.is_empty()
@@ -438,8 +452,27 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             } else if !item.str.is_empty() {
                 self.text_end = TextEnd::Word;
             }
+            if !item.str.is_empty() {
+                self.placed.insert(place(item), self.items.len());
+            }
         }
         self.push_entry_raw(entry)
+    }
+
+    /// Whether the page already has this text at this place. Some writers draw
+    /// a text twice, mostly an invisible one behind a scan. Like in other
+    /// readers, Find and Copy get it once.
+    fn is_copy(&mut self, item: &PdfTextItem) -> bool {
+        // An item without text only ends a line, so it goes with the text
+        // before it.
+        if !item.str.is_empty() {
+            let first = (self.placed.get(&place(item))).and_then(|&at| self.items.get(at));
+            self.in_copy = matches!(
+                first,
+                Some(PdfTextContentEntry::Item(first)) if first.str == item.str
+            );
+        }
+        self.in_copy
     }
 
     fn push_entry_raw(&mut self, entry: PdfTextContentEntry) -> Result<(), Decline> {
@@ -1975,6 +2008,11 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         }
         Ok(())
     }
+}
+
+/// Where an item stands and how large it is, to a hundredth of a unit.
+fn place(item: &PdfTextItem) -> [i32; 6] {
+    item.transform.map(|value| (value * 100.0).round() as i32)
 }
 
 /// Page units per text unit along the writing direction.
