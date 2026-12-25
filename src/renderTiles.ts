@@ -94,6 +94,8 @@ export function renderPdfPageTiles(
     const context = options.canvasContext ?? options.canvas?.getContext('2d', { alpha: false });
     const edits = captureEdits(options.nativeAnnotationAppearance);
 
+    let partial = false;
+
     async function paint(): Promise<void> {
         signal.throwIfAborted();
         const target = rasterTarget ?? context?.canvas;
@@ -131,11 +133,12 @@ export function renderPdfPageTiles(
                     ...(hiddenAnnotationIds?.length ? { hiddenAnnotationIds } : {}),
                     ...(edits ? { edits } : {}),
                 };
-                const { pixels } = await awaitWithAbort(read(request, signal, multiRegion), signal);
+                const { pixels, partial: cut } = await awaitWithAbort(read(request, signal, multiRegion), signal);
                 signal.throwIfAborted();
                 if (!pixels || !(pixels.buffer instanceof ArrayBuffer) || pixels.byteLength !== request.width * request.height * 4) {
                     throw new PdfEngineError('native-failure', 'Incomplete PDF page tile');
                 }
+                partial ||= cut === true;
                 const rgba = new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, pixels.byteLength);
                 if (rasterTarget) {
                     await rasterTarget.write(rgba);
@@ -152,6 +155,9 @@ export function renderPdfPageTiles(
             .then(paint)
             .finally(() => cancelled.abort()),
         separateAnnots: false,
+        get partial() {
+            return partial;
+        },
         cancel() {
             cancelled.abort();
         },
@@ -203,7 +209,7 @@ export async function renderPdfPageToRgba(
         ...(edits ? { edits } : {}),
     };
 
-    const { pixels } = await awaitWithAbort(read(request, signal, false), signal);
+    const { pixels, partial } = await awaitWithAbort(read(request, signal, false), signal);
     signal.throwIfAborted();
     if (!pixels || !(pixels.buffer instanceof ArrayBuffer) || pixels.byteLength !== width * height * 4) {
         throw new PdfEngineError('native-failure', 'Incomplete PDF page tile');
@@ -212,5 +218,6 @@ export async function renderPdfPageToRgba(
         width,
         height,
         data: new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, pixels.byteLength),
+        ...(partial ? { partial } : {}),
     };
 }

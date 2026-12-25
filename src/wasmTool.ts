@@ -12,6 +12,8 @@ import type { TWasmBinarySource } from './types';
 export const WASM_REQUEST_ALLOCATION_ABI_VERSION = 1;
 export const DEFAULT_WASM_MEMORY_HIGH_WATER_BYTES = 128 * 1024 * 1024;
 export const WASM_ENGINE_FAULT = -2;
+/** The output is complete in form, but the page has a picture whose data ends early. */
+const WASM_PARTIAL_OUTPUT = 1;
 
 const WASM_I32_MIN = -0x8000_0000;
 const WASM_I32_MAX = 0x7fff_ffff;
@@ -52,7 +54,7 @@ export interface IWasmCallOptions {
 export type TWasmRequestWriter = (target: Uint8Array) => void;
 
 export type TWasmCallResult =
-    | { readonly status: 'succeeded'; readonly output: Uint8Array<ArrayBuffer> }
+    | { readonly status: 'succeeded'; readonly output: Uint8Array<ArrayBuffer>; readonly partial?: true }
     | { readonly status: 'failed'; readonly error: IPdfEngineErrorEnvelope };
 
 export interface IWasmJspiApi {
@@ -354,7 +356,7 @@ function readToolResult(tool: IWasmToolExports, limits: IWasmCallLimits, resultC
     if (resultCode === WASM_ENGINE_FAULT) {
         return makeFailure('panic', `${limits.label} stopped: engine fault`);
     }
-    if (resultCode !== 0) {
+    if (resultCode !== 0 && resultCode !== WASM_PARTIAL_OUTPUT) {
         return {
             status: 'failed',
             error: readToolError(tool, limits.label, resultCode),
@@ -373,6 +375,7 @@ function readToolResult(tool: IWasmToolExports, limits: IWasmCallLimits, resultC
     return {
         status: 'succeeded',
         output: getCheckedWasmMemoryView(tool.memory, tool.outputPtr(), outputLength, limits.label).slice(),
+        ...(resultCode === WASM_PARTIAL_OUTPUT ? { partial: true as const } : {}),
     };
 }
 

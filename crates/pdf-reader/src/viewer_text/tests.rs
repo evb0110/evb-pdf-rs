@@ -3005,6 +3005,53 @@ fn vertical_text_may_move_the_page_inside_a_text_object() {
 }
 
 #[test]
+fn turned_text_on_an_unevenly_scaled_page_has_its_length_on_the_page() {
+    let length = |vertical: bool, page: &str, text: &str| {
+        let (show, side) = if vertical {
+            ("<000100020003>", "height")
+        } else {
+            ("(AAA)", "width")
+        };
+        let stream = format!("q {page} cm BT /F1 20 Tf {text} 100 400 Tm {show} Tj ET Q");
+        let (bytes, page_id) = if vertical {
+            single_page_vertical_pdf(
+                stream.as_bytes(),
+                Object::Name(b"Identity-V".to_vec()),
+                None,
+                None,
+                VERTICAL_TEST_TO_UNICODE,
+                None,
+            )
+        } else {
+            single_page_helv_pdf(stream.as_bytes())
+        };
+        let json = open_and_read_json(&bytes, page_id, &TextOptions::default());
+        json["items"][0][side].as_f64().unwrap()
+    };
+    let (upright, turned) = ("1 0 0 1", "0 1 -1 0");
+    let slanted = "0.6 0.8 -0.8 0.6";
+    for (vertical, page, text, factor) in [
+        (true, "1 0 0 1 0 0", turned, 1.0),
+        (true, "2 0 0 1 0 0", turned, 2.0),
+        (true, "1 0 0 .5 0 0", turned, 1.0),
+        (true, "1 0 0 .5 0 0", upright, 0.5),
+        (true, "2 0 0 1 0 0", slanted, 1.6_f64.hypot(0.6)),
+        (false, "1 0 0 1 0 0", turned, 1.0),
+        (false, "1 0 0 .5 0 0", turned, 0.5),
+        (false, "2 0 0 1 0 0", turned, 1.0),
+        (false, "2 0 0 1 0 0", upright, 2.0),
+        (false, "2 0 0 1 0 0", slanted, 1.2_f64.hypot(0.8)),
+    ] {
+        let expected = factor * length(vertical, "1 0 0 1 0 0", upright);
+        let actual = length(vertical, page, text);
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "vertical {vertical}, page {page}, text {text}: {actual}, not {expected}"
+        );
+    }
+}
+
+#[test]
 fn vertical_spacing_eol_clipping_rotation_direction_and_mixed_paths() {
     // 1. TJ spacing: in-flow space (+300), wide standalone space (+900), upward kerning (-50)
     let (bytes, page_id) = single_page_vertical_pdf(

@@ -1916,11 +1916,14 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
 /// Page units per text unit along the writing direction.
 fn advance_scale(state: &TextState, vertical: bool) -> f64 {
     let (ctm, line) = (state.ctm, state.text_line_matrix);
-    if vertical {
-        ctm.c.hypot(ctm.d) * line.c.hypot(line.d)
+    let (x, y) = if vertical {
+        (line.c, line.d)
     } else {
-        ctm.a.hypot(ctm.b) * line.a.hypot(line.b)
-    }
+        (line.a, line.b)
+    };
+    // Turned text can stand on a page that is scaled in one direction only.
+    // Then the product of the two lengths is not the length of the product.
+    (x * ctm.a + y * ctm.c).hypot(x * ctm.b + y * ctm.d)
 }
 
 fn update_advance_scale(state: &TextState, chunk: &mut PendingChunk) {

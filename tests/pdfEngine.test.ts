@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { PDFDocument, StandardFonts } from 'pdf-lib';
+import { PDFDocument, PDFName, StandardFonts } from 'pdf-lib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as v from 'valibot';
 import {
@@ -68,6 +68,23 @@ async function createMinimalPdfWithText(label: string, width = 300, height = 200
     const page = doc.addPage([width, height]);
     page.drawText(label, { x: 24, y: height - 48, size: 18, font });
     return doc.save({ useObjectStreams: false });
+}
+
+/** A page with one gray scan of 100 rows, of which the file has only `rows`. */
+async function createScanPdf(rows: number): Promise<Uint8Array<ArrayBuffer>> {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([100, 100]);
+    const scan = doc.context.flateStream(new Uint8Array(100 * rows).fill(53), {
+        Type: 'XObject',
+        Subtype: 'Image',
+        Width: 100,
+        Height: 100,
+        ColorSpace: 'DeviceGray',
+        BitsPerComponent: 8,
+    });
+    page.node.setXObject(PDFName.of('Scan'), doc.context.register(scan));
+    page.node.addContentStream(doc.context.register(doc.context.stream('q 100 0 0 100 0 0 cm /Scan Do Q')));
+    return new Uint8Array(await doc.save({ useObjectStreams: false }));
 }
 
 async function createPdfWithMetadata(): Promise<Uint8Array> {
@@ -895,6 +912,48 @@ describe('evb-pdf-rs standalone package (evb-pdf-reader.wasm + evb-pdf-tile.wasm
         const bounded = createPdfPageTileRunner(tileModule, { highWaterBytes: 1 });
         bounded.openSlice(sameLengthPdfA).close();
         expect(bounded.memory).toBeNull();
+    });
+
+    it('says on every route when a picture on the page lacks rows', async () => {
+        for (const [rows, partial] of [
+            [100, false],
+            [90, true],
+        ] as const) {
+            const data = await createScanPdf(rows);
+            const session = openPdfPageTileSession(tileModule, data);
+            session.render({ width: 100, height: 100, matrix: [1, 0, 0, -1, 0, 100], opaque: true });
+            expect(session.partial).toBe(partial);
+            // This size is joined from several smaller tiles.
+            session.render({ width: 3000, height: 3000, matrix: [30, 0, 0, -30, 0, 3000], opaque: true });
+            expect(session.partial).toBe(partial);
+            session.close();
+
+            const wasm = { readerWasm: readerModule, tileWasm: tileModule };
+            const range = {
+                length: data.byteLength,
+                async readRange(offset: number, length: number) {
+                    return data.slice(offset, offset + length);
+                },
+            };
+            for (const [route, options] of [
+                ['direct', { ...wasm, data: data.slice() }],
+                ['range', { ...wasm, range }],
+                ['worker', { ...wasm, data: data.slice(), workerFactory: createInMemoryWorker }],
+            ] as const) {
+                const doc = await openDocument(options);
+                try {
+                    const page = await doc.getPage(1);
+                    const viewport = page.getViewport({ scale: 1 });
+                    const image = await page.renderToRGBA({ viewport });
+                    expect(image.partial === true, `${route}, ${String(rows)} rows`).toBe(partial);
+                    const task = page.render({ canvas: null, viewport, rasterTarget: { width: 100, height: 100, write() {} } });
+                    await task.promise;
+                    expect(task.partial, `${route}, ${String(rows)} rows`).toBe(partial);
+                } finally {
+                    await doc.loadingTask.destroy();
+                }
+            }
+        }
     });
 
     it('validates tile requests via Valibot and computes bounded subtile grids', () => {

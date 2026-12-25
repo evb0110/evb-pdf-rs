@@ -146,6 +146,8 @@ export interface IPdfRgbaImage {
     readonly width: number;
     readonly height: number;
     readonly data: Uint8ClampedArray<ArrayBuffer>;
+    /** The page has a picture whose data ends early. Its last rows are blank. Tell the reader. */
+    readonly partial?: true;
 }
 
 export type TPdfTextBox = 'view' | 'media';
@@ -226,6 +228,8 @@ export interface IPdfRenderTask {
     readonly onError?: unknown;
     readonly separateAnnots?: unknown;
     readonly promise: Promise<unknown>;
+    /** Set when a part of the page has a picture whose data ends early. Final once `promise` settles. */
+    readonly partial?: boolean;
     cancel(extraDelay?: number): void;
     onContinue?: ((resume: () => void) => void) | undefined;
 }
@@ -279,7 +283,7 @@ export interface IPdfPage {
     getStructTree(): Promise<unknown | null>;
     getAnnotations(options?: { intent?: string }): Promise<readonly IPdfAnnotation[]>;
     getSourceDpi(): Promise<number | undefined>;
-    getStampImage(ref: IPdfRef, signal: AbortSignal): Promise<{ width: number; height: number; pixels: Uint8Array } | null>;
+    getStampImage(ref: IPdfRef, signal: AbortSignal): Promise<{ width: number; height: number; pixels: Uint8Array; partial?: true } | null>;
     render(options: TPdfPageRenderOptions): IPdfRenderTask;
     renderToRGBA(options: IPdfRenderToRgbaOptions): Promise<IPdfRgbaImage>;
     cleanup(): void;
