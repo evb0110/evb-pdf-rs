@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use evb_pdf_tile::{SinglePageSlice, TileBackground};
+use evb_pdf_tile::{Rendered, SinglePageSlice, TileBackground};
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{InterpreterSettings, RenderContent};
 use hayro::hayro_syntax::Pdf;
@@ -147,7 +147,10 @@ fn assert_fixture_matches_stock(rel_path: &str, bg: TileBackground) -> usize {
         }
         for (x, y, w, h) in tiles {
             let matrix = Affine::translate((-f64::from(x), -f64::from(y))) * full;
-            let ours = slice.render_tile(w, h, bg, matrix.as_coeffs()).unwrap();
+            let ours = slice
+                .render_tile(w, h, bg, matrix.as_coeffs())
+                .and_then(Rendered::complete)
+                .unwrap();
             let stock = stock_render(&pdf, w, h, bg, matrix);
             if ours != stock {
                 let differing = ours
@@ -234,6 +237,7 @@ fn jpeg_rgb_scan_wide_zoomed_tile_matches_stock() {
         let matrix = Affine::translate((-cx, -cy)) * Affine::scale(scale) * base;
         let ours = slice
             .render_tile(1024, 1024, TileBackground::OpaqueWhite, matrix.as_coeffs())
+            .and_then(Rendered::complete)
             .unwrap();
         let stock = stock_render(&pdf, 1024, 1024, TileBackground::OpaqueWhite, matrix);
         assert_eq!(

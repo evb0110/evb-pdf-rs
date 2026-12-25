@@ -141,6 +141,47 @@ fn cores() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
 }
 
+/// The straight RGBA8 pixels of a page or a part of it.
+///
+/// The rows that a damaged picture still has are worth looking at. A file
+/// must not get them as if they were the whole picture.
+#[must_use]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rendered {
+    Complete(Vec<u8>),
+    /// The page draws a picture whose data ends early. Its last rows are blank.
+    Partial(Vec<u8>),
+}
+
+impl Rendered {
+    fn new(pixels: Vec<u8>, partial: bool) -> Self {
+        if partial {
+            Self::Partial(pixels)
+        } else {
+            Self::Complete(pixels)
+        }
+    }
+
+    /// For everything that is stored, exported or analyzed.
+    pub fn complete(self) -> Result<Vec<u8>, NativeError> {
+        match self {
+            Self::Complete(pixels) => Ok(pixels),
+            Self::Partial(_) => Err(too_large(
+                "Flate scan does not match its declared row dimensions",
+            )),
+        }
+    }
+
+    /// For a screen, which must also tell the reader that rows are missing.
+    #[must_use]
+    pub fn shown(self) -> (Vec<u8>, bool) {
+        match self {
+            Self::Complete(pixels) => (pixels, false),
+            Self::Partial(pixels) => (pixels, true),
+        }
+    }
+}
+
 /// Reusable `vello_cpu` rasterizer scratch state shared across slices within
 /// a `TileSession` so page transitions do not drop and reallocate tile buffers.
 #[derive(Default)]
@@ -278,7 +319,7 @@ impl SinglePageSlice {
         height: u32,
         background: TileBackground,
         pdf_to_target: [f64; 6],
-    ) -> Result<Vec<u8>, NativeError> {
+    ) -> Result<Rendered, NativeError> {
         let mut scratch = std::mem::take(&mut self.scratch);
         let result =
             self.render_tile_with_scratch(&mut scratch, width, height, background, pdf_to_target);
@@ -291,6 +332,21 @@ impl SinglePageSlice {
     }
 
     fn render_tile_with_scratch(
+        &mut self,
+        scratch: &mut RenderScratch,
+        width: u32,
+        height: u32,
+        background: TileBackground,
+        pdf_to_target: [f64; 6],
+    ) -> Result<Rendered, NativeError> {
+        let drew_partial =
+            |page: &Self| (page.pdf).with_dependent(|_, cache| cache.bands.take_drew_partial());
+        drew_partial(self);
+        let pixels = self.render_pixels(scratch, width, height, background, pdf_to_target)?;
+        Ok(Rendered::new(pixels, drew_partial(self)))
+    }
+
+    fn render_pixels(
         &mut self,
         scratch: &mut RenderScratch,
         width: u32,
@@ -319,23 +375,15 @@ impl SinglePageSlice {
         let mut matrix = pdf_to_target;
         if width <= height {
             let top = height / 2;
-            let mut pixels =
-                self.render_tile_with_scratch(scratch, width, top, background, matrix)?;
+            let mut pixels = self.render_pixels(scratch, width, top, background, matrix)?;
             matrix[5] -= f64::from(top);
-            pixels.extend(self.render_tile_with_scratch(
-                scratch,
-                width,
-                height - top,
-                background,
-                matrix,
-            )?);
+            pixels.extend(self.render_pixels(scratch, width, height - top, background, matrix)?);
             return Ok(pixels);
         }
         let left = width / 2;
-        let first = self.render_tile_with_scratch(scratch, left, height, background, matrix)?;
+        let first = self.render_pixels(scratch, left, height, background, matrix)?;
         matrix[4] -= f64::from(left);
-        let second =
-            self.render_tile_with_scratch(scratch, width - left, height, background, matrix)?;
+        let second = self.render_pixels(scratch, width - left, height, background, matrix)?;
         let mut pixels = Vec::with_capacity(first.len() + second.len());
         for (first, second) in first
             .chunks_exact(left as usize * 4)
@@ -580,7 +628,10 @@ impl TileSession {
                     read_f64_le(request, 64),
                 ];
                 let scratch = self.scratch.get_or_insert_with(RenderScratch::default);
-                slice.render_tile_with_scratch(scratch, width, height, background, matrix)
+                // The browser only shows tiles. Its protocol has no room for a notice.
+                slice
+                    .render_tile_with_scratch(scratch, width, height, background, matrix)
+                    .map(|tile| tile.shown().0)
             }
             OP_CLOSE => {
                 if request.len() != REQUEST_HEADER_BYTES {

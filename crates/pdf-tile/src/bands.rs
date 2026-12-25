@@ -3,7 +3,7 @@
 //! distinct resources and replay of repeated draws in a tile.
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -386,6 +386,10 @@ pub(crate) struct Bands {
     // Vello holds pixmaps until the tile has been flushed, even on LRU eviction.
     pixmap_bytes: Cell<usize>,
     error: Cell<Option<NativeError>>,
+    /// Pictures whose data ends before their last row, or whose mask does.
+    partial: HashSet<ObjectIdentifier>,
+    /// Whether the current tile drew one of them.
+    drew_partial: Cell<bool>,
 }
 
 impl Bands {
@@ -397,7 +401,42 @@ impl Bands {
             budget,
             layouts: HashMap::new(),
             error: Cell::new(None),
+            partial: HashSet::new(),
+            drew_partial: Cell::new(false),
         }
+    }
+
+    /// For another thread that draws strips of the same page.
+    pub fn with_partial(partial: HashSet<ObjectIdentifier>) -> Self {
+        Self {
+            partial,
+            ..Self::new(ImageBudget::default())
+        }
+    }
+
+    pub fn partial(&self) -> &HashSet<ObjectIdentifier> {
+        &self.partial
+    }
+
+    pub fn mark_partial(&mut self, image: &Dict<'_>) {
+        self.partial.extend(image.obj_id());
+    }
+
+    pub fn is_partial(&self, image: &Dict<'_>) -> bool {
+        image.obj_id().is_some_and(|id| self.partial.contains(&id))
+    }
+
+    /// Every draw of a picture passes here, even one that misses the tile:
+    /// where rows are missing, nothing else tells that they were there.
+    pub fn note_draw(&self, image: &Stream<'_>) {
+        if self.is_partial(image.dict()) {
+            self.drew_partial.set(true);
+        }
+    }
+
+    /// Whether a partial picture was drawn since the last call.
+    pub fn take_drew_partial(&self) -> bool {
+        self.drew_partial.take()
     }
 
     pub fn reuse(&mut self, budget: &ImageBudget) -> bool {
@@ -607,6 +646,9 @@ impl Bands {
         }
         if rows == 0 {
             return Err(damaged("The Flate picture has no readable rows"));
+        }
+        if rows < layout.height {
+            self.partial.insert(id);
         }
         self.layouts.insert(id, layout.resized(layout.width, rows));
         Ok(true)

@@ -133,6 +133,7 @@ impl<'r> Renderer<'r> {
 
 impl<'a, 'r> Device<'a> for Renderer<'r> {
     fn draw_image(&mut self, image: hayro_interpret::Image<'a, '_>, props: ImageDrawProps<'a>) {
+        self.global.bands.note_draw(image.stream());
         Self::draw_pdf_image(self, image, props);
     }
 

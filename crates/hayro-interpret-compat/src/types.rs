@@ -140,7 +140,15 @@ pub enum Image<'a, 'b> {
     Raster(RasterImage<'b>),
 }
 
-impl Image<'_, '_> {
+impl<'b> Image<'_, 'b> {
+    /// EVB: the image XObject this draw refers to.
+    pub fn stream(&self) -> &Stream<'_> {
+        match self {
+            Image::Stencil(s) => s.stream(),
+            Image::Raster(r) => r.stream(),
+        }
+    }
+
     // Hidden: clients should use the dimensions of the decoded data.
     #[doc(hidden)]
     pub fn width(&self) -> u32 {

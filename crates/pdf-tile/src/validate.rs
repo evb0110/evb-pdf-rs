@@ -600,12 +600,21 @@ fn scan_xobject_stream(
                         .ok_or_else(|| too_large("Large scan has no object identity"))?,
                 );
             }
+            if misses_rows(dict, page_colors, decoded_len)? {
+                budget.bands.mark_partial(dict);
+            }
             budget.charge_image_decoded(decoded_len)?;
             if let Some(smask) = dict.get::<Stream<'_>>(b"SMask") {
                 scan_xobject_stream(&smask, depth + 1, None, false, budget)?;
+                if budget.bands.is_partial(smask.dict()) {
+                    budget.bands.mark_partial(dict);
+                }
             }
             if let Some(mask) = dict.get::<Stream<'_>>(b"Mask") {
                 scan_xobject_stream(&mask, depth + 1, None, false, budget)?;
+                if budget.bands.is_partial(mask.dict()) {
+                    budget.bands.mark_partial(dict);
+                }
             }
             if let Some(cs) = dict.get::<Object<'_>>(b"ColorSpace") {
                 scan_color_space_object(&cs, depth + 1, budget)?;
@@ -865,6 +874,111 @@ fn scan_non_image_stream(
     }
     let decoded_len = validate_stream_decompression(stream, max_bytes, false, budget)?;
     budget.charge_decoded(decoded_len)
+}
+
+/// Set by the reader on the tiles of a scan that it had to cut short.
+const PARTIAL_SCAN: &[u8] = b"EVBPartial";
+
+/// Whether an image stream of `decoded` bytes ends before the picture's last
+/// row. Only the length of plain samples tells. A codec such as JPEG finds
+/// its own end, and a color space nobody knows has no row length.
+fn misses_rows(
+    dict: &Dict<'_>,
+    colors: Option<&Dict<'_>>,
+    decoded: usize,
+) -> Result<bool, NativeError> {
+    if dict.get::<bool>(PARTIAL_SCAN) == Some(true) {
+        return Ok(true);
+    }
+    let filters = parse_stream_filters(dict)?;
+    if !filters.last().is_none_or(|(filter, _)| {
+        matches!(
+            filter,
+            StreamFilter::Flate
+                | StreamFilter::Lzw
+                | StreamFilter::RunLength
+                | StreamFilter::AsciiHex
+                | StreamFilter::Ascii85
+        )
+    }) {
+        return Ok(false);
+    }
+    let (width, height) = image_dimensions(dict);
+    let get = |long: &[u8], short: &[u8]| {
+        dict.get::<Object<'_>>(long)
+            .or_else(|| dict.get::<Object<'_>>(short))
+    };
+    let stencil = matches!(get(b"ImageMask", b"IM"), Some(Object::Boolean(true)));
+    let bits = if stencil {
+        1
+    } else {
+        dict.get::<u32>(b"BitsPerComponent")
+            .or_else(|| dict.get::<u32>(b"BPC"))
+            .unwrap_or(8)
+    };
+    let channels = match get(b"ColorSpace", b"CS") {
+        _ if stencil => Some(1),
+        None => Some(1),
+        Some(space) => color_channels(&space, colors),
+    };
+    let Some(channels) = channels else {
+        return Ok(false);
+    };
+    let row_bytes = |width: u32, channels: u32, bits: u32| {
+        u64::from(width)
+            .saturating_mul(u64::from(channels))
+            .saturating_mul(u64::from(bits))
+            .div_ceil(8)
+    };
+    let row = row_bytes(width, channels, bits);
+    let mut samples = decoded as u64;
+    let expander = filters
+        .iter()
+        .find(|(filter, _)| matches!(filter, StreamFilter::Flate | StreamFilter::Lzw));
+    if let Some((_, params)) = expander {
+        let param = |key: &[u8], default| params.get::<u32>(key).unwrap_or(default);
+        if param(b"Predictor", 1) >= 10 {
+            let line = row_bytes(
+                param(b"Columns", 1),
+                param(b"Colors", 1),
+                param(b"BitsPerComponent", 8),
+            )
+            .saturating_add(1);
+            samples -= samples.div_ceil(line);
+        }
+    }
+    Ok(samples < row.saturating_mul(u64::from(height)))
+}
+
+fn color_channels(space: &Object<'_>, colors: Option<&Dict<'_>>) -> Option<u32> {
+    let array = match space {
+        Object::Name(name) => match name.as_ref() {
+            b"DeviceGray" | b"G" | b"CalGray" => return Some(1),
+            b"DeviceRGB" | b"RGB" | b"CalRGB" => return Some(3),
+            b"DeviceCMYK" | b"CMYK" => return Some(4),
+            other => &colors?.get::<Array<'_>>(other)?,
+        },
+        Object::Array(array) => array,
+        _ => return None,
+    };
+    let mut items = array.iter::<Object<'_>>();
+    let Some(Object::Name(kind)) = items.next() else {
+        return None;
+    };
+    match kind.as_ref() {
+        b"DeviceGray" | b"G" | b"CalGray" | b"Indexed" | b"I" | b"Separation" => Some(1),
+        b"DeviceRGB" | b"RGB" | b"CalRGB" | b"Lab" => Some(3),
+        b"DeviceCMYK" | b"CMYK" => Some(4),
+        b"ICCBased" => match items.next() {
+            Some(Object::Stream(profile)) => profile.dict().get::<u32>(b"N"),
+            _ => None,
+        },
+        b"DeviceN" => match items.next() {
+            Some(Object::Array(names)) => u32::try_from(names.iter::<Object<'_>>().count()).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn image_dimensions(dict: &Dict<'_>) -> (u32, u32) {

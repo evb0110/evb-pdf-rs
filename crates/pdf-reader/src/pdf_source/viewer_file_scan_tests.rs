@@ -173,8 +173,9 @@ fn large_flate_bilevel_scans_are_split_like_faxes_and_keep_their_good_rows() {
         }
         pdf(Stream::new(dict, packed.to_vec()))
     };
-    // The packed rows that the tiles of the slice hold.
-    let tiled_rows = |bytes: &[u8], viewer: bool| -> Option<i64> {
+    // The packed samples that the tiles of the slice hold, and whether every
+    // tile says that rows are missing.
+    let tiled_rows = |bytes: &[u8], viewer: bool| -> Option<(i64, bool)> {
         let bytes = if viewer {
             slice(bytes, 64 << 20, &Tile::default())
         } else {
@@ -192,13 +193,16 @@ fn large_flate_bilevel_scans_are_split_like_faxes_and_keep_their_good_rows() {
             return None;
         }
         let mut bits = 0;
+        let marked = |image: &Stream| image.dict.has(b"EVBPartial");
+        let partial = images.iter().all(|image| marked(image));
+        assert_eq!(partial, images.iter().any(|image| marked(image)));
         for image in images {
             assert!(image.content.iter().all(|&byte| byte == 0xaa));
             let side = |key: &[u8]| image.dict.get(key).unwrap().as_i64().unwrap();
             assert!(side(b"Width") <= 1024 && side(b"Height") <= 1024);
             bits += side(b"Width") * side(b"Height");
         }
-        Some(bits)
+        Some((bits, partial))
     };
     let gray = || Object::from("DeviceGray");
     let cal = || {
@@ -207,7 +211,7 @@ fn large_flate_bilevel_scans_are_split_like_faxes_and_keep_their_good_rows() {
             dictionary! {"WhitePoint"=>vec![1.into(),1.into(),1.into()]}.into(),
         ])
     };
-    let full = Some(10_000 * 10_000);
+    let full = Some((10_000 * 10_000, false));
     for png in [false, true] {
         assert_eq!(
             tiled_rows(&scan(10_000, 10_000, 10_000, gray(), png), false),
@@ -224,12 +228,12 @@ fn large_flate_bilevel_scans_are_split_like_faxes_and_keep_their_good_rows() {
         );
         assert_eq!(
             tiled_rows(&scan(10_000, 10_000, 1500, gray(), png), false),
-            Some(10_000 * 1500)
+            Some((10_000 * 1500, true))
         );
     }
     assert_eq!(
         tiled_rows(&scan(16_000, 16_000, 16_000, gray(), false), true),
-        Some(16_000 * 16_000)
+        Some((16_000 * 16_000, false))
     );
     // Beyond the packed limits of a standalone slice, and an unreadable stream.
     assert_eq!(

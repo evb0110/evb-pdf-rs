@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use evb_pdf_tile::{
-    ImageBudget, SinglePageSlice, TileBackground, TileSession, ViewRect, MAX_PDF_BYTES, OP_CLOSE,
-    OP_OPEN, OP_RENDER, REQUEST_MAGIC, REQUEST_VERSION,
+    ImageBudget, Rendered, SinglePageSlice, TileBackground, TileSession, ViewRect, MAX_PDF_BYTES,
+    OP_CLOSE, OP_OPEN, OP_RENDER, REQUEST_MAGIC, REQUEST_VERSION,
 };
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 
@@ -1097,6 +1097,7 @@ fn decompression_and_resource_work_caps_reject_bombs_before_decode() {
             TileBackground::OpaqueWhite,
             [0.1, 0.0, 0.0, -0.1, 0.0, 10.0],
         )
+        .and_then(Rendered::complete)
         .unwrap();
     assert_eq!(rgba.len(), 20 * 10 * 4);
     assert!(rgba.chunks_exact(4).all(|p| p[3] == 255));
@@ -1133,6 +1134,7 @@ fn high_resolution_fax_scans_require_a_single_mask_free_grayscale_draw() {
             TileBackground::OpaqueWhite,
             [1., 0., 0., -1., 0., 100.],
         )
+        .and_then(Rendered::complete)
         .unwrap();
     assert_eq!(pixel_at(&rgba, 80, 40, 50), [0, 0, 0, 255]);
     // Only the dictionary paired with the fax filter sets its Columns. A
@@ -1216,6 +1218,7 @@ fn jbig2_checks_bitmap_size_from_the_codec_and_charges_shared_globals() {
             TileBackground::OpaqueWhite,
             [1., 0., 0., -1., 0., 100.],
         )
+        .and_then(Rendered::complete)
         .unwrap();
     assert_eq!(pixel_at(&tile, 100, 50, 50), [0, 0, 0, 255]);
     for result in [
@@ -1353,6 +1356,7 @@ fn desktop_reopens_a_24mp_photo_in_an_appearance_form() {
             TileBackground::OpaqueWhite,
             [1., 0., 0., -1., 0., 100.],
         )
+        .and_then(Rendered::complete)
         .unwrap();
     assert_eq!(pixel_at(&rgba, 100, 50, 50), [0, 0, 0, 255]);
     assert_eq!(pixel_at(&rgba, 100, 50, 10), [255; 4]);
@@ -1372,12 +1376,14 @@ fn desktop_photo_mask_and_cancellation_survive_tile_reuse() {
     )
     .unwrap();
     let render = |slice: &mut SinglePageSlice, x: f64| {
-        slice.render_tile(
-            32,
-            32,
-            TileBackground::Transparent,
-            [60., 0., 0., -60., -x, 3000.],
-        )
+        slice
+            .render_tile(
+                32,
+                32,
+                TileBackground::Transparent,
+                [60., 0., 0., -60., -x, 3000.],
+            )
+            .and_then(Rendered::complete)
     };
     let left = render(&mut slice, 2968.).unwrap();
     assert_eq!(pixel_at(&left, 32, 31, 16), [0, 0, 0, 128]);
@@ -1414,6 +1420,7 @@ fn desktop_photo_uses_full_image_filter_phase_across_tiles_and_zooms() {
                 TileBackground::OpaqueWhite,
                 [zoom, 0., 0., -zoom, dx - zoom * 50., zoom * 50. + 16.],
             )
+            .and_then(Rendered::complete)
             .unwrap()
     };
     let preview = tile(1., 32., 64);
@@ -1452,6 +1459,7 @@ fn desktop_repeated_draw_of_a_cached_picture_counts_against_the_tile_budget() {
             TileBackground::OpaqueWhite,
             [1., 0., 0., -1., 0., 100.],
         )
+        .and_then(Rendered::complete)
         .unwrap_err();
     assert_eq!(error.code, NativeErrorCode::TooLarge);
 }
@@ -1483,6 +1491,12 @@ fn desktop_rejects_excess_aggregate_work_and_cancelled_validation() {
         .code,
         NativeErrorCode::Timeout
     );
+}
+
+fn partly(tile: Rendered) -> Vec<u8> {
+    let (pixels, partial) = tile.shown();
+    assert!(partial);
+    pixels
 }
 
 /// The damage that scanners and broken transfers leave in a Flate picture of
@@ -1552,7 +1566,7 @@ fn damaged_flate_scans_draw_their_good_rows_in_every_path() {
                 let pdf = direct_scan(&dict, &data, SCAN_DRAW);
                 let mut page = SinglePageSlice::open_with_image_budget(pdf, budget.clone())
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
-                let rgba = page
+                let tile = page
                     .render_tile(
                         100,
                         100,
@@ -1560,6 +1574,10 @@ fn damaged_flate_scans_draw_their_good_rows_in_every_path() {
                         [1., 0., 0., -1., 0., 100.],
                     )
                     .unwrap();
+                // Nothing that writes a file may take a cut picture for a whole one.
+                assert_eq!(tile.clone().complete().is_ok(), good == h, "{name}");
+                let (rgba, partial) = tile.shown();
+                assert_eq!(partial, good < h, "{name}");
                 // Good rows stay in their place, and what is lost stays blank.
                 let edge = (good * 100 / h) as u32;
                 for y in (0..edge.saturating_sub(1)).chain(edge + 1..100) {
@@ -1581,6 +1599,64 @@ fn damaged_flate_scans_draw_their_good_rows_in_every_path() {
 }
 
 #[test]
+fn only_a_page_that_draws_a_partial_picture_is_partial() {
+    use evb_pdf_tile::{ImageBudget, ViewRect};
+    let image = |rows: usize| {
+        scan_image(
+            "/Width 100 /Height 100 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+            &flate_plane(100 * rows, 53),
+        )
+    };
+    let form = b"<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /Cut 2 0 R >> >> /Length 26 >>\nstream\n100 0 0 100 0 0 cm /Cut Do\nendstream".to_vec();
+    let (whole, cut) = (image(100), image(90));
+    for (draw, partial) in [
+        ("q 100 0 0 100 0 0 cm /Whole Do Q", false),
+        ("q 100 0 0 100 0 0 cm /Cut Do Q", true),
+        ("/Form Do", true),
+        ("", false),
+    ] {
+        let mut page = SinglePageSlice::open_with_image_budget(
+            scan_pdf(
+                &[&whole, &cut, &form],
+                &[draw],
+                "/XObject << /Whole 1 0 R /Cut 2 0 R /Form 3 0 R >>",
+            ),
+            ImageBudget::for_job(),
+        )
+        .unwrap();
+        let matrix = [2., 0., 0., -2., 0., 200.];
+        let white = TileBackground::OpaqueWhite;
+        // The second round reads the kept pictures.
+        for _ in 0..2 {
+            let tile = page.render_tile(200, 200, white, matrix).unwrap();
+            assert_eq!(tile.shown().1, partial, "{draw}");
+            let mut rows = 0;
+            let result = page.render_rows(200, 200, white, matrix, |part| {
+                rows += part.len() / 800;
+                Ok::<_, evb_pdf_wasm_support::NativeError>(())
+            });
+            assert_eq!(result.is_err(), partial, "{draw}");
+            assert_eq!(rows, if partial { 0 } else { 200 }, "{draw}");
+            // Even the part of a view that has all its rows.
+            for y in [0, 100] {
+                let mut matrix = matrix;
+                matrix[5] -= f64::from(y);
+                let view = ViewRect {
+                    x: 0,
+                    y: -y,
+                    width: 200,
+                    height: 200,
+                };
+                let tile = page
+                    .render_view_tile(200, 100, white, matrix, view)
+                    .unwrap();
+                assert_eq!(tile.shown().1, partial, "{draw}: {y}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_damaged_opacity_plane_keeps_the_rows_that_both_planes_have() {
     let mask = flate_plane(6000 * 2000, 255);
     let mut page = SinglePageSlice::open_with_image_budget(
@@ -1595,6 +1671,7 @@ fn a_damaged_opacity_plane_keeps_the_rows_that_both_planes_have() {
             TileBackground::OpaqueWhite,
             [1., 0., 0., -1., 0., 100.],
         )
+        .map(partly)
         .unwrap();
     // The picture covers rows 20 to 80 of the page.
     assert_eq!(pixel_at(&rgba, 100, 50, 30), [0, 0, 0, 255]);
@@ -1630,7 +1707,9 @@ fn large_flate_rgb_scans_require_a_known_shape_and_single_direct_draw() {
         ("32MP", cap, &cap_32m, OpaqueWhite, [0, 0, 0, 255]),
     ] {
         let mut s = open(d, b, DRAW, "").unwrap_or_else(|e| panic!("{tag}: {e}"));
-        let rgba = s.render_tile(100, 100, bg, [1., 0., 0., -1., 0., 100.]);
+        let rgba = s
+            .render_tile(100, 100, bg, [1., 0., 0., -1., 0., 100.])
+            .and_then(Rendered::complete);
         assert_eq!(pixel_at(&rgba.unwrap(), 100, 50, 50), want, "{tag}");
     }
     // Ordinary <=64 MiB keeps existing behavior (repeated draw, undersized, DefaultRGB).
@@ -1739,7 +1818,7 @@ fn large_flate_scans_preserve_icc_color_and_charge_overlays_per_draw() {
     const CMYK: &str = "/Width 6000 /Height 4000 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /FlateDecode /Decode [1 0 1 0 1 0 1 0]";
     const PREDICTOR: &str = "/DecodeParms << /Predictor 15 /Colors 4 /Columns 6000 >>";
     let zeros = build_deflate_zero_bomb;
-    let pixels = |objects: &[&[u8]], streams: &[&str], resources: &str| {
+    let render = |objects: &[&[u8]], streams: &[&str], resources: &str| {
         scan_page(objects, streams, resources)
             .unwrap()
             .render_tile(
@@ -1749,6 +1828,9 @@ fn large_flate_scans_preserve_icc_color_and_charge_overlays_per_draw() {
                 [1., 0., 0., -1., 0., 100.],
             )
             .unwrap()
+    };
+    let pixels = |objects: &[&[u8]], streams: &[&str], resources: &str| {
+        render(objects, streams, resources).complete().unwrap()
     };
     let reject = |objects: &[&[u8]], body: &str, resources: &str| {
         assert_eq!(
@@ -1782,7 +1864,8 @@ fn large_flate_scans_preserve_icc_color_and_charge_overlays_per_draw() {
     // A lost last row and a surplus byte leave the rest of the scan as it is.
     for size in [96_003_999, 96_004_001] {
         let scan = scan_image(&png, &zeros(size));
-        let drawn = pixels(&[&profile, &scan], &[DRAW], PROFILED);
+        let (drawn, partial) = render(&[&profile, &scan], &[DRAW], PROFILED).shown();
+        assert_eq!(partial, size < 96_004_000);
         assert_eq!(drawn[..99 * 400], expected[..99 * 400]);
     }
     let too_tall = scan_image(&CMYK.replace("4000", "4001"), &zeros(6000 * 4001 * 4));
@@ -1890,6 +1973,7 @@ fn oversized_line_drawing_preserves_paint_order_clip_dashes_and_zoom() {
                 TileBackground::OpaqueWhite,
                 [1., 0., 0., -1., 0., 100.],
             )
+            .and_then(Rendered::complete)
             .unwrap();
         assert_eq!(pixel_at(&pixels, 100, 1, 80), [255, 255, 255, 255]);
         assert_eq!(pixel_at(&pixels, 100, 7, 80), [255, 0, 0, 255]);
@@ -1903,6 +1987,7 @@ fn oversized_line_drawing_preserves_paint_order_clip_dashes_and_zoom() {
                 TileBackground::Transparent,
                 [3., 0., 0., -3., -60., 80.],
             )
+            .and_then(Rendered::complete)
             .unwrap();
         assert_eq!(pixel_at(&detail, 50, 10, 20), [255, 0, 0, 255]);
         assert_eq!(pixel_at(&detail, 50, 45, 20), [0, 0, 0, 0]);
@@ -1952,6 +2037,7 @@ fn oversized_drawing_replays_flattened_appearances_and_restores_graphics_state()
             TileBackground::OpaqueWhite,
             [1., 0., 0., -1., 0., 100.],
         )
+        .and_then(Rendered::complete)
         .unwrap();
     assert_eq!(pixel_at(&px, 100, 50, 50), [255, 0, 255, 255]);
     assert_eq!(pixel_at(&px, 100, 30, 50), [255, 0, 0, 255]);
@@ -1991,6 +2077,7 @@ fn oversized_drawing_preserves_dash_dots_rotation_stretch_and_tile_seams() {
     let mut page = SinglePageSlice::open(finish_drawing(b, &format!("[{ids}]"), "")).unwrap();
     let mut render = |w, h, transform| {
         page.render_tile(w, h, TileBackground::Transparent, transform)
+            .and_then(Rendered::complete)
             .unwrap()
     };
     let normal = render(100, 100, [1., 0., 0., -1., 0., 100.]);
@@ -2026,6 +2113,7 @@ fn oversized_drawing_preserves_dash_dots_rotation_stretch_and_tile_seams() {
 fn page_tile(pdf: &[u8], matrix: [f64; 6], height: u32) -> Vec<u8> {
     let mut page = SinglePageSlice::open(pdf.to_vec()).unwrap();
     page.render_tile(256, height, TileBackground::OpaqueWhite, matrix)
+        .and_then(Rendered::complete)
         .unwrap()
 }
 
@@ -2053,8 +2141,12 @@ fn assert_views_match_single_tiles(pdf: Vec<u8>, limit: u8) {
                 };
                 let shared = page
                     .render_view_tile(w, h, background, matrix, view)
+                    .and_then(Rendered::complete)
                     .unwrap();
-                let single = page.render_tile(w, h, background, matrix).unwrap();
+                let single = page
+                    .render_tile(w, h, background, matrix)
+                    .and_then(Rendered::complete)
+                    .unwrap();
                 let worst = shared
                     .iter()
                     .zip(&single)
@@ -2074,8 +2166,12 @@ fn assert_views_match_single_tiles(pdf: Vec<u8>, limit: u8) {
         };
         let shared = page
             .render_view_tile(100, 100, background, matrix, alone)
+            .and_then(Rendered::complete)
             .unwrap();
-        let single = page.render_tile(100, 100, background, matrix).unwrap();
+        let single = page
+            .render_tile(100, 100, background, matrix)
+            .and_then(Rendered::complete)
+            .unwrap();
         assert!(shared
             .iter()
             .zip(&single)
@@ -2115,10 +2211,13 @@ fn assert_views_match_single_tiles(pdf: Vec<u8>, limit: u8) {
         width: 60_000,
         height: 60_000,
     };
-    let tile = page.render_view_tile(64, 64, TileBackground::OpaqueWhite, matrix, huge);
+    let tile = page
+        .render_view_tile(64, 64, TileBackground::OpaqueWhite, matrix, huge)
+        .and_then(Rendered::complete);
     assert_eq!(
         tile.unwrap(),
         page.render_tile(64, 64, TileBackground::OpaqueWhite, matrix)
+            .and_then(Rendered::complete)
             .unwrap()
     );
     assert!(page.reuse_with_image_budget(&ImageBudget::new(0, || true)));
@@ -2128,7 +2227,9 @@ fn assert_views_match_single_tiles(pdf: Vec<u8>, limit: u8) {
         width: 700,
         height: 500,
     };
-    let cancelled = page.render_view_tile(64, 64, TileBackground::OpaqueWhite, matrix, view);
+    let cancelled = page
+        .render_view_tile(64, 64, TileBackground::OpaqueWhite, matrix, view)
+        .and_then(Rendered::complete);
     assert_eq!(cancelled.unwrap_err().code, NativeErrorCode::Timeout);
 }
 
@@ -2206,6 +2307,7 @@ fn a_host_with_memory_opens_pages_of_many_instructions_and_objects() {
                 TileBackground::OpaqueWhite,
                 [1., 0., 0., -1., 0., 100.],
             )
+            .and_then(Rendered::complete)
             .unwrap()
     };
     // Curved fills are not a drawing the reader can compile.
@@ -2256,6 +2358,7 @@ fn a_drawing_with_too_many_layers_for_one_tile_is_drawn_in_halves() {
     let matrix = [20., 0., 0., -20., 0., 2000.];
     let whole = page
         .render_tile(2000, 2000, TileBackground::OpaqueWhite, matrix)
+        .and_then(Rendered::complete)
         .unwrap();
     for (left, top) in [(0, 0), (900, 900), (1744, 1744)] {
         let mut matrix = matrix;
@@ -2263,6 +2366,7 @@ fn a_drawing_with_too_many_layers_for_one_tile_is_drawn_in_halves() {
         matrix[5] -= f64::from(top);
         let part = page
             .render_tile(256, 256, TileBackground::OpaqueWhite, matrix)
+            .and_then(Rendered::complete)
             .unwrap();
         for (y, row) in part.chunks_exact(256 * 4).enumerate() {
             let start = ((top as usize + y) * 2000 + left as usize) * 4;
@@ -2273,6 +2377,7 @@ fn a_drawing_with_too_many_layers_for_one_tile_is_drawn_in_halves() {
     let error = SinglePageSlice::open(layered_drawing(2000))
         .unwrap()
         .render_tile(2000, 2000, TileBackground::OpaqueWhite, matrix)
+        .and_then(Rendered::complete)
         .unwrap_err();
     assert_eq!(error.code, NativeErrorCode::TooLarge);
 }
@@ -2392,6 +2497,7 @@ fn desktop_direct_scans_decode_oversized_pages_in_rows() {
         let matrix = [w as f64 / 100., 0., 0., -(h as f64) / 100., -256., 32.];
         let rgba = slice
             .render_tile(128, 32, TileBackground::OpaqueWhite, matrix)
+            .and_then(Rendered::complete)
             .unwrap();
         assert_eq!(&rgba[..3], &expected, "{dict}");
         if bits == 1 {
@@ -2464,6 +2570,7 @@ fn desktop_direct_scans_preserve_png_history_and_stop_at_a_bad_predictor() {
             TileBackground::OpaqueWhite,
             [40., 0., 0., -80.5, -128., 32.],
         )
+        .and_then(Rendered::complete)
         .unwrap();
     for y in 0..32 {
         let expected = (96 + 8050 - 32 + y) as u8;
@@ -2484,6 +2591,7 @@ fn desktop_direct_scans_preserve_png_history_and_stop_at_a_bad_predictor() {
             TileBackground::OpaqueWhite,
             [40., 0., 0., -80.5, -128., 32.],
         )
+        .map(partly)
         .unwrap();
     assert_eq!(last_rows[..31 * 32 * 4], rgba[..31 * 32 * 4]);
     assert_eq!(pixel_at(&last_rows, 32, 4, 31), [255; 4]);
@@ -2524,6 +2632,7 @@ fn desktop_scan_reads_only_the_bound_range_and_reuses_it_across_tiles() {
                 TileBackground::OpaqueWhite,
                 [50., 0., 0., -65., x, 32.],
             )
+            .and_then(Rendered::complete)
             .unwrap();
         assert!(rgba.chunks_exact(4).all(|p| p == [53, 53, 53, 255]));
     }
@@ -2546,6 +2655,7 @@ fn desktop_scan_reads_only_the_bound_range_and_reuses_it_across_tiles() {
             TileBackground::OpaqueWhite,
             [50., 0., 0., -65., 0., 32.]
         )
+        .and_then(Rendered::complete)
         .unwrap_err()
         .code,
         NativeErrorCode::Timeout
@@ -2640,6 +2750,7 @@ fn desktop_scan_predictors_use_the_same_samples_for_every_filter() {
                 TileBackground::OpaqueWhite,
                 [0.7, 0., 0., -0.72, -9., 47.],
             )
+            .and_then(Rendered::complete)
             .unwrap();
         if let Some(expected) = &reference {
             assert_eq!(&pixels, expected);
@@ -2659,6 +2770,7 @@ fn desktop_scan_predictors_use_the_same_samples_for_every_filter() {
                     TileBackground::OpaqueWhite,
                     [0.7, 0., 0., -0.72, -9., 47.],
                 )
+                .and_then(Rendered::complete)
                 .unwrap();
             assert_eq!(pixels, control);
             reference = Some(pixels);

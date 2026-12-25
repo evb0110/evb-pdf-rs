@@ -153,7 +153,10 @@ fn assert_tiles_match_stock(
                 -f64::from(x),
                 media.1 * zoom - f64::from(y),
             ];
-            let ours = slice.render_tile(w, h, bg, matrix).unwrap();
+            let ours = slice
+                .render_tile(w, h, bg, matrix)
+                .and_then(crate::Rendered::complete)
+                .unwrap();
             let stock = stock_render(pdf, w as u16, h as u16, bg, matrix);
             assert!(
                 ours == stock,
@@ -274,7 +277,10 @@ fn jpx_soft_mask_is_decoded_at_each_draw_size() {
     let mut slice = SinglePageSlice::open(pdf.clone()).unwrap();
     let matrix = [1.0, 0.0, 0.0, -1.0, 0.0, 128.0];
     let bg = TileBackground::OpaqueWhite;
-    let ours = slice.render_tile(144, 128, bg, matrix).unwrap();
+    let ours = slice
+        .render_tile(144, 128, bg, matrix)
+        .and_then(crate::Rendered::complete)
+        .unwrap();
     assert!(ours == stock_render(&pdf, 144, 128, bg, matrix));
 }
 
@@ -317,6 +323,7 @@ fn draw_dependent_decodes_are_not_reused() {
     for _ in 0..2 {
         let ours = slice
             .render_tile(160, 40, TileBackground::OpaqueWhite, matrix)
+            .and_then(crate::Rendered::complete)
             .unwrap();
         assert!(ours == stock_render(&pdf, 160, 40, TileBackground::OpaqueWhite, matrix));
     }
@@ -334,6 +341,7 @@ fn draw_dependent_decodes_are_not_reused() {
     for _ in 0..2 {
         let ours = slice
             .render_tile(160, 40, TileBackground::OpaqueWhite, matrix)
+            .and_then(crate::Rendered::complete)
             .unwrap();
         assert!(ours == stock_render(&pdf, 160, 40, TileBackground::OpaqueWhite, matrix));
     }
@@ -438,7 +446,10 @@ fn tile_region_path_differs_from_stock_only_by_sample_rounding() {
                     }
                     let (w, h) = (tile_w.min(full_w - x), tile_h.min(full_h - y));
                     let matrix = Affine::translate((-f64::from(x), -f64::from(y))) * full;
-                    let ours = slice.render_tile(w, h, bg, matrix.as_coeffs()).unwrap();
+                    let ours = slice
+                        .render_tile(w, h, bg, matrix.as_coeffs())
+                        .and_then(crate::Rendered::complete)
+                        .unwrap();
                     let stock = stock_render(&bytes, w as u16, h as u16, bg, matrix.as_coeffs());
                     if ours == stock {
                         continue;
@@ -571,6 +582,7 @@ fn decoded_retention_respects_tight_budget_and_releases_on_close() {
     let fit_matrix = [1.0, 0.0, 0.0, -1.0, 0.0, 160.0];
     let ours_fit = fit_slice
         .render_tile(120, 160, TileBackground::OpaqueWhite, fit_matrix)
+        .and_then(crate::Rendered::complete)
         .unwrap();
     let stock_fit = stock_render(&pdf, 120, 160, TileBackground::OpaqueWhite, fit_matrix);
     assert_eq!(ours_fit, stock_fit);
@@ -624,6 +636,7 @@ fn jpx_nearby_scales_share_single_decoded_entry_and_match_stock() {
         let matrix = [zoom, 0.0, 0.0, -zoom, 0.0, 128.0 * zoom];
         let ours = slice
             .render_tile(w, w, TileBackground::OpaqueWhite, matrix)
+            .and_then(crate::Rendered::complete)
             .unwrap();
         let stock = stock_render(
             &pdf,
@@ -742,6 +755,7 @@ fn direct_blit_matches_stock_for_margined_rot90_stencil_overwritten_ocr_and_roi(
     ] {
         let ours = rot_slice
             .render_tile(200, 200, TileBackground::OpaqueWhite, matrix)
+            .and_then(crate::Rendered::complete)
             .unwrap();
         let stock = stock_render(&ocr_pdf, 200, 200, TileBackground::OpaqueWhite, matrix);
         assert_eq!(ours, stock, "rot90 matrix {matrix:?} diverged from stock");
@@ -780,6 +794,7 @@ fn direct_blit_matches_stock_for_margined_rot90_stencil_overwritten_ocr_and_roi(
     let m = [z2, 0.0, 0.0, -z2, -cx, 842.0 * z2 - cy];
     let ours = large_slice
         .render_tile(1024, 1024, TileBackground::OpaqueWhite, m)
+        .and_then(crate::Rendered::complete)
         .unwrap();
     let stock = stock_render(&large_pdf, 1024, 1024, TileBackground::OpaqueWhite, m);
     assert_eq!(
@@ -831,6 +846,7 @@ fn compact_luma_cache_rotation_reuse_and_cover_image_fallbacks() {
         let m = [0.0, 1.0, 1.0, 0.0, -tx, -ty];
         let ours = slice
             .render_tile(101, 81, TileBackground::OpaqueWhite, m)
+            .and_then(crate::Rendered::complete)
             .unwrap();
         let stock = stock_render(&pdf, 101, 81, TileBackground::OpaqueWhite, m);
         assert_eq!(ours, stock, "compact Luma rot90 ({tx},{ty}) diverged");
@@ -868,6 +884,7 @@ fn compact_luma_cache_rotation_reuse_and_cover_image_fallbacks() {
     assert_eq!(
         cover_slice
             .render_tile(200, 160, TileBackground::OpaqueWhite, rot_m)
+            .and_then(crate::Rendered::complete)
             .unwrap(),
         stock_render(&cover_ocr_pdf, 200, 160, TileBackground::OpaqueWhite, rot_m)
     );
@@ -944,8 +961,14 @@ fn desktop_cache_retains_a_300_dpi_rgb_plane_across_tiles() {
         for x in [0.0, -256.0] {
             let matrix = [1.0, 0.0, 0.0, -1.0, x, height as f64];
             let bg = TileBackground::OpaqueWhite;
-            let expected = standard.render_tile(256, 128, bg, matrix).unwrap();
-            let pixels = desktop.render_tile(256, 128, bg, matrix).unwrap();
+            let expected = standard
+                .render_tile(256, 128, bg, matrix)
+                .and_then(crate::Rendered::complete)
+                .unwrap();
+            let pixels = desktop
+                .render_tile(256, 128, bg, matrix)
+                .and_then(crate::Rendered::complete)
+                .unwrap();
             assert_eq!(pixels, expected);
             assert_eq!(&pixels[..4], &[91, 91, 91, 255]);
             assert_eq!(standard.image_cache_stats(), (0, 0, 0));
@@ -996,8 +1019,13 @@ fn a_held_oversized_picture_draws_the_same_tiles_and_is_freed_on_request() {
             tile[5] -= y;
             let bg = TileBackground::OpaqueWhite;
             assert_eq!(
-                held.render_tile(64, 64, bg, tile).unwrap(),
-                plain.render_tile(64, 64, bg, tile).unwrap()
+                held.render_tile(64, 64, bg, tile)
+                    .and_then(crate::Rendered::complete)
+                    .unwrap(),
+                plain
+                    .render_tile(64, 64, bg, tile)
+                    .and_then(crate::Rendered::complete)
+                    .unwrap()
             );
             assert_eq!(plain.retained_bytes(), kept);
             assert_eq!(held.retained_bytes(), kept + gray.len());
@@ -1042,6 +1070,7 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
                 TileBackground::OpaqueWhite,
                 [0.1, 0.0, 0.0, -0.1, 0.0, 160.0],
             )
+            .and_then(crate::Rendered::complete)
             .unwrap()
     };
     let whole = fit(pdf(16000, ""));
@@ -1058,6 +1087,7 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
             TileBackground::OpaqueWhite,
             [10.0, 0.0, 0.0, -10.0, -5000.0, 7900.0],
         )
+        .and_then(crate::Rendered::complete)
         .unwrap();
     assert!(zoom.chunks_exact(4).all(blue));
 

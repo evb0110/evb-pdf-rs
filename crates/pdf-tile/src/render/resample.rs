@@ -4272,6 +4272,7 @@ mod tests {
             let mut slice = SinglePageSlice::open(pdf_bytes.clone()).unwrap();
             let got = slice
                 .render_tile(w, h, TileBackground::OpaqueWhite, matrix)
+                .and_then(crate::Rendered::complete)
                 .unwrap();
 
             let pdf = Pdf::new(std::sync::Arc::new(pdf_bytes)).unwrap();
@@ -4526,6 +4527,7 @@ mod tests {
                     let m = [1.0, 0.0, 0.0, -1.0, -(x0 as f64), 450.0 - y0 as f64];
                     let got = slice
                         .render_tile(tw, th, TileBackground::OpaqueWhite, m)
+                        .and_then(crate::Rendered::complete)
                         .unwrap();
                     let mut ctx = RenderContext::new_with(
                         tw as u16,

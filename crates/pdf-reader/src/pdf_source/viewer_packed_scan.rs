@@ -166,7 +166,11 @@ impl<'a> FormTileBuilder<'a> {
 
     fn finish(self, doc: &mut Document, streams: &mut HashMap<ObjectId, (u64, u64)>) {
         let mut xobjects = Dictionary::new();
-        for (name, image) in self.xobjects {
+        for (name, mut image) in self.xobjects {
+            // The renderer only sees the rows that are there.
+            if self.rows < self.scan.height {
+                image.dict.set("EVBPartial", true);
+            }
             xobjects.set(name, doc.add_object(image));
         }
         let mut dict = dictionary! {
