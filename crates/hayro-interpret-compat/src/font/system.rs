@@ -345,7 +345,12 @@ impl SystemText {
         }
     }
 
-    fn shape(&self, text: Text, vertical: bool) -> Option<(SystemShape, f64)> {
+    fn shape(&self, mut text: Text, vertical: bool) -> Option<(SystemShape, f64)> {
+        // A soft hyphen that a PDF paints is a hyphen. Printer drivers name it so,
+        // because fonts have one glyph for both.
+        if text.character == '\u{AD}' {
+            text.character = '-';
+        }
         let font = (self.fonts)(&SystemFontQuery {
             character: text.character,
             ..self.query.clone()
@@ -432,7 +437,7 @@ fn single_character(text: BfString) -> Option<Text> {
 fn is_blank(c: char) -> bool {
     c.is_whitespace()
         || c.is_control()
-        || matches!(c, '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}' | '\u{3164}' | '\u{FEFF}')
+        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}' | '\u{3164}' | '\u{FEFF}')
 }
 
 /// Characters that a composite font finds in each built-in text font. It misses

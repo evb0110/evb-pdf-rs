@@ -2,8 +2,9 @@
 //!
 //! `fixtures/boxes.ttf` draws every character as one box: U+65E5 at 100..900 by
 //! 0..800, U+3001 at 100..300 by 0..200 and, in vertical text, at 600..800 by
-//! 600..800, U+0411 at 100..500 by 0..700, and `A` at 200..300 by 0..700. It has
-//! U+30FC without a shape for vertical text.
+//! 600..800, U+0411 at 100..500 by 0..700, `A` at 200..300 by 0..700, and the hyphen at
+//! 100..300 by 300..400. It has U+30FC without a shape for vertical text, and no
+//! soft hyphen.
 
 use evb_pdf_tile::{
     set_system_fonts, CjkCollection, SinglePageSlice, SystemFont, SystemFontQuery, TileBackground,
@@ -231,6 +232,10 @@ fn a_glyph_number_is_never_taken_for_a_character() {
         assert_eq!(drawn.ink, None, "{to_unicode}");
         assert!(drawn.lacks_text, "{to_unicode}");
     }
+    // The hyphen of a printer driver, which names it a soft hyphen.
+    let hyphen = show("00AD", "0024");
+    assert_eq!(hyphen.ink, Some([25, 75, 35, 80]));
+    assert!(!hyphen.lacks_text);
     let space = show("0020", "0024");
     assert!(space.ink.is_none() && !space.lacks_text);
 }
