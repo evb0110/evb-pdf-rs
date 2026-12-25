@@ -1695,7 +1695,7 @@ fn link_caption_failures_and_budgets_are_nonfatal_to_annotation_parsing() {
         })
     };
 
-    // 1. Malformed content stream operator -> annotations still succeed without overlaidText.
+    // 1. Malformed content stream operator -> the text that is drawn is the caption.
     let bad_ops = build_text_and_annots_pdf(
         b"BT /F1 14 Tf 72 700 Td (Valid) Tj BOGUS_OP ET",
         vec![link_annot()],
@@ -1710,7 +1710,7 @@ fn link_caption_failures_and_budgets_are_nonfatal_to_annotation_parsing() {
         res_bad_ops["annotations"][0]["url"],
         "https://example.com/resilient"
     );
-    assert!(res_bad_ops["annotations"][0].get("overlaidText").is_none());
+    assert_eq!(res_bad_ops["annotations"][0]["overlaidText"], "Valid");
 
     // 2. Missing font resource referenced by Tf -> non-fatal no caption.
     let missing_font = build_text_and_annots_pdf(
