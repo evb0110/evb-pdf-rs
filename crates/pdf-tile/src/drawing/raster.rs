@@ -4,6 +4,7 @@
 
 use super::{Drawing, Segment, CHUNK_SIZE};
 use hayro_interpret::hayro_syntax::content::TypedIter;
+use hayro_interpret::Stop;
 use kurbo::{Affine, Rect};
 use vello_cpu::Pixmap;
 
@@ -38,10 +39,17 @@ pub(crate) struct Replay<'a> {
     pixmaps: usize,
     samples: usize,
     failed: bool,
+    stop: &'a Stop,
 }
 
 impl<'a> Replay<'a> {
-    pub(crate) fn new(drawing: &'a Drawing, transform: Affine, width: u16, height: u16) -> Self {
+    pub(crate) fn new(
+        drawing: &'a Drawing,
+        transform: Affine,
+        width: u16,
+        height: u16,
+        stop: &'a Stop,
+    ) -> Self {
         let target = Rect::new(-2., -2., f64::from(width) + 2., f64::from(height) + 2.);
         let width = usize::from(width);
         let height = usize::from(height);
@@ -76,6 +84,7 @@ impl<'a> Replay<'a> {
             pixmaps: MAX_PIXMAPS,
             samples: MAX_SAMPLES,
             failed: false,
+            stop,
         }
     }
 
@@ -134,6 +143,9 @@ impl<'a> Replay<'a> {
             if !self.visible.overlaps(block.bounds) {
                 continue;
             }
+            if self.stop.wanted() {
+                return None;
+            }
             let chunk = &self.drawing.chunks[block.start / CHUNK_SIZE];
             let start = block.start % CHUNK_SIZE;
             for segment in &chunk[start..start + block.len] {
@@ -141,6 +153,9 @@ impl<'a> Replay<'a> {
             }
         }
         for index in self.touched.drain(..) {
+            if self.stop.wanted() {
+                return None;
+            }
             let Dirty {
                 left,
                 top,

@@ -52,6 +52,8 @@ pub struct InterpreterSettings {
     pub warning_sink: WarningSinkFn,
     /// Which parts of a page should be rendered.
     pub render_content: RenderContent,
+    /// Ends the interpretation early. The device then has only a part of the page.
+    pub stop: crate::Stop,
 }
 
 impl Default for InterpreterSettings {
@@ -72,6 +74,7 @@ impl Default for InterpreterSettings {
             system_fonts: None,
             warning_sink: Arc::new(|_| {}),
             render_content: RenderContent::all(),
+            stop: crate::Stop::default(),
         }
     }
 }
@@ -242,7 +245,11 @@ pub fn interpret_with_continuation<'a, 'b, D: Device<'a>>(
 
     context.save_state();
 
+    let stop = context.settings.stop.clone();
     loop {
+        if stop.wanted() {
+            break;
+        }
         let Some(op) = ops.next() else {
             let Some(chunk) = next(device) else { break };
             ops = chunk;

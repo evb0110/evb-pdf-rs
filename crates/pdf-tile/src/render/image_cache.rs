@@ -10,11 +10,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::resample::PackedBilevel;
+use crate::bands::ImageBudget;
 use hayro_interpret::hayro_syntax::object::dict::keys::{COLORSPACE, CS, MASK, SMASK};
 use hayro_interpret::hayro_syntax::object::{Name, Object, Stream};
 use hayro_interpret::hayro_syntax::Filter;
 use hayro_interpret::util::x_y_advances;
-use hayro_interpret::{CacheKey, ImageData, LumaData, RasterImage, StencilImage};
+use hayro_interpret::{CacheKey, ImageData, LumaData, RasterImage, StencilImage, Stop};
 use kurbo::Affine;
 use rustc_hash::FxHashMap;
 use vello_cpu::peniko::ImageQuality;
@@ -242,11 +243,15 @@ pub(crate) struct ImageCache {
     /// Transfer functions come from the graphics state at the draw, so a page
     /// that sets any decodes the same stream differently per draw.
     enabled: bool,
+    /// Whether the request in progress was cancelled. Its pictures may lack rows.
+    stop: Stop,
 }
 
 impl ImageCache {
-    pub(crate) fn new(page_sets_transfer_functions: bool, cache_bytes: Option<usize>) -> Self {
+    pub(crate) fn new(page_sets_transfer_functions: bool, budget: &ImageBudget) -> Self {
+        let cache_bytes = budget.cache_bytes;
         Self {
+            stop: budget.stop.clone(),
             decoded: FxHashMap::default(),
             decoded_stencils: FxHashMap::default(),
             drawn: FxHashMap::default(),
@@ -434,6 +439,10 @@ impl ImageCache {
         Some(entry.value.clone())
     }
 
+    pub(crate) fn begin_request(&mut self, stop: &Stop) {
+        self.stop.clone_from(stop);
+    }
+
     /// Drop the decoded pixels `key` was drawn from.
     pub(crate) fn release_decoded(&mut self, key: DrawnKey) {
         if let Some(decoded) = self.decoded.remove(&key.image) {
@@ -467,7 +476,7 @@ impl ImageCache {
     /// `max_bytes`.
     pub(crate) fn insert_drawn(&mut self, key: DrawnKey, value: DrawnImage) {
         let bytes = value.pixels.byte_len();
-        if bytes > self.max_bytes {
+        if bytes > self.max_bytes || self.stop.happened() {
             return;
         }
         if let Some(prev) = self.drawn.remove(&key) {
@@ -773,7 +782,7 @@ mod tests {
 
     #[test]
     fn decoded_image_and_alpha_charge_their_allocations() {
-        let mut cache = ImageCache::new(false, None);
+        let mut cache = ImageCache::new(false, &ImageBudget::default());
         let mut raster = decoded(400);
         let DecodedRaster::Standard {
             image: ImageData::Luma(gray),
@@ -794,7 +803,7 @@ mod tests {
 
     #[test]
     fn retained_bytes_stay_within_the_budget_by_evicting_the_least_recently_used() {
-        let mut cache = ImageCache::new(false, None);
+        let mut cache = ImageCache::new(false, &ImageBudget::default());
         cache.set_budget(1000);
         cache.insert_decoded(key(1), decoded(400));
         cache.insert_decoded(key(2), decoded(400));

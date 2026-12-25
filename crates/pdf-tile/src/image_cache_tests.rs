@@ -1,8 +1,11 @@
 //! The slice's image cache must never change pixels: every case here renders
 //! through the slice and through stock hayro 0.10.0 and compares them.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use evb_pdf_wasm_support::NativeErrorCode;
-use hayro::hayro_interpret::{InterpreterSettings, RenderContent};
+use hayro::hayro_interpret::{InterpreterSettings, RenderContent, Stop};
 use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::Affine;
 use hayro::vello_cpu::peniko::ImageAlphaType;
@@ -41,7 +44,8 @@ fn stock_render(pdf: &[u8], w: u16, h: u16, bg: TileBackground, matrix: [f64; 6]
         Affine::new(matrix),
     );
     let mut pixmap = None;
-    super::paint(&mut ctx, &mut pixmap, bg, &mut Resources::new());
+    let resources = &mut Resources::new();
+    super::paint(&mut ctx, &mut pixmap, bg, resources, 1, &Stop::default());
     pixmap.unwrap().take_rgba8(match bg {
         TileBackground::Transparent => ImageAlphaType::Alpha,
         TileBackground::OpaqueWhite => ImageAlphaType::AlphaPremultiplied,
@@ -1130,7 +1134,11 @@ fn a_request_can_be_cancelled_while_a_large_jpeg_is_judged() {
     ))
     .unwrap();
     // Allowed budget checks before the request is cancelled.
-    let left = std::rc::Rc::new(std::cell::Cell::new(usize::MAX));
+    let left = Arc::new(AtomicUsize::new(usize::MAX));
+    let budget = || {
+        let left = left.clone();
+        super::ImageBudget::new(128 << 20, move || left.fetch_sub(1, Ordering::Relaxed) == 1)
+    };
     let open = |jpeg: &[u8]| {
         let pdf = page_pdf(
             vec![stream(
@@ -1141,12 +1149,7 @@ fn a_request_can_be_cancelled_while_a_large_jpeg_is_judged() {
             "/XObject << /Im 1 0 R >>",
             "q 500 0 0 1600 0 0 cm /Im Do Q",
         );
-        let left = left.clone();
-        let budget = super::ImageBudget::new(128 << 20, move || {
-            left.set(left.get().saturating_sub(1));
-            left.get() == 0
-        });
-        SinglePageSlice::open_with_image_budget(pdf, budget).unwrap()
+        SinglePageSlice::open_with_image_budget(pdf, budget()).unwrap()
     };
     let render = |page: &mut SinglePageSlice| {
         let matrix = [1.0, 0.0, 0.0, -1.0, -600.0, 1600.0];
@@ -1155,11 +1158,12 @@ fn a_request_can_be_cancelled_while_a_large_jpeg_is_judged() {
     // Without its end marker the picture has to be decoded.
     for (len, cut) in [(jpeg.len() - 2, false), (jpeg.len() / 2, true)] {
         let mut page = open(&jpeg[..len]);
-        left.set(10);
+        left.store(10, Ordering::Relaxed);
         let error = render(&mut page).expect_err("cancelled");
         assert_eq!(error.code, NativeErrorCode::Timeout);
         // The next request does not take that for a verdict.
-        left.set(usize::MAX);
+        left.store(usize::MAX, Ordering::Relaxed);
+        assert!(page.reuse_with_image_budget(&budget()));
         assert_eq!(render(&mut page).unwrap().shown().1, cut);
     }
 }
@@ -1240,5 +1244,137 @@ fn a_blend_after_an_early_part_still_sees_all_of_the_backdrop() {
             (1, 1),
             TileBackground::OpaqueWhite,
         );
+    }
+}
+
+/// A page with one of everything that takes long, small enough to stop it at
+/// many places. The last drawing has several scenes.
+fn busy_page() -> Vec<u8> {
+    let group = "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency /CS /DeviceGray >>";
+    let picture =
+        |dict: &str, data: &[u8]| stream(&format!("/Type /XObject /Subtype /Image {dict}"), data);
+    let mut lines = String::new();
+    for i in 0..40 {
+        lines.push_str(&format!(
+            ".{} 0 .5 RG {} 0 m 0 {} l S\n",
+            i % 10,
+            i * 9,
+            i * 9
+        ));
+    }
+    let content = format!(
+        "/G gs /F Do /S gs .9 .2 0 rg 0 0 90 90 re f /G gs \
+         /Pattern cs /T scn 100 0 90 90 re f \
+         q 0 100 90 90 re W n /H sh Q q 100 100 90 90 re W n /M sh Q \
+         BT /B 9 Tf 5 180 Td (Several letters in a row) Tj ET \
+         q 40 0 0 40 10 10 cm /J Do Q q 40 0 0 40 60 10 cm /P Do Q \
+         q 40 0 0 40 110 10 cm /X Do Q q 40 0 0 40 10 60 cm /R Do Q \
+         {lines}"
+    );
+    page_pdf(
+        vec![
+            stream(group, lines.as_bytes()),
+            stream(
+                group,
+                b"1 g 0 0 100 100 re f .5 g 20 20 40 40 re f",
+            ),
+            stream(
+                "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9 /Resources << >>",
+                b"0 .5 0 rg 1 1 5 5 re f",
+            ),
+            stream(
+                "/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 200 0 200 0 1 0 1 0 1]",
+                &[
+                    0, 120, 120, 255, 0, 0, 0, 240, 120, 0, 255, 0, 0, 180, 240, 0, 0, 255,
+                ],
+            ),
+            picture(
+                "/Width 128 /Height 128 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+                include_bytes!("../tests/fixtures/codecs/base.jpg"),
+            ),
+            picture(
+                "/Width 128 /Height 128 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/DCTDecode] /DecodeParms [null]",
+                include_bytes!("../tests/fixtures/codecs/prog.jpg"),
+            ),
+            picture(
+                "/Width 128 /Height 128 /Filter /JPXDecode",
+                include_bytes!("../tests/fixtures/checkerboard-mask.jp2"),
+            ),
+            picture(
+                "/Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+                include_bytes!("../tests/fixtures/codecs/generic.jb2"),
+            ),
+            stream(
+                "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]",
+                b"{ 2 copy mul }",
+            ),
+        ],
+        (200., 200.),
+        "/ExtGState << /G << /ca .8 /SMask /None >> /S << /SMask << /S /Luminosity /G 2 0 R >> >> >> \
+         /Font << /B << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> \
+         /Pattern << /T 3 0 R >> \
+         /Shading << /M 4 0 R /H << /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] \
+         /Matrix [100 0 0 100 0 100] /Function 9 0 R >> >> \
+         /XObject << /F 1 0 R /J 5 0 R /P 6 0 R /X 7 0 R /R 8 0 R >>",
+        &content,
+    )
+}
+
+/// Wherever a request is told to stop, it ends as cancelled, and the page then
+/// draws for the next request as if nothing had happened.
+#[test]
+fn a_request_can_stop_anywhere_and_leaves_nothing_behind() {
+    let left = Arc::new(AtomicUsize::new(usize::MAX));
+    let budget = || {
+        let left = left.clone();
+        super::ImageBudget::new(128 << 20, move || {
+            left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_err()
+        })
+    };
+    let render = |page: &mut SinglePageSlice| {
+        page.render_tile(
+            200,
+            200,
+            TileBackground::OpaqueWhite,
+            [1., 0., 0., -1., 0., 200.],
+        )
+    };
+    let asked = || usize::MAX - left.swap(usize::MAX, Ordering::Relaxed);
+    let scan = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+            include_bytes!("../tests/fixtures/codecs/generic.jb2"),
+        )],
+        (200., 200.),
+        "/XObject << /X 1 0 R >>",
+        "q 180 0 0 180 10 10 cm /X Do Q",
+    );
+    // The small page is stopped at every point, the busy one at some.
+    for (pdf, least, points) in [(busy_page(), 1000, 60), (scan, 180, usize::MAX)] {
+        asked();
+        let mut page = SinglePageSlice::open_with_image_budget(pdf.clone(), budget()).unwrap();
+        let to_open = asked();
+        let whole = render(&mut page).unwrap();
+        let to_draw = asked();
+        assert!(to_open > 0 && to_draw > least, "{to_open} {to_draw}");
+
+        for stop in 0..to_open {
+            left.store(stop, Ordering::Relaxed);
+            let error = SinglePageSlice::open_with_image_budget(pdf.clone(), budget()).unwrap_err();
+            assert_eq!(error.code, NativeErrorCode::Timeout, "opening, {stop}");
+        }
+        for stop in (0..to_draw).step_by((to_draw / points).max(1)) {
+            left.store(usize::MAX, Ordering::Relaxed);
+            let mut page = SinglePageSlice::open_with_image_budget(pdf.clone(), budget()).unwrap();
+            left.store(stop, Ordering::Relaxed);
+            let error = render(&mut page).unwrap_err();
+            assert_eq!(error.code, NativeErrorCode::Timeout, "drawing, {stop}");
+            left.store(usize::MAX, Ordering::Relaxed);
+            assert!(page.reuse_with_image_budget(&budget()));
+            assert_eq!(render(&mut page).unwrap(), whole, "drawing after {stop}");
+        }
     }
 }

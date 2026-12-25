@@ -1371,15 +1371,15 @@ fn desktop_reopens_a_24mp_photo_in_an_appearance_form() {
 
 #[test]
 fn desktop_photo_mask_and_cancellation_survive_tile_reuse() {
-    use std::{cell::Cell, rc::Rc};
+    use std::sync::atomic::{AtomicBool, Ordering};
     let plane = flate_plane(72_000_000, 0);
     let mask = flate_plane(24_000_000, 128);
     let pdf = placed_photo(&plane, Some(&mask));
-    let cancelled = Rc::new(Cell::new(false));
+    let cancelled = std::sync::Arc::new(AtomicBool::new(false));
     let flag = cancelled.clone();
     let mut slice = SinglePageSlice::open_with_image_budget(
         pdf,
-        evb_pdf_tile::ImageBudget::new(96_000_000, move || flag.get()),
+        evb_pdf_tile::ImageBudget::new(96_000_000, move || flag.load(Ordering::Relaxed)),
     )
     .unwrap();
     let render = |slice: &mut SinglePageSlice, x: f64| {
@@ -1394,7 +1394,7 @@ fn desktop_photo_mask_and_cancellation_survive_tile_reuse() {
     };
     let left = render(&mut slice, 2968.).unwrap();
     assert_eq!(pixel_at(&left, 32, 31, 16), [0, 0, 0, 128]);
-    cancelled.set(true);
+    cancelled.store(true, Ordering::Relaxed);
     assert_eq!(
         render(&mut slice, 3000.).unwrap_err().code,
         NativeErrorCode::Timeout
@@ -1485,13 +1485,12 @@ fn desktop_rejects_excess_aggregate_work_and_cancelled_validation() {
     let exact = flate_plane(72_000_000, 0);
     let alpha = flate_plane(24_000_000, 128);
     assert_eq!(open(&exact, Some(&alpha)), NativeErrorCode::TooLarge);
-    let checks = std::cell::Cell::new(0);
+    let checks = std::sync::atomic::AtomicUsize::new(0);
     assert_eq!(
         SinglePageSlice::open_with_image_budget(
             placed_photo(&exact, None),
             evb_pdf_tile::ImageBudget::new(72_000_000, move || {
-                checks.set(checks.get() + 1);
-                checks.get() > 3
+                checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 3
             }),
         )
         .unwrap_err()

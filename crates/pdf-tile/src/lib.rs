@@ -27,12 +27,12 @@ pub use hayro_interpret::font::{
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
-use hayro_interpret::{InterpreterSettings, RenderContent};
+use hayro_interpret::{InterpreterSettings, RenderContent, Stop};
 use vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
 use vello_cpu::peniko::ImageAlphaType;
 use vello_cpu::{
-    Pixmap, RasterizerSettings, RenderContext, RenderSettings as VelloRenderSettings, Resources,
-    TargetInit,
+    Pixmap, PixmapMut, RasterizerSettings, RenderContext, RenderSettings as VelloRenderSettings,
+    Resources, TargetInit,
 };
 
 use crate::render::{
@@ -292,7 +292,13 @@ impl SinglePageSlice {
             )));
         }
 
-        let resources = validate::validate_page_resources(&pdf.pages()[0], budget)?;
+        let stop = budget.stop.clone();
+        let resources = validate::validate_page_resources(&pdf.pages()[0], budget);
+        // Whatever else went wrong may come from the work that was left out.
+        if stop.happened() {
+            return Err(bands::cancelled());
+        }
+        let resources = resources?;
 
         Ok(Self {
             // Avoid pinning cropped pixmaps or large decoded sources across tiles.
@@ -328,6 +334,7 @@ impl SinglePageSlice {
     #[must_use]
     pub fn reuse_with_image_budget(&mut self, budget: &ImageBudget) -> bool {
         self.pdf.with_dependent_mut(|_, cache| {
+            cache.image_cache.borrow_mut().begin_request(&budget.stop);
             std::rc::Rc::get_mut(&mut cache.bands).is_some_and(|bands| bands.reuse(budget))
         })
     }
@@ -474,6 +481,9 @@ impl SinglePageSlice {
                 .with_dependent(|_, cache| cache.bands.warning_sink()),
             #[cfg(not(target_family = "wasm"))]
             system_fonts: SYSTEM_FONTS.get().cloned(),
+            stop: self
+                .pdf
+                .with_dependent(|_, cache| cache.bands.budget.stop.clone()),
             ..InterpreterSettings::default()
         };
         let render_settings = HayroRenderSettings {
@@ -506,6 +516,7 @@ impl SinglePageSlice {
             TileRenderOutput::Direct(rgba) => rgba,
             TileRenderOutput::Vello {
                 complete,
+                bands,
                 mut painted,
             } => {
                 if !complete {
@@ -518,7 +529,14 @@ impl SinglePageSlice {
                     .expect("vello context initialized for vello output");
                 // Free the large buffers of a tile that took several scenes.
                 let keep = self.reuse_context && painted.is_none();
-                let pixmap = paint(ctx, &mut painted, background, &mut scratch.resources);
+                let stop = (self.pdf).with_dependent(|_, cache| cache.bands.budget.stop.clone());
+                let resources = &mut scratch.resources;
+                let pixmap = paint(ctx, &mut painted, background, resources, bands, &stop);
+
+                if stop.wanted() {
+                    scratch.ctx = None;
+                    return Err(bands::cancelled());
+                }
 
                 // A retained rasterizer can pin a large decoded image across tiles.
                 // Keep the parsed page and font caches in either case.
@@ -793,6 +811,8 @@ fn paint<'a>(
     painted: &'a mut Option<Pixmap>,
     background: TileBackground,
     resources: &mut Resources,
+    bands: u16,
+    stop: &Stop,
 ) -> &'a mut Pixmap {
     let target_init = match (&painted, background) {
         (Some(_), _) => TargetInit::SrcOver,
@@ -800,16 +820,50 @@ fn paint<'a>(
         (None, TileBackground::OpaqueWhite) => TargetInit::Clear(WHITE),
     };
     let pixmap = painted.get_or_insert_with(|| Pixmap::new(ctx.width(), ctx.height()));
-    ctx.flush();
-    ctx.render_with(
-        &mut *pixmap,
-        resources,
-        RasterizerSettings {
-            target_init,
-            ..RasterizerSettings::default()
-        },
-    );
+    paint_bands(ctx, pixmap, target_init, resources, bands, stop);
     pixmap
+}
+
+/// Paints the scene in `ctx` over a picture of the same size. In several bands
+/// it can be stopped between them. Each goes through all of the scene again,
+/// but that is quick.
+fn paint_bands(
+    ctx: &mut RenderContext,
+    pixmap: &mut Pixmap,
+    target_init: TargetInit,
+    resources: &mut Resources,
+    bands: u16,
+    stop: &Stop,
+) {
+    // The rasterizer works on rows of 4x4 cells.
+    const CELL: u16 = 4;
+    let settings = RasterizerSettings {
+        target_init,
+        ..RasterizerSettings::default()
+    };
+    let (width, height) = (ctx.width(), ctx.height());
+    let rows = height.div_ceil(bands).next_multiple_of(CELL);
+    ctx.flush();
+    if rows >= height || !stop.is_possible() {
+        if !stop.wanted() {
+            ctx.render_with(pixmap, resources, settings);
+        }
+        return;
+    }
+    if let TargetInit::Clear(color) = target_init {
+        pixmap.set_may_have_transparency(color.components[3] != 1.0);
+    }
+    let row_bytes = usize::from(width) * 4;
+    let bands = pixmap.data_as_u8_slice_mut();
+    for (index, band) in bands.chunks_mut(usize::from(rows) * row_bytes).enumerate() {
+        if stop.wanted() {
+            return;
+        }
+        let height = (band.len() / row_bytes) as u16;
+        let target = PixmapMut::new(width, height, band).expect("the band has whole rows");
+        let offset = (0, -(index as i32) * i32::from(rows));
+        ctx.render_with(target, resources, RasterizerSettings { offset, ..settings });
+    }
 }
 
 #[cfg(test)]

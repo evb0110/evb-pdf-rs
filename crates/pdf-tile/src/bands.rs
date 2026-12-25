@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
-use hayro_interpret::{Image, InterpreterWarning, WarningSinkFn};
+use hayro_interpret::{Image, InterpreterWarning, Stop, WarningSinkFn};
 use zlib_rs::{Inflate, InflateFlush, Status};
 
 use crate::codec_cut::{is_cut, planes};
@@ -46,13 +46,13 @@ pub struct ImageBudget {
     /// Whether a picture of the job may lack detail.
     #[cfg(not(target_family = "wasm"))]
     less_detail: Arc<AtomicBool>,
-    cancelled: Option<Rc<dyn Fn() -> bool>>,
+    pub(crate) stop: Stop,
     file: Option<Rc<FileImage>>,
 }
 
 impl ImageBudget {
     /// Maximum aggregate sample bytes to validate on open or process in one tile.
-    pub fn new(max_bytes: usize, cancelled: impl Fn() -> bool + 'static) -> Self {
+    pub fn new(max_bytes: usize, cancelled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self {
             max_bytes,
             scan_bytes: 0,
@@ -61,7 +61,7 @@ impl ImageBudget {
             job: false,
             #[cfg(not(target_family = "wasm"))]
             less_detail: Arc::default(),
-            cancelled: Some(Rc::new(cancelled)),
+            stop: Stop::new(cancelled),
             file: None,
         }
     }
@@ -157,14 +157,15 @@ impl ImageBudget {
     }
 
     pub(crate) fn check(&self) -> Result<(), NativeError> {
-        if self.cancelled.as_ref().is_some_and(|cancel| cancel()) {
-            return Err(NativeError::new(
-                NativeErrorCode::Timeout,
-                "Image request cancelled",
-            ));
+        if self.stop.wanted() {
+            return Err(cancelled());
         }
         Ok(())
     }
+}
+
+pub(crate) fn cancelled() -> NativeError {
+    NativeError::new(NativeErrorCode::Timeout, "The request was cancelled")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,6 +437,7 @@ impl Bands {
             remaining: Cell::new(budget.max_bytes),
             scan_remaining: Cell::new(budget.scan_bytes),
             pixmap_bytes: Cell::new(0),
+            inflater: RefCell::new(Inflater::new(budget.stop.clone())),
             budget,
             layouts: HashMap::new(),
             error: Cell::new(None),
@@ -444,7 +446,6 @@ impl Bands {
             page_partial: false,
             lost_picture: Arc::default(),
             lost_text: Arc::default(),
-            inflater: RefCell::default(),
         }
     }
 
@@ -453,12 +454,14 @@ impl Bands {
         partial: HashMap<ObjectIdentifier, bool>,
         job: bool,
         lost_text: Arc<AtomicBool>,
+        stop: Stop,
     ) -> Self {
         Self {
             lost_text,
             partial: RefCell::new(partial),
             ..Self::new(ImageBudget {
                 job,
+                stop,
                 ..ImageBudget::default()
             })
         }
@@ -536,7 +539,8 @@ impl Bands {
             return false;
         }
         // The range belongs to the prepared page. Refresh only request state.
-        self.budget.cancelled.clone_from(&budget.cancelled);
+        self.budget.stop.clone_from(&budget.stop);
+        self.inflater = RefCell::new(Inflater::new(budget.stop.clone()));
         true
     }
 
@@ -600,7 +604,10 @@ impl Bands {
     }
 
     pub fn finish_tile(&self) -> Result<(), NativeError> {
-        self.error.take().map_or(Ok(()), Err)
+        let error = self.error.take();
+        // Whatever else went wrong may come from the work that was left out.
+        self.budget.check()?;
+        error.map_or(Ok(()), Err)
     }
 
     pub fn charge(&self, layout: Layout) -> Result<(), NativeError> {
@@ -644,7 +651,7 @@ impl Bands {
             )));
         }
         self.budget.check()?;
-        jpeg::decoder(&jpeg::data(stream, layout), layout)?;
+        jpeg::decoder(&jpeg::data(stream, layout), layout, &self.budget.stop)?;
         self.layouts.insert(id, layout);
         Ok(true)
     }

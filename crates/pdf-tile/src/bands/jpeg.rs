@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::object::Stream;
+use hayro_interpret::Stop;
 use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 use zune_jpeg::{JpegDecoder, ScanlineDecodeSession, ScanlineReadStatus};
 
@@ -36,10 +37,11 @@ pub(crate) fn data<'a>(stream: &Stream<'a>, layout: Layout) -> Cow<'a, [u8]> {
     data
 }
 
-pub(crate) fn decoder(
-    data: &[u8],
+pub(crate) fn decoder<'a>(
+    data: &'a [u8],
     layout: Layout,
-) -> Result<JpegDecoder<ZCursor<&[u8]>>, NativeError> {
+    stop: &Stop,
+) -> Result<JpegDecoder<ZCursor<&'a [u8]>>, NativeError> {
     let color = if layout.samples == Samples::Rgb {
         ColorSpace::RGB
     } else {
@@ -53,6 +55,7 @@ pub(crate) fn decoder(
             .jpeg_set_out_colorspace(color)
             .set_strict_mode(true),
     );
+    stop_with(&mut decoder, stop);
     decoder.decode_headers().map_err(decode_error)?;
     let info = decoder.info().expect("JPEG headers decoded");
     let channels = layout.samples.channels() as u8;
@@ -78,6 +81,14 @@ pub(crate) fn decoder(
         ));
     }
     Ok(decoder)
+}
+
+/// Lets a cancelled request leave the decoder in the middle of a picture.
+pub(crate) fn stop_with(decoder: &mut JpegDecoder<ZCursor<&[u8]>>, stop: &Stop) {
+    if stop.is_possible() {
+        let stop = stop.clone();
+        decoder.set_cancel(move || stop.wanted());
+    }
 }
 
 /// Decodes the rows before `end` without keeping them.

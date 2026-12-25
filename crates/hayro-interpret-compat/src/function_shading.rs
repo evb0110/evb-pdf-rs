@@ -43,6 +43,9 @@ pub(crate) fn draw_function(
     let mut previous = sample_row(0);
 
     for row in 1..=rows {
+        if canvas.stop.wanted() {
+            return;
+        }
         let current = sample_row(row);
 
         for column in 0..columns {

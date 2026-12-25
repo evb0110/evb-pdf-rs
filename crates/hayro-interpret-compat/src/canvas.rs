@@ -1,19 +1,23 @@
+use crate::Stop;
 use kurbo::{Point, Rect};
 
 pub(crate) struct Canvas {
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) pixels: Vec<[f32; 4]>,
+    /// EVB: the rest may stay background once this happened.
+    pub(crate) stop: Stop,
 }
 
 impl Canvas {
-    pub(crate) fn new(width: u32, height: u32, background: [f32; 4]) -> Self {
+    pub(crate) fn new(width: u32, height: u32, background: [f32; 4], stop: Stop) -> Self {
         let (width, height) = (width as usize, height as usize);
 
         Self {
             width,
             height,
             pixels: vec![background; width * height],
+            stop,
         }
     }
 
@@ -22,7 +26,7 @@ impl Canvas {
     }
 
     pub(crate) fn is_visible(&self, points: &[Point]) -> bool {
-        bounds(points).overlaps(self.bounds())
+        !self.stop.wanted() && bounds(points).overlaps(self.bounds())
     }
 
     pub(crate) fn fill_triangle<const N: usize>(
