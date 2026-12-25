@@ -44,6 +44,10 @@ pub struct InterpreterSettings {
     pub font_resolver: FontResolverFn,
     /// Resolves cmaps that aren't embedded in the PDF.
     pub cmap_resolver: CMapResolverFn,
+    /// Lends shapes for text whose font the PDF does not carry. Without it, such text
+    /// has only the built-in Latin fonts.
+    #[cfg(not(target_family = "wasm"))]
+    pub system_fonts: Option<crate::font::SystemFontFn>,
     /// Receives the warnings emitted during interpretation.
     pub warning_sink: WarningSinkFn,
     /// Which parts of a page should be rendered.
@@ -64,6 +68,8 @@ impl Default for InterpreterSettings {
             cmap_resolver: Arc::new(hayro_cmap::load_embedded),
             #[cfg(not(feature = "embed-cmaps"))]
             cmap_resolver: Arc::new(|_| None),
+            #[cfg(not(target_family = "wasm"))]
+            system_fonts: None,
             warning_sink: Arc::new(|_| {}),
             render_content: RenderContent::all(),
         }
@@ -89,6 +95,8 @@ pub enum InterpreterWarning {
     UnsupportedFont,
     /// An image failed to decode.
     ImageDecodeFailure,
+    /// No font has the shape of a character, or the PDF does not tell which character it is.
+    TextNotDrawn,
     /// The normal appearance of an annotation could not be loaded.
     UnresolvedAnnotationAppearance,
 }

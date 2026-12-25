@@ -1,0 +1,258 @@
+//! Text whose font the PDF does not carry takes its shapes from the host.
+//!
+//! `fixtures/boxes.ttf` draws every character as one box: U+65E5 at 100..900 by
+//! 0..800, U+3001 at 100..300 by 0..200 and, in vertical text, at 600..800 by
+//! 600..800, U+0411 at 100..500 by 0..700, and `A` at 200..300 by 0..700. It has
+//! U+30FC without a shape for vertical text.
+
+use evb_pdf_tile::{
+    set_system_fonts, CjkCollection, SinglePageSlice, SystemFont, SystemFontQuery, TileBackground,
+};
+use std::sync::{Arc, Mutex, Once};
+
+const SIDE: u32 = 200;
+
+static ASKED: Mutex<Vec<SystemFontQuery>> = Mutex::new(Vec::new());
+
+fn lend_boxes() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let data: &'static [u8] = include_bytes!("fixtures/boxes.ttf");
+        let boxes = SystemFont::new(Arc::new(data), "TestBoxes", 400.0).unwrap();
+        assert!(SystemFont::new(Arc::new(data), "Other", 400.0).is_none());
+        set_system_fonts(Arc::new(move |query| {
+            ASKED.lock().unwrap().push(query.clone());
+            boxes.has(query.character).then(|| boxes.clone())
+        }));
+    });
+}
+
+/// How the font was asked for, by the name that a test gives to its font.
+fn asked(name: &str) -> Vec<SystemFontQuery> {
+    let asked = ASKED.lock().unwrap();
+    let of_test = asked.iter().filter(|query| query.name == name.as_bytes());
+    of_test.cloned().collect()
+}
+
+/// A page of 200 by 200 points with one font, and further objects from 5 on.
+fn page(font: &str, others: &[&str], content: &str) -> Vec<u8> {
+    let mut objects = vec![
+        "<</Type/Catalog/Pages 2 0 R>>".to_owned(),
+        "<</Type/Pages/Kids[3 0 R]/Count 1>>".to_owned(),
+        format!(
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 {SIDE} {SIDE}]\
+             /Resources<</Font<</F {font}>>>>/Contents 4 0 R>>"
+        ),
+        format!("<</Length {}>>stream\n{content}\nendstream", content.len()),
+    ];
+    objects.extend(others.iter().map(|object| (*object).to_owned()));
+    let mut out = "%PDF-1.7\n".to_owned();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out += &format!("{} 0 obj\n{object}\nendobj\n", index + 1);
+    }
+    let xref = out.len();
+    out += &format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    for offset in offsets {
+        out += &format!("{offset:010} 00000 n \n");
+    }
+    out += &format!(
+        "trailer<</Size {}/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF",
+        objects.len() + 1
+    );
+    out.into_bytes()
+}
+
+fn collection_font(name: &str, encoding: &str, more: &str) -> String {
+    format!(
+        "<</Type/Font/Subtype/Type0/BaseFont/{name}/Encoding/{encoding}/DescendantFonts[\
+         <</Type/Font/Subtype/CIDFontType2/BaseFont/{name}{more}/CIDSystemInfo\
+         <</Registry(Adobe)/Ordering(Japan1)/Supplement 2>>\
+         /FontDescriptor<</Type/FontDescriptor/FontName/{name}/Flags 6>>>>]>>"
+    )
+}
+
+struct Drawn {
+    /// The box around the dark pixels in points from the bottom left corner.
+    ink: Option<[u32; 4]>,
+    lacks_text: bool,
+}
+
+fn draw(pdf: Vec<u8>) -> Drawn {
+    lend_boxes();
+    let mut page = SinglePageSlice::open(pdf).unwrap();
+    let matrix = [1.0, 0.0, 0.0, -1.0, 0.0, f64::from(SIDE)];
+    let pixels = page
+        .render_tile(SIDE, SIDE, TileBackground::OpaqueWhite, matrix)
+        .unwrap()
+        .shown()
+        .0;
+    let mut ink: Option<[u32; 4]> = None;
+    for (index, pixel) in (0..).zip(pixels.chunks_exact(4)) {
+        if pixel[0] < 128 {
+            let (x, y) = (index % SIDE, SIDE - 1 - index / SIDE);
+            let [x0, y0, x1, y1] = ink.unwrap_or([x, y, x + 1, y + 1]);
+            ink = Some([x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1)]);
+        }
+    }
+    Drawn {
+        ink,
+        lacks_text: page.lacks_text(),
+    }
+}
+
+#[test]
+fn a_collection_font_takes_the_shape_and_keeps_the_place() {
+    let font = collection_font("PlaceTest", "90ms-RKSJ-H", "");
+    // The first character has no shape. The second stays one em further on.
+    let drawn = draw(page(&font, &[], "BT /F 50 Tf 20 60 Td <967B93FA> Tj ET"));
+    assert_eq!(drawn.ink, Some([75, 60, 115, 100]));
+    assert!(drawn.lacks_text);
+
+    let asked = asked("PlaceTest");
+    assert_eq!(
+        asked.iter().map(|q| q.character).collect::<Vec<_>>(),
+        ['本', '日']
+    );
+    assert_eq!(asked[1].collection, Some(CjkCollection::Japanese));
+    assert!(asked[1].serif && !asked[1].bold);
+}
+
+#[test]
+fn a_wide_shape_is_squeezed_and_a_narrow_one_is_not_widened() {
+    let content = "BT /F 50 Tf 20 60 Td <93FA> Tj ET";
+    let half = collection_font("NarrowTest", "90ms-RKSJ-H", "/DW 500");
+    assert_eq!(draw(page(&half, &[], content)).ink, Some([22, 60, 43, 100]));
+    let double = collection_font("WideTest", "90ms-RKSJ-H", "/DW 2000");
+    let drawn = draw(page(&double, &[], content));
+    assert_eq!(drawn.ink, Some([25, 60, 65, 100]));
+    assert!(!drawn.lacks_text);
+}
+
+#[test]
+fn vertical_text_takes_vertical_shapes_or_none() {
+    let font = collection_font("VerticalTest", "90ms-RKSJ-V", "");
+    // The origin is at half the width and 880 units up.
+    let drawn = draw(page(&font, &[], "BT /F 50 Tf 100 100 Td <8141> Tj ET"));
+    assert_eq!(drawn.ink, Some([105, 86, 115, 96]));
+    assert!(!drawn.lacks_text);
+
+    let drawn = draw(page(&font, &[], "BT /F 50 Tf 100 100 Td <815B> Tj ET"));
+    assert_eq!(drawn.ink, None);
+    assert!(drawn.lacks_text);
+}
+
+#[test]
+fn a_simple_font_asks_only_for_what_the_built_in_font_lacks() {
+    let font = "<</Type/Font/Subtype/TrueType/BaseFont/SimpleTest-Bold\
+                /Encoding<</Differences[66/afii10018]>>\
+                /FirstChar 65/LastChar 66/Widths[700 600]>>";
+    let drawn = draw(page(font, &[], "BT /F 50 Tf 20 60 Td (B) Tj ET"));
+    assert_eq!(drawn.ink, Some([25, 60, 45, 95]));
+    let drawn = draw(page(font, &[], "BT /F 50 Tf 20 60 Td (A) Tj ET"));
+    assert!(drawn.ink.is_some() && !drawn.lacks_text);
+
+    let asked = asked("SimpleTest-Bold");
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].character == 'Б' && asked[0].bold);
+}
+
+#[test]
+fn one_missing_letter_leaves_the_others_to_the_built_in_font() {
+    let font = |name: &str, last: &str| {
+        format!(
+            "<</Type/Font/Subtype/TrueType/BaseFont/{name}\
+             /Encoding<</Differences[65/Lslash/A/Scaron/{last}]>>\
+             /FirstChar 65/LastChar 68/Widths[600 600 600 600]>>"
+        )
+    };
+    for code in ["A", "B", "C"] {
+        let content = format!("BT /F 50 Tf 20 60 Td ({code}) Tj ET");
+        let plain = draw(page(&font("PlainTest", "B"), &[], &content));
+        let mixed = draw(page(&font("MixedTest", "uni0411"), &[], &content));
+        assert!(plain.ink.is_some() && plain.ink == mixed.ink, "{code}");
+    }
+    assert!(asked("MixedTest").is_empty());
+}
+
+#[test]
+fn glyph_names_tell_the_character() {
+    let font = "<</Type/Font/Subtype/TrueType/BaseFont/NamesTest\
+                /Encoding<</Differences[65/Lslash/aogonek/Omega/uni042F/Delta/Scaron]>>\
+                /FirstChar 65/LastChar 70/Widths[600 600 600 600 600 600]>>";
+    assert!(draw(page(font, &[], "BT /F 20 Tf 20 60 Td (ABCDEF) Tj ET")).lacks_text);
+    let asked: String = asked("NamesTest").iter().map(|q| q.character).collect();
+    assert_eq!(asked, "ąΩЯΔ");
+    assert!(!draw(page(font, &[], "BT /F 20 Tf 20 60 Td (AF) Tj ET")).lacks_text);
+}
+
+#[test]
+fn hidden_text_asks_for_nothing() {
+    let font = collection_font("HiddenTest", "90ms-RKSJ-H", "");
+    let drawn = draw(page(&font, &[], "BT 3 Tr /F 50 Tf 20 60 Td <967B> Tj ET"));
+    assert!(drawn.ink.is_none() && !drawn.lacks_text);
+    assert!(asked("HiddenTest").is_empty());
+}
+
+fn identity_font(name: &str, to_unicode: &str) -> (String, String) {
+    let font = format!(
+        "<</Type/Font/Subtype/Type0/BaseFont/{name}/Encoding/Identity-H/ToUnicode 5 0 R\
+         /DescendantFonts[<</Type/Font/Subtype/CIDFontType2/BaseFont/{name}/CIDSystemInfo\
+         <</Registry(Adobe)/Ordering(Identity)/Supplement 0>>>>]>>"
+    );
+    let map = format!(
+        "begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange \
+         1 beginbfchar <0024> <{to_unicode}> endbfchar endcmap"
+    );
+    let map = format!("<</Length {}>>stream\n{map}\nendstream", map.len());
+    (font, map)
+}
+
+#[test]
+fn a_glyph_number_is_never_taken_for_a_character() {
+    let show = |to_unicode, code| {
+        let (font, map) = identity_font("NumberTest", to_unicode);
+        let content = format!("BT /F 50 Tf 20 60 Td <{code}> Tj ET");
+        draw(page(&font, &[&map], &content))
+    };
+    // Glyph 36 of the built-in font is a letter, but no Б.
+    assert_eq!(show("0411", "0024").ink, Some([25, 60, 45, 95]));
+    // Not a known character, one without a font, two characters, Arabic, private.
+    for (to_unicode, code) in [
+        ("0041", "0025"),
+        ("042F", "0024"),
+        ("00410042", "0024"),
+        ("0628", "0024"),
+        ("E001", "0024"),
+        ("0000", "0024"),
+    ] {
+        let drawn = show(to_unicode, code);
+        assert_eq!(drawn.ink, None, "{to_unicode}");
+        assert!(drawn.lacks_text, "{to_unicode}");
+    }
+    let space = show("0020", "0024");
+    assert!(space.ink.is_none() && !space.lacks_text);
+}
+
+#[test]
+fn the_built_in_font_has_the_latin_text_it_is_trusted_with() {
+    let latin = ('!'..='~')
+        .chain('\u{A1}'..='\u{FF}')
+        .chain("ŒœŠšŸŽžƒˆ–—‘’‚“”„†‡•…‰‹›€™".chars())
+        .filter(|character| !"$\u{AD}\u{B7}".contains(*character));
+    let mut lost = Vec::new();
+    for character in latin {
+        for name in ["LatinTest", "LatinTest-Serif", "LatinTest-Mono"] {
+            let (font, map) = identity_font(name, &format!("{:04X}", u32::from(character)));
+            // No glyph of the built-in font has this number.
+            let map = map.replace("<0024>", "<F000>");
+            let drawn = draw(page(&font, &[&map], "BT /F 99 Tf 20 60 Td <F000> Tj ET"));
+            if drawn.ink.is_none() || drawn.lacks_text {
+                lost.push((name, character));
+            }
+        }
+    }
+    assert_eq!(lost, []);
+    assert!(asked("LatinTest").is_empty());
+}
