@@ -268,7 +268,9 @@ struct TextExtractor<'a, 'b, S: ByteSource> {
     items: Vec<PdfTextContentEntry>,
     output_bytes: usize,
     /// The last item with text at each place, to find a second copy of it.
-    placed: HashMap<[i32; 6], usize>,
+    // The key is a hash with the type of an object id, and the value a number,
+    // because the web module already has this map.
+    placed: HashMap<ObjectId, u32>,
     /// Whether the last item was such a copy.
     in_copy: bool,
     styles: BTreeMap<String, PdfTextStyle>,
@@ -414,6 +416,8 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         }
     }
 
+    // One copy: the web modules are close to their size limit.
+    #[inline(never)]
     fn push_entry(&mut self, mut entry: PdfTextContentEntry) -> Result<(), Decline> {
         if let PdfTextContentEntry::Item(ref mut item) = entry {
             if self.options.keeps_readable_text() && self.is_copy(item) {
@@ -453,7 +457,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 self.text_end = TextEnd::Word;
             }
             if !item.str.is_empty() {
-                self.placed.insert(place(item), self.items.len());
+                self.placed.insert(place(item), self.items.len() as u32);
             }
         }
         self.push_entry_raw(entry)
@@ -466,11 +470,16 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         // An item without text only ends a line, so it goes with the text
         // before it.
         if !item.str.is_empty() {
-            let first = (self.placed.get(&place(item))).and_then(|&at| self.items.get(at));
-            self.in_copy = matches!(
-                first,
-                Some(PdfTextContentEntry::Item(first)) if first.str == item.str
-            );
+            let first = self.placed.get(&place(item));
+            let first = first.and_then(|&at| self.items.get(at as usize));
+            // A space at the place of another can still part two words, when
+            // an accent was drawn between them.
+            let parts_words = self.text_end == TextEnd::Word && item.str.trim().is_empty();
+            self.in_copy = !parts_words
+                && matches!(
+                    first,
+                    Some(PdfTextContentEntry::Item(first)) if first.str == item.str
+                );
         }
         self.in_copy
     }
@@ -2010,9 +2019,15 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
     }
 }
 
-/// Where an item stands and how large it is, to a hundredth of a unit.
-fn place(item: &PdfTextItem) -> [i32; 6] {
-    item.transform.map(|value| (value * 100.0).round() as i32)
+/// A hash of where an item stands and how large it is, to a hundredth of a unit.
+fn place(item: &PdfTextItem) -> ObjectId {
+    let hash = item.transform.iter().fold(0u64, |hash, value| {
+        let value = (value * 100.0).round() as i64 as u64;
+        (hash ^ value)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(29)
+    });
+    (hash as u32, (hash >> 32) as u16)
 }
 
 /// Page units per text unit along the writing direction.

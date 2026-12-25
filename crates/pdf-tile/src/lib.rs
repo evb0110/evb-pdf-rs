@@ -17,7 +17,7 @@ mod wasm;
 pub use bands::ImageBudget;
 pub use codec_cut::CodecData;
 use std::fmt;
-use std::sync::{atomic::Ordering, Arc, MutexGuard};
+use std::sync::{Arc, MutexGuard};
 pub use view::ViewRect;
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
@@ -336,10 +336,11 @@ impl SinglePageSlice {
     /// detail. All its rows are there, so the pixels are complete, but its
     /// JPEG ends without scans that add detail. An encoder can do that on
     /// purpose, or the file was cut there. Only the job can tell its user.
+    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn may_lack_detail(&self) -> bool {
         self.pdf
-            .with_dependent(|_, cache| cache.bands.budget.less_detail.load(Ordering::Relaxed))
+            .with_dependent(|_, cache| cache.bands.budget.has_less_detail())
     }
 
     fn render_tile_with_scratch(

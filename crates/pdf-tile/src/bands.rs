@@ -44,7 +44,8 @@ pub struct ImageBudget {
     pub(crate) content_bytes: usize,
     job: bool,
     /// Whether a picture of the job may lack detail.
-    pub(crate) less_detail: Arc<AtomicBool>,
+    #[cfg(not(target_family = "wasm"))]
+    less_detail: Arc<AtomicBool>,
     cancelled: Option<Rc<dyn Fn() -> bool>>,
     file: Option<Rc<FileImage>>,
 }
@@ -58,6 +59,7 @@ impl ImageBudget {
             cache_bytes: None,
             content_bytes: 0,
             job: false,
+            #[cfg(not(target_family = "wasm"))]
             less_detail: Arc::default(),
             cancelled: Some(Rc::new(cancelled)),
             file: None,
@@ -113,6 +115,17 @@ impl ImageBudget {
     /// they lack. The web modules have no jobs, and no bytes to spare for them.
     pub(crate) const fn is_job(&self) -> bool {
         !cfg!(target_family = "wasm") && self.job
+    }
+
+    /// Marks a picture of the job that may lack detail.
+    pub(crate) fn note_less_detail(&self) {
+        #[cfg(not(target_family = "wasm"))]
+        self.less_detail.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn has_less_detail(&self) -> bool {
+        self.less_detail.load(Ordering::Relaxed)
     }
 
     /// Waits for a job's turn to have a page beyond the default limits open.

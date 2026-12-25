@@ -1651,6 +1651,34 @@ fn text_drawn_twice_at_one_place_is_given_once() {
 }
 
 #[test]
+fn a_space_at_the_place_of_another_can_part_two_words() {
+    // An accent without width leaves both gaps to start where "One" ends.
+    let content = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (One) Tj 1 0 0 1 102 703 Tm (x) Tj 1 0 0 1 103 700 Tm (Two) Tj ET";
+    let (bytes, page) = single_page_helv_pdf(content.as_bytes());
+    let mut doc = Document::load_mem(&bytes).unwrap();
+    let mut widths: Vec<Object> = vec![600.into(); 91];
+    widths[usize::from(b'x' - b' ')] = 0.into();
+    for object in doc.objects.values_mut() {
+        if let Object::Dictionary(font) = object {
+            if font.has(b"BaseFont") {
+                font.set("FirstChar", 32);
+                font.set("LastChar", 122);
+                font.set("Widths", widths.clone());
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let shown = TextOptions {
+        omit_unmapped_text: true,
+        include_char_metrics: true,
+        ..TextOptions::default()
+    };
+    let text = joined_text(&open_and_read_json(&bytes, page, &shown));
+    assert_eq!(text, "One x Two");
+}
+
+#[test]
 fn macroman_tj_text_rise_extgstate_font_and_rotation_eol() {
     let mut doc = Document::with_version("1.7");
     let f1 = doc.add_object(dictionary! {

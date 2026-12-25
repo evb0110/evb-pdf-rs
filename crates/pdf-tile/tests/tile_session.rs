@@ -3006,7 +3006,8 @@ fn an_end_marker_does_not_make_a_cut_jpeg_whole() {
     let small = (43, 49);
     // A cut between two scans of a progressive picture is also what a whole
     // file looks like whose encoder left out the detail. A scan that only adds
-    // bits (from 2744 in the first progressive one) is not followed.
+    // bits (from 2744 in the first progressive one) is not followed. A cut in a
+    // table (3934 in the gray one) hides the end marker.
     let cases: [CutCase; 8] = [
         (
             "base",
@@ -3034,8 +3035,8 @@ fn an_end_marker_does_not_make_a_cut_jpeg_whole() {
             "gray progressive",
             &gray,
             (128, 128),
-            &[257, 815, 1911],
-            &[374, 1247, 2565, 3232, 3934, 3968],
+            &[257, 815, 1911, 3934],
+            &[374, 1247, 2565, 3232, 3968],
         ),
         (
             "interleaved",

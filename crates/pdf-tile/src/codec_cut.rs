@@ -3,7 +3,6 @@
 //! The codecs draw what they can and do not tell that something is missing.
 //! That suits a screen. A job that writes a file must know it.
 use std::borrow::Cow;
-use std::sync::atomic::Ordering;
 
 use hayro_interpret::hayro_syntax::object::{Dict, Object, Stream};
 use zune_jpeg::zune_core::{bytestream::ZCursor, options::DecoderOptions};
@@ -69,6 +68,7 @@ impl CodecData<'_> {
 
     /// Whether a picture that is not cut may still lack detail, see
     /// [`crate::SinglePageSlice::may_lack_detail`].
+    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn may_lack_detail(self) -> bool {
         let Self::Jpeg {
@@ -80,7 +80,7 @@ impl CodecData<'_> {
             return false;
         };
         let budget = ImageBudget::for_job();
-        !jpeg_is_cut(data, width, height, &budget) && budget.less_detail.load(Ordering::Relaxed)
+        !jpeg_is_cut(data, width, height, &budget) && budget.has_less_detail()
     }
 }
 
@@ -358,7 +358,7 @@ fn jpeg_is_cut(data: &[u8], width: u32, height: u32, budget: &ImageBudget) -> bo
         match jpeg_loss(data, frame, scan) {
             None | Some(JpegLoss::Rows) => return true,
             Some(JpegLoss::Detail) => {
-                budget.less_detail.store(true, Ordering::Relaxed);
+                budget.note_less_detail();
                 return false;
             }
             // The decoder does not tell where a progressive scan ran out of
