@@ -3320,6 +3320,7 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
         let end = bound.map_or(self.len, |bound| (self.base + bound).min(self.len));
         let mut found = None;
         let mut object_end = None;
+        let mut several = false;
         let mut position = start;
         while position < end {
             let chunk = Self::read(self.bytes, end, position, 1 << 20)?;
@@ -3339,12 +3340,9 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
                     _ => continue,
                 };
                 if ends_object {
-                    // Every further stream would be scanned as far, so an
-                    // unterminated one is given up at its second candidate.
+                    // Chunks overlap, so one end can be found twice.
                     let candidate = Some(at.saturating_sub(eol).max(start));
-                    if found.is_none() && object_end.is_some_and(|_| object_end != candidate) {
-                        return Err(ambiguous());
-                    }
+                    several |= object_end.is_some_and(|_| object_end != candidate);
                     object_end = object_end.or(candidate);
                     continue;
                 }
@@ -3364,6 +3362,9 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
             // Consecutive chunks share all but one byte of a marker, so each
             // marker is found once, whole.
             position += chunk.len().saturating_sub(ENDSTREAM.len() - 1).max(1) as u64;
+        }
+        if found.is_none() && several {
+            return Err(ambiguous());
         }
         found
             .or(object_end)

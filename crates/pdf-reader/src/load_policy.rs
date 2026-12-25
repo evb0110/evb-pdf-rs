@@ -2,7 +2,7 @@ use crate::decrypt::{preflight_declared_default_crypt_filters, preflight_decrypt
 use crate::pdf_source::{IndirectStreamEnds, SourcePdf};
 use crate::pdf_writer::write_direct_dictionary;
 use crate::types::{
-    domain_error, find_bytes, page_tree_damaged, PageTreeResolver, Result, PDF_REFERENCE_LIMIT,
+    domain_error, page_tree_damaged, PageTreeResolver, Result, PDF_REFERENCE_LIMIT,
 };
 #[cfg(test)]
 use evb_pdf_wasm_support::bounded_io::read_file_bounded;
@@ -1693,7 +1693,11 @@ fn preflight_pdf_structure(bytes: &[u8], policy: PdfLoadPolicy) -> Result<()> {
                         // over an object a repair could find in it.
                         if !lexer.skip_stream_body(data, length) {
                             lexer.cursor = data.saturating_add(length).min(bytes.len());
-                            if find_bytes(&bytes[data..lexer.cursor], b" obj").is_some() {
+                            let holds_object = bytes[data..lexer.cursor].windows(4).any(|word| {
+                                matches!(word[0], 0 | b'\t' | b'\n' | 0x0c | b'\r' | b' ')
+                                    && &word[1..] == b"obj"
+                            });
+                            if holds_object {
                                 return Err(limit_error(
                                     "PDF stream body is missing endstream and holds an object",
                                 ));
@@ -2874,11 +2878,17 @@ mod tests {
             let len = source.stream_range((4, 0)).unwrap().2;
             assert!((13..=22).contains(&len), "{end:?} {length}: {len}");
         }
+        // An attached part of a PDF holds such words. The only `endstream` wins.
+        let bytes = pdf("endobj\nx\nendobj\nendstream", "99999");
+        let source = crate::pdf_source::SourcePdf::open(&bytes[..], bytes.len() as u64).unwrap();
+        assert_eq!(source.stream_range((4, 0)).unwrap().2, 29);
         // What a repair could still find in such a body is not stepped over.
-        let bytes = pdf("8 0 obj << /Type /ObjStm /N 999 >>", "13");
-        assert_too_large(
-            preflight_pdf_structure(&bytes, policy(bytes.len(), 1_024, 10, 2)).unwrap_err(),
-        );
+        for space in [" ", "\n", "\r\n", "\t", "\0", "\x0c", " % a comment\n"] {
+            let bytes = pdf(&format!("8 0{space}obj << /Type /ObjStm /N 999 >>"), "13");
+            assert_too_large(
+                preflight_pdf_structure(&bytes, policy(bytes.len(), 1_024, 10, 2)).unwrap_err(),
+            );
+        }
     }
 
     #[test]
