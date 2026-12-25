@@ -272,6 +272,7 @@ struct TextExtractor<'a, 'b, S: ByteSource> {
     has_unsupported_actual_text: bool,
     has_unmapped_text: bool,
     unmapped_glyphs: usize,
+    has_uncounted_text: bool,
     text_end: TextEnd,
     pending_boundary_eol: bool,
     intersector: Option<&'b mut LinkTextIntersector>,
@@ -304,6 +305,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             has_unsupported_actual_text: false,
             has_unmapped_text: false,
             unmapped_glyphs: 0,
+            has_uncounted_text: false,
             text_end: TextEnd::LineStart,
             pending_boundary_eol: false,
             intersector,
@@ -344,6 +346,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 .options
                 .count_unmapped_glyphs
                 .then_some(self.unmapped_glyphs),
+            has_uncounted_text: self.options.count_unmapped_glyphs && self.has_uncounted_text,
         })
     }
 
@@ -959,7 +962,8 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 // Other viewers ignore an operator that closes what is not open.
                 Err(Decline::InvalidNesting) if tolerant => {}
                 Err(Decline::MalformedOperator | Decline::ShowWithoutFont) if tolerant => {
-                    self.has_unmapped_text = true;
+                    self.has_uncounted_text = true;
+                    self.note_gap(&mut chunk, &mut two_last_chars, &mut two_last_chars_pos)?;
                     // The text after a lost font operator is in an unknown font.
                     if op == "Tf"
                         || matches!(
@@ -1340,7 +1344,6 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 }
                 if category.is_whitespace || omitted {
                     if omitted {
-                        self.has_unmapped_text = true;
                         self.unmapped_glyphs += 1;
                         let (x, y) = if vertical {
                             (0.0, 0.5 * scaled_dim)
@@ -1348,11 +1351,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                             (0.5 * scaled_dim * state.text_h_scale, 0.0)
                         };
                         self.note_lost_text(state, state.text_matrix, x, y)?;
-                        self.flush_chunk(chunk)?;
-                        reset_last_chars(two_last_chars, two_last_chars_pos);
-                        if self.text_end == TextEnd::Word {
-                            self.text_end = TextEnd::Omission;
-                        }
+                        self.note_gap(chunk, two_last_chars, two_last_chars_pos)?;
                     } else {
                         if self.options.include_char_metrics
                             && !vertical
@@ -1947,6 +1946,24 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         self.push_entry(PdfTextContentEntry::Item(item))
     }
 
+    /// Text may be missing here, so the words around this place stay apart.
+    // One copy: the web modules are close to their size limit.
+    #[inline(never)]
+    fn note_gap(
+        &mut self,
+        chunk: &mut PendingChunk,
+        two_last_chars: &mut [char; 2],
+        two_last_chars_pos: &mut usize,
+    ) -> Result<(), Decline> {
+        self.has_unmapped_text = true;
+        self.flush_chunk(chunk)?;
+        reset_last_chars(two_last_chars, two_last_chars_pos);
+        if self.text_end == TextEnd::Word {
+            self.text_end = TextEnd::Omission;
+        }
+        Ok(())
+    }
+
     fn close_actual_text_frame(
         &mut self,
         frame: ActualTextFrame,
@@ -1963,11 +1980,14 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
 /// Page units per text unit along the writing direction.
 fn advance_scale(state: &TextState, vertical: bool) -> f64 {
     let (ctm, line) = (state.ctm, state.text_line_matrix);
-    if vertical {
-        ctm.c.hypot(ctm.d) * line.c.hypot(line.d)
+    let (x, y) = if vertical {
+        (line.c, line.d)
     } else {
-        ctm.a.hypot(ctm.b) * line.a.hypot(line.b)
-    }
+        (line.a, line.b)
+    };
+    // Turned text can stand on a page that is scaled in one direction only.
+    // Then the product of the two lengths is not the length of the product.
+    (x * ctm.a + y * ctm.c).hypot(x * ctm.b + y * ctm.d)
 }
 
 fn update_advance_scale(state: &TextState, chunk: &mut PendingChunk) {

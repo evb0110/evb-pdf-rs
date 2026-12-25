@@ -125,6 +125,10 @@ pub struct TextOptions {
     /// that OCR can tell a page with a few unreadable characters from one
     /// whose text is mostly unreadable. Off by default: the answer for showing
     /// a page has a fixed set of fields.
+    ///
+    /// A damaged operator loses an amount of text that nobody knows. Then
+    /// `hasUncountedText: true` is added, and the number is only the least that
+    /// is missing, also where it is 0.
     pub count_unmapped_glyphs: bool,
     /// When `true`, attaches compact per-font `charWidths` (in 1/1000 em) on
     /// `styles` and per-item `spaceWidth` (in PDF units) on `items` so the DOM
@@ -234,6 +238,8 @@ struct PdfTextContent {
     has_unmapped_text: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     unmapped_glyphs: Option<usize>,
+    #[serde(skip_serializing_if = "is_false")]
+    has_uncounted_text: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -438,6 +444,7 @@ fn extract_page_content_inner<S: ByteSource>(
             has_unsupported_actual_text: false,
             has_unmapped_text: false,
             unmapped_glyphs: options.count_unmapped_glyphs.then_some(0),
+            has_uncounted_text: false,
         });
     }
 

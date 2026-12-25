@@ -23,6 +23,8 @@ impl AsRef<[u8]> for PdfFrame {
 }
 
 const ENGINE_FAULT: i32 = -2;
+/// The tile is ready, but a picture on it lacks rows.
+const DREW_PARTIAL: i32 = 1;
 const MAX_ERROR_MESSAGE_BYTES: usize = 1024;
 
 thread_local! {
@@ -58,6 +60,7 @@ pub unsafe extern "C" fn evb_pdf_tile_free(pointer: *mut u8, byte_length: usize)
 /// Runs a binary-framed `EVPT` v1 tile request stored in the active allocation.
 ///
 /// Returns `0` on success (result bytes at `evb_pdf_tile_output_ptr`/`evb_pdf_tile_output_len`),
+/// `1` on success when the tile shows a picture whose data ends early,
 /// `-1` on a typed bounded error (JSON `NativeErrorEnvelope` at error ptr/len), or
 /// `-2` on an engine fault (Rust panic).
 ///
@@ -147,7 +150,11 @@ fn dispatch_checked(handler: impl FnOnce() -> Result<Vec<u8>, NativeError>) -> i
                 return -1;
             }
             LAST_OUTPUT.with(|slot| *slot.borrow_mut() = output);
-            0
+            if SESSION.with(|slot| slot.borrow().drew_partial()) {
+                DREW_PARTIAL
+            } else {
+                0
+            }
         }
         Ok(Err(error)) => {
             set_error_envelope(NativeErrorEnvelope::from_error(&error));
