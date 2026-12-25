@@ -189,6 +189,20 @@ fn glyph_names_tell_the_character() {
 }
 
 #[test]
+fn a_code_without_a_glyph_is_no_lost_text() {
+    let lacks = |font: &str, code: &str| {
+        let content = format!("BT /F 20 Tf 20 60 Td <{code}> Tj ET");
+        draw(page(font, &[], &content)).lacks_text
+    };
+    // Producers name the codes that they do not use, often the space too.
+    let unused = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica\
+                  /Encoding<</Differences[32/.notdef 128/.notdef/uni042F]>>>>";
+    assert!(!lacks(unused, "412041") && !lacks(unused, "80"));
+    assert!(lacks(unused, "81"));
+    assert!(!lacks("<</Type/Font/Subtype/Type1/BaseFont/Symbol>>", "80"));
+}
+
+#[test]
 fn hidden_text_asks_for_nothing() {
     let font = collection_font("HiddenTest", "90ms-RKSJ-H", "");
     let drawn = draw(page(&font, &[], "BT 3 Tr /F 50 Tf 20 60 Td <967B> Tj ET"));

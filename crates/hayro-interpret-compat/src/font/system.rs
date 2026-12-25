@@ -9,10 +9,10 @@ use crate::context::CachedCodeInfo;
 use crate::{InterpreterSettings, InterpreterWarning, WarningSinkFn};
 use hayro_cmap::{BfString, CidFamily};
 use hayro_syntax::object::dict::keys::{
-    BASE_FONT, CIDSYSTEMINFO, DESCENDANT_FONTS, FLAGS, FONT_DESC, FONT_FILE, FONT_FILE2,
-    FONT_FILE3, FONT_WEIGHT, ITALIC_ANGLE, ORDERING, REGISTRY, SUBTYPE, TYPE0, TYPE3,
+    BASE_FONT, CIDSYSTEMINFO, DESCENDANT_FONTS, DIFFERENCES, ENCODING, FLAGS, FONT_DESC, FONT_FILE,
+    FONT_FILE2, FONT_FILE3, FONT_WEIGHT, ITALIC_ANGLE, ORDERING, REGISTRY, SUBTYPE, TYPE0, TYPE3,
 };
-use hayro_syntax::object::{Array, Dict, Name, String as PdfString};
+use hayro_syntax::object::{Array, Dict, Name, Object, String as PdfString};
 use kurbo::BezPath;
 use skrifa::raw::TableProvider;
 use skrifa::raw::tables::gsub::{SingleSubst, SubstitutionSubtables};
@@ -240,6 +240,8 @@ pub(crate) struct SystemText {
     composite: bool,
     /// Whether the built-in font in use is one for pictures.
     pictures: bool,
+    /// Codes that a simple font says it has no glyph for.
+    unused: Vec<u32>,
 }
 
 impl std::fmt::Debug for SystemText {
@@ -297,6 +299,11 @@ impl SystemText {
                 fixed_pitch: flags & FIXED_PITCH != 0,
                 name,
             },
+            unused: if composite {
+                Vec::new()
+            } else {
+                unused_codes(dict)
+            },
             composite,
             pictures: named(&["symbol", "dingbats"]),
         })
@@ -312,6 +319,12 @@ impl SystemText {
         let built_in = !self.composite && info.glyph_id != GlyphId::NOTDEF;
         let text = glyph.as_unicode();
         if !self.composite && (built_in || code.value < 0x20) {
+            return;
+        }
+        // Nothing is lost where there never was a glyph. The built-in fonts for
+        // pictures have all glyphs of the fonts that they stand for.
+        if !self.composite && text.is_none() && (self.pictures || self.unused.contains(&code.value))
+        {
             return;
         }
         let text = text.and_then(single_character);
@@ -372,6 +385,27 @@ impl SystemText {
 struct Text {
     character: char,
     selector: Option<char>,
+}
+
+fn unused_codes(font: &Dict<'_>) -> Vec<u32> {
+    let differences = font
+        .get::<Dict<'_>>(ENCODING)
+        .and_then(|encoding| encoding.get::<Array<'_>>(DIFFERENCES));
+    let mut unused = Vec::new();
+    let mut code = 0_u32;
+    for entry in differences.iter().flat_map(Array::iter::<Object<'_>>) {
+        match entry {
+            Object::Number(number) => code = u32::try_from(number.as_i64()).unwrap_or(u32::MAX),
+            Object::Name(name) => {
+                if name.deref() == b".notdef" && code < 256 {
+                    unused.push(code);
+                }
+                code = code.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    unused
 }
 
 fn collection(font: &Dict<'_>) -> Option<CjkCollection> {
