@@ -200,6 +200,9 @@ fn a_code_without_a_glyph_is_no_lost_text() {
     assert!(!lacks(unused, "412041") && !lacks(unused, "80"));
     assert!(lacks(unused, "81"));
     assert!(!lacks("<</Type/Font/Subtype/Type1/BaseFont/Symbol>>", "80"));
+    // The codes of a TrueType Symbol are not all known.
+    let symbol = "<</Type/Font/Subtype/TrueType/BaseFont/Symbol/Encoding/WinAnsiEncoding>>";
+    assert!(lacks(symbol, "81"));
 }
 
 #[test]

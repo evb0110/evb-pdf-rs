@@ -10,7 +10,8 @@ use crate::{InterpreterSettings, InterpreterWarning, WarningSinkFn};
 use hayro_cmap::{BfString, CidFamily};
 use hayro_syntax::object::dict::keys::{
     BASE_FONT, CIDSYSTEMINFO, DESCENDANT_FONTS, DIFFERENCES, ENCODING, FLAGS, FONT_DESC, FONT_FILE,
-    FONT_FILE2, FONT_FILE3, FONT_WEIGHT, ITALIC_ANGLE, ORDERING, REGISTRY, SUBTYPE, TYPE0, TYPE3,
+    FONT_FILE2, FONT_FILE3, FONT_WEIGHT, ITALIC_ANGLE, ORDERING, REGISTRY, SUBTYPE, TYPE0, TYPE1,
+    TYPE3,
 };
 use hayro_syntax::object::{Array, Dict, Name, Object, String as PdfString};
 use kurbo::BezPath;
@@ -240,6 +241,8 @@ pub(crate) struct SystemText {
     composite: bool,
     /// Whether the built-in font in use is one for pictures.
     pictures: bool,
+    /// Whether that font has all glyphs of the PDF font, because it takes its place.
+    complete: bool,
     /// Codes that a simple font says it has no glyph for.
     unused: Vec<u32>,
 }
@@ -281,6 +284,7 @@ impl SystemText {
         let lower = String::from_utf8_lossy(&name).to_ascii_lowercase();
         let named = |words: &[&str]| words.iter().any(|word| lower.contains(word));
         let flags = descriptor.get::<u32>(FLAGS).unwrap_or(0);
+        let pictures = named(&["symbol", "dingbats"]);
         Some(Self {
             fonts,
             warning_sink: settings.warning_sink.clone(),
@@ -305,7 +309,8 @@ impl SystemText {
                 unused_codes(dict)
             },
             composite,
-            pictures: named(&["symbol", "dingbats"]),
+            pictures,
+            complete: pictures && subtype.deref() == TYPE1,
         })
     }
 
@@ -321,9 +326,9 @@ impl SystemText {
         if !self.composite && (built_in || code.value < 0x20) {
             return;
         }
-        // Nothing is lost where there never was a glyph. The built-in fonts for
-        // pictures have all glyphs of the fonts that they stand for.
-        if !self.composite && text.is_none() && (self.pictures || self.unused.contains(&code.value))
+        // Nothing is lost where there never was a glyph. Symbol and
+        // ZapfDingbats have all their glyphs built in.
+        if !self.composite && text.is_none() && (self.complete || self.unused.contains(&code.value))
         {
             return;
         }
