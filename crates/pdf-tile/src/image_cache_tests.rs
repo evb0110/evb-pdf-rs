@@ -1,6 +1,7 @@
 //! The slice's image cache must never change pixels: every case here renders
 //! through the slice and through stock hayro 0.10.0 and compares them.
 
+use evb_pdf_wasm_support::NativeErrorCode;
 use hayro::hayro_interpret::{InterpreterSettings, RenderContent};
 use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::Affine;
@@ -1115,6 +1116,49 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
     assert!(SinglePageSlice::open(pdf(15999, "")).is_err());
     let masked = SinglePageSlice::open(pdf(16000, "/Mask [0 0 0 0 0 0]")).unwrap_err();
     assert!(masked.message.contains("64000000 px ceiling"));
+}
+
+/// The tile lies beside a picture of 160 megapixels, so nothing but the
+/// question whether the picture is cut reads its data.
+#[test]
+fn a_request_can_be_cancelled_while_a_large_jpeg_is_judged() {
+    let jpeg = miniz_oxide::inflate::decompress_to_vec_zlib(include_bytes!(
+        "../tests/fixtures/large-red-blue.jpg.zlib"
+    ))
+    .unwrap();
+    // Allowed budget checks before the request is cancelled.
+    let left = std::rc::Rc::new(std::cell::Cell::new(usize::MAX));
+    let open = |jpeg: &[u8]| {
+        let pdf = page_pdf(
+            vec![stream(
+                "/Type /XObject /Subtype /Image /Width 10000 /Height 16000 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+                jpeg,
+            )],
+            (1000.0, 1600.0),
+            "/XObject << /Im 1 0 R >>",
+            "q 500 0 0 1600 0 0 cm /Im Do Q",
+        );
+        let left = left.clone();
+        let budget = super::ImageBudget::new(128 << 20, move || {
+            left.set(left.get().saturating_sub(1));
+            left.get() == 0
+        });
+        SinglePageSlice::open_with_image_budget(pdf, budget).unwrap()
+    };
+    let render = |page: &mut SinglePageSlice| {
+        let matrix = [1.0, 0.0, 0.0, -1.0, -600.0, 1600.0];
+        page.render_tile(32, 32, TileBackground::OpaqueWhite, matrix)
+    };
+    // Without its end marker the picture has to be decoded.
+    for (len, cut) in [(jpeg.len() - 2, false), (jpeg.len() / 2, true)] {
+        let mut page = open(&jpeg[..len]);
+        left.set(10);
+        let error = render(&mut page).expect_err("cancelled");
+        assert_eq!(error.code, NativeErrorCode::Timeout);
+        // The next request does not take that for a verdict.
+        left.set(usize::MAX);
+        assert_eq!(render(&mut page).unwrap().shown().1, cut);
+    }
 }
 
 /// Long crossing strokes, a clip, opacity and a group, far beyond one scene.

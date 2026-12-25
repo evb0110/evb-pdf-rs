@@ -445,18 +445,26 @@ impl Bands {
         let stream = image.stream();
         let id = stream.dict().obj_id();
         let known = id.and_then(|id| self.partial.borrow().get(&id).copied());
-        let partial = known.unwrap_or_else(|| {
-            let inflater = &mut self.inflater.borrow_mut();
-            let partial = is_cut(stream, image.channels(), inflater)
-                || planes(stream.dict()).any(|plane| is_cut(&plane, Some(1), inflater));
-            if let Some(id) = id {
-                self.partial.borrow_mut().insert(id, partial);
+        let judged = known.map_or_else(|| self.lacks_rows(image), Ok);
+        match judged {
+            Ok(partial) => {
+                if let Some(id) = id {
+                    self.partial.borrow_mut().insert(id, partial);
+                }
+                self.drew_partial.set(partial || self.drew_partial.get());
             }
-            partial
-        });
-        if partial {
-            self.drew_partial.set(true);
+            Err(error) => self.fail(error),
         }
+    }
+
+    fn lacks_rows(&self, image: &Image<'_, '_>) -> Result<bool, NativeError> {
+        let stream = image.stream();
+        let inflater = &mut self.inflater.borrow_mut();
+        let mut partial = is_cut(stream, image.channels(), inflater, &self.budget)?;
+        for plane in planes(stream.dict()) {
+            partial = partial || is_cut(&plane, Some(1), inflater, &self.budget)?;
+        }
+        Ok(partial)
     }
 
     /// The interpreter leaves out a picture that it cannot decode, and only

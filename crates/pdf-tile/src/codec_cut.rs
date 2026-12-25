@@ -4,10 +4,12 @@
 //! That suits a screen. A job that writes a file must know it.
 use std::borrow::Cow;
 
+use evb_pdf_wasm_support::NativeError;
 use hayro_interpret::hayro_syntax::object::{Dict, Object, Stream};
 use zune_jpeg::zune_core::{bytestream::ZCursor, options::DecoderOptions};
-use zune_jpeg::JpegDecoder;
+use zune_jpeg::{JpegDecoder, ScanlineReadStatus, ScanlineStatus};
 
+use crate::bands::ImageBudget;
 use crate::validate::{
     decode_ascii85, decode_ascii_hex, image_dimensions, inflate, measure_lzw_bounded,
     measure_run_length_bounded, misses_rows, parse_stream_filters, Inflater, StreamFilter,
@@ -58,7 +60,7 @@ impl CodecData<'_> {
                 data,
                 width,
                 height,
-            } => jpeg_is_cut(data, width, height),
+            } => jpeg_is_cut(data, width, height, &ImageBudget::default()).unwrap_or(false),
             Self::Jpx(data) => jpx_is_cut(data),
         }
     }
@@ -67,10 +69,16 @@ impl CodecData<'_> {
 /// Whether a picture that is drawn lost rows. Validation has measured the
 /// plain samples of every picture object, so for those only a codec is left.
 /// It never sees an inline picture, whose color `channels` the interpreter knows.
-pub(crate) fn is_cut(stream: &Stream<'_>, channels: Option<u32>, inflater: &mut Inflater) -> bool {
+/// Fails if the request is cancelled while a JPEG is read.
+pub(crate) fn is_cut(
+    stream: &Stream<'_>,
+    channels: Option<u32>,
+    inflater: &mut Inflater,
+    budget: &ImageBudget,
+) -> Result<bool, NativeError> {
     let dict = stream.dict();
     let Ok(filters) = parse_stream_filters(dict) else {
-        return false;
+        return Ok(false);
     };
     let mut data = stream.raw_data();
     let last = filters.len().saturating_sub(1);
@@ -81,15 +89,15 @@ pub(crate) fn is_cut(stream: &Stream<'_>, channels: Option<u32>, inflater: &mut 
         };
         match filter {
             StreamFilter::Crypt if index == 0 => {}
-            StreamFilter::Crypt => return false,
+            StreamFilter::Crypt => return Ok(false),
             StreamFilter::AsciiHex => data = Cow::Owned(decode_ascii_hex(&data)),
             StreamFilter::Ascii85 => match decode_ascii85(&data, limit) {
                 Ok(decoded) => data = Cow::Owned(decoded),
-                Err(_) => return false,
+                Err(_) => return Ok(false),
             },
             StreamFilter::Flate if index == last => {
-                return dict.obj_id().is_none()
-                    && inflate(&data, limit, inflater, &mut |_| ()).is_ok_and(plain);
+                return Ok(dict.obj_id().is_none()
+                    && inflate(&data, limit, inflater, &mut |_| ()).is_ok_and(plain));
             }
             StreamFilter::Flate => {
                 let mut decoded = Vec::new();
@@ -97,35 +105,35 @@ pub(crate) fn is_cut(stream: &Stream<'_>, channels: Option<u32>, inflater: &mut 
                     decoded.extend_from_slice(part);
                 });
                 if read.is_err() {
-                    return false;
+                    return Ok(false);
                 }
                 data = Cow::Owned(decoded);
             }
             // Nobody wraps a codec in these.
-            StreamFilter::Lzw | StreamFilter::RunLength if index != last => return false,
+            StreamFilter::Lzw | StreamFilter::RunLength if index != last => return Ok(false),
             StreamFilter::Lzw => {
                 let early_change = params.get::<u8>(b"EarlyChange") != Some(0);
-                return measure_lzw_bounded(&data, early_change, limit).is_ok_and(plain);
+                return Ok(measure_lzw_bounded(&data, early_change, limit).is_ok_and(plain));
             }
             StreamFilter::RunLength => {
-                return measure_run_length_bounded(&data, limit).is_ok_and(plain);
+                return Ok(measure_run_length_bounded(&data, limit).is_ok_and(plain));
             }
-            StreamFilter::CcittFax => return fax_is_cut(&data, dict, params),
+            StreamFilter::CcittFax => return Ok(fax_is_cut(&data, dict, params)),
             StreamFilter::Dct => {
                 let (width, height) = image_dimensions(dict);
-                return jpeg_is_cut(&data, width, height);
+                return jpeg_is_cut(&data, width, height, budget);
             }
             StreamFilter::Jbig2 => {
-                return jbig2_is_cut(&data)
+                return Ok(jbig2_is_cut(&data)
                     || params
                         .get::<Stream<'_>>(b"JBIG2Globals")
                         .and_then(|globals| globals.decoded_data().ok())
-                        .is_some_and(|globals| jbig2_is_cut(&globals));
+                        .is_some_and(|globals| jbig2_is_cut(&globals)));
             }
-            StreamFilter::Jpx => return jpx_is_cut(&data),
+            StreamFilter::Jpx => return Ok(jpx_is_cut(&data)),
         }
     }
-    dict.obj_id().is_none() && misses_rows(dict, |_| channels, data.len()).unwrap_or(false)
+    Ok(dict.obj_id().is_none() && misses_rows(dict, |_| channels, data.len()).unwrap_or(false))
 }
 
 /// The opacity planes of a picture. They can be cut on their own.
@@ -207,7 +215,8 @@ struct JpegHeaders {
     frame: usize,
     /// The offset of the first scan header.
     scan: usize,
-    /// Markers inside the compressed data: restarts, or further scans.
+    /// Markers inside the compressed data: restarts, or further scans, which
+    /// also follow a first scan without all components.
     has_inner_markers: bool,
 }
 
@@ -222,11 +231,13 @@ fn jpeg_headers(data: &[u8]) -> Option<JpegHeaders> {
             0x00 | 0x01 | 0xd0..=0xd8 => at += 2,
             0xd9 => return None,
             0xda => {
+                let frame = frame?;
+                has_inner_markers |= data.get(at + 4)? < data.get(frame + 9)?;
                 return Some(JpegHeaders {
-                    frame: frame?,
+                    frame,
                     scan: at,
                     has_inner_markers,
-                })
+                });
             }
             marker => {
                 has_inner_markers |= *marker == 0xc2;
@@ -240,7 +251,12 @@ fn jpeg_headers(data: &[u8]) -> Option<JpegHeaders> {
     }
 }
 
-fn jpeg_is_cut(data: &[u8], width: u32, height: u32) -> bool {
+fn jpeg_is_cut(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    budget: &ImageBudget,
+) -> Result<bool, NativeError> {
     // Without a scan nothing can be drawn, which the interpreter reports.
     let Some(JpegHeaders {
         frame,
@@ -248,7 +264,7 @@ fn jpeg_is_cut(data: &[u8], width: u32, height: u32) -> bool {
         has_inner_markers,
     }) = jpeg_headers(data)
     else {
-        return false;
+        return Ok(false);
     };
     // Compressed data cannot contain this pair. A preview ahead of it can.
     if data[scan..]
@@ -256,12 +272,12 @@ fn jpeg_is_cut(data: &[u8], width: u32, height: u32) -> bool {
         .rev()
         .any(|pair| pair == [0xff, 0xd9])
     {
-        return false;
+        return Ok(false);
     }
     // The decoder takes any marker for the end of a part, so with more than
     // one part it cannot tell that the last ones are missing.
     if has_inner_markers {
-        return true;
+        return Ok(true);
     }
     // Only the end marker may be missing. With it in place, the decoder knows
     // whether it had all the data it needed.
@@ -278,23 +294,32 @@ fn jpeg_is_cut(data: &[u8], width: u32, height: u32) -> bool {
         .set_max_width(usize::from(u16::MAX))
         .set_max_height(usize::from(u16::MAX))
         .set_strict_mode(true);
-    JpegDecoder::new_with_options(ZCursor::new(data.as_slice()), options)
-        .decode()
-        .is_err()
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data.as_slice()), options);
+    // A few rows at a time: a large picture does not fit in memory as a whole.
+    let mut rows = decoder.scanline_output();
+    if !matches!(rows.start(), Ok(ScanlineStatus::Ready)) {
+        return Ok(true);
+    }
+    loop {
+        budget.check()?;
+        match rows.skip_scanlines(usize::MAX) {
+            Ok(ScanlineReadStatus::RowsProcessed { rows: 1.. }) => {}
+            end => return Ok(!matches!(end, Ok(ScanlineReadStatus::Complete))),
+        }
+    }
 }
 
 /// Whether the last segment announces more data than there is.
 fn jbig2_is_cut(data: &[u8]) -> bool {
+    // Some writers pad the stream or end it with a line break.
+    let padding = |byte: &u8| matches!(byte, 0 | b'\r' | b'\n' | b' ');
+    let end = data.iter().rposition(|byte| !padding(byte));
     let mut at = 0;
     loop {
-        let rest = &data[at..];
-        // Some writers pad the stream or end it with a line break.
-        if rest
-            .iter()
-            .all(|byte| matches!(byte, 0 | b'\r' | b'\n' | b' '))
-        {
+        if end.is_none_or(|end| at > end) {
             return false;
         }
+        let rest = &data[at..];
         let Some((kind, header, len)) = jbig2_segment(rest) else {
             return true;
         };
@@ -435,4 +460,22 @@ fn codestream_is_cut(data: &[u8]) -> Option<bool> {
     }
     let short = |(seen, expected): &(u32, u8)| *seen == 0 || *seen < u32::from(*expected);
     Some(parts.iter().any(short))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::jbig2_is_cut;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn zero_bytes_in_jbig2_data_are_read_once() {
+        // Each 11 of them look like an empty segment.
+        let mut data = vec![0; 11 * 40_000];
+        assert!(!jbig2_is_cut(&data));
+        data.push(1);
+        let started = Instant::now();
+        assert!(jbig2_is_cut(&data));
+        // Reading to the end at each segment takes 9 billion steps.
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 }

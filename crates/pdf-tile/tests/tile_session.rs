@@ -2934,6 +2934,47 @@ fn a_job_with_its_own_decoder_gets_the_same_verdict() {
 }
 
 #[test]
+fn a_jpeg_that_lost_whole_scans_is_cut() {
+    // The first scan holds one or two of the three components. The decoder is
+    // content when the data ends behind it, and draws false colors.
+    let whole = |jpeg: &[u8]| {
+        let (width, height) = (43, 49);
+        let image = scan_image(
+            &format!("/Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode"),
+            jpeg,
+        );
+        let page = scan_pdf(&[&image], &[SCAN_DRAW], "/XObject << /Scan 1 0 R >>");
+        let accepted = job_accepts(page);
+        let data = CodecData::Jpeg {
+            data: jpeg,
+            width,
+            height,
+        };
+        assert_eq!(!data.is_cut(), accepted);
+        accepted
+    };
+    for jpeg in [
+        include_bytes!("fixtures/red-blue-planar.jpg").as_slice(),
+        include_bytes!("fixtures/red-blue-mixed.jpg").as_slice(),
+    ] {
+        assert!(whole(jpeg));
+        let scans: Vec<_> = (0..jpeg.len() - 1)
+            .filter(|&at| jpeg[at..].starts_with(&[0xff, 0xda]))
+            .collect();
+        assert!(scans.len() > 1);
+        for next in &scans[1..] {
+            // A table segment may stand between two scans.
+            for cut in next - 40..=*next {
+                assert!(!whole(&jpeg[..cut]), "{cut}");
+            }
+        }
+    }
+    // One scan with all components may lack its end marker.
+    let single = include_bytes!("fixtures/red-blue-interleaved.jpg").as_slice();
+    assert!(whole(&single[..single.len() - 2]));
+}
+
+#[test]
 fn a_fax_that_its_encoder_closed_early_is_whole() {
     let closed = |end: &[u8]| [&codec_data("g4.fax"), end].concat();
     let dict = "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 256 >>";
