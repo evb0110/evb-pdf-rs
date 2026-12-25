@@ -2983,10 +2983,11 @@ type CutCase<'a> = (&'a str, &'a [u8], (u32, u32), &'a [usize]);
 #[test]
 fn an_end_marker_does_not_make_a_cut_jpeg_whole() {
     let (base, progressive) = (codec_data("base.jpg"), codec_data("prog.jpg"));
+    let (spectral, gray) = (codec_data("spectral.jpg"), codec_data("prog-gray.jpg"));
     let small = (43, 49);
     // The cuts lie inside of scans and between them. The last scan of the
     // progressive picture begins at 4233, and only adds precision.
-    let cases: [CutCase; 6] = [
+    let cases: [CutCase; 8] = [
         ("base", &base, (128, 128), &[900, 2000, 3700, 6000, 7180]),
         (
             "progressive",
@@ -2995,6 +2996,21 @@ fn an_end_marker_does_not_make_a_cut_jpeg_whole() {
             &[
                 487, 900, 1346, 1379, 1426, 2000, 2744, 3400, 4069, 4153, 4233,
             ],
+        ),
+        // This one sends the color at once and then all detail of a component.
+        // A cut between its scans is also what a whole file looks like whose
+        // encoder left out the detail, so that is refused as well.
+        (
+            "progressive without later bits",
+            &spectral,
+            (128, 128),
+            &[314, 536, 3628, 6710, 6743],
+        ),
+        (
+            "gray progressive",
+            &gray,
+            (128, 128),
+            &[257, 815, 1911, 3232, 3934, 3968],
         ),
         (
             "interleaved",

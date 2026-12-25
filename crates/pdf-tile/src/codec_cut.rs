@@ -251,17 +251,16 @@ fn jpeg_headers(data: &[u8]) -> Option<JpegHeaders> {
 }
 
 /// Whether scans are missing in front of the end marker: a component without
-/// any, or, in a progressive picture, one whose last bits never came.
+/// any, or, in a progressive picture, coefficients without a scan or without
+/// their last bits. An encoder may leave out a scan that holds only zeros, but
+/// such a file looks the same as a cut one, and common encoders never do it.
 fn jpeg_lacks_scans(data: &[u8], frame: usize, scan: usize) -> Option<bool> {
     let progressive = is_progressive(data, frame);
     let count = usize::from(*data.get(frame + 9)?);
     let components = data.get(frame + 10..frame + 10 + 3 * count)?;
-    // How many low bits of each coefficient are still to come. A coefficient
-    // that has no scan is zero, but the first one, the color, has to come.
-    let mut open = vec![[0u8; 64]; count];
-    for bits in &mut open {
-        bits[0] = 1;
-    }
+    // How many low bits of each coefficient are still to come, or one if it
+    // had no scan yet.
+    let mut open = vec![[1u8; 64]; count];
     let mut at = scan;
     loop {
         at += data.get(at..)?.iter().position(|byte| *byte == 0xff)?;
@@ -276,7 +275,7 @@ fn jpeg_lacks_scans(data: &[u8], frame: usize, scan: usize) -> Option<bool> {
                     let last = usize::from(last.min(63));
                     (usize::from(first).min(last)..=last, precision & 15)
                 } else {
-                    (0..=0, 0)
+                    (0..=63, 0)
                 };
                 for chosen in data[at + 5..end].chunks_exact(2) {
                     for (component, open) in components.chunks_exact(3).zip(&mut open) {
@@ -322,7 +321,8 @@ fn jpeg_is_cut(data: &[u8], width: u32, height: u32, budget: &ImageBudget) -> bo
             return true;
         }
         // The decoder does not tell where a progressive scan ran out of data.
-        // Since a later scan is then missing too, only the last one can hide it.
+        // Since a later scan is then missing too, only the last one can hide
+        // it, and that one holds no more than detail of one component.
         if is_progressive(data, frame) {
             return false;
         }
