@@ -1359,13 +1359,15 @@ fn resolve_type3_font<S: ByteSource>(
         resolve_array(document, raw_matrix).ok_or(Decline::UnsupportedFontMetrics)?;
     let font_matrix =
         Matrix2D::from_array(document, matrix_items).ok_or(Decline::UnsupportedFontMetrics)?;
-    // Reject rotated, sheared, translated, singular, or inverted glyph spaces.
+    // Reject rotated, sheared, translated, singular, or mirrored glyph spaces.
+    // Glyphs with y down are ordinary: Chrome writes emoji and variable fonts
+    // that way, and turns them upright in the text matrix.
     if font_matrix.b != 0.0
         || font_matrix.c != 0.0
         || font_matrix.e != 0.0
         || font_matrix.f != 0.0
         || font_matrix.a <= 0.0
-        || font_matrix.d <= 0.0
+        || font_matrix.d == 0.0
     {
         return Err(Decline::UnsupportedFontMetrics);
     }
@@ -1475,7 +1477,7 @@ fn resolve_type3_font<S: ByteSource>(
             widths,
             missing_width,
             font_matrix_x: font_matrix.a,
-            font_matrix_y: font_matrix.d,
+            font_matrix_y: font_matrix.d.abs(),
             non_standard_bbox_height,
         }),
         unicode: FontUnicode::Simple {
