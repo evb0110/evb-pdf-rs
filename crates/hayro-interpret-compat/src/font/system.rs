@@ -126,21 +126,26 @@ impl SystemFont {
         let lookups = gsub.lookup_list().ok()?.lookups();
         let scripts = gsub.script_list().ok()?;
         // A font for several languages has a `vert` feature for each.
-        let of_language = scripts
+        let scripts: Vec<_> = scripts
             .script_records()
             .iter()
             .filter_map(|record| record.script(scripts.offset_data()).ok())
-            .flat_map(|script| {
-                let records = script.lang_sys_records().iter();
-                records
-                    .filter(|record| record.lang_sys_tag() == language)
-                    .filter_map(|record| record.lang_sys(script.offset_data()).ok())
-                    .flat_map(|system| system.feature_indices())
-                    .map(|index| usize::from(index.get()))
-                    .collect::<Vec<_>>()
-            });
+            .collect();
+        let of_language = scripts.iter().flat_map(|script| {
+            let records = script.lang_sys_records().iter();
+            records
+                .filter(|record| record.lang_sys_tag() == language)
+                .filter_map(|record| record.lang_sys(script.offset_data()).ok())
+        });
+        let of_default = scripts
+            .iter()
+            .filter_map(|script| script.default_lang_sys()?.ok());
+        let known = of_language
+            .chain(of_default)
+            .flat_map(|system| system.feature_indices())
+            .map(|index| usize::from(index.get()));
         let records = features.feature_records();
-        let indices = of_language
+        let indices = known
             .chain(0..records.len())
             .filter_map(|index| records.get(index))
             .filter(|record| record.feature_tag() == Tag::new(b"vert"))
