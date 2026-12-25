@@ -3,7 +3,6 @@
 //! The codecs draw what they can and do not tell that something is missing.
 //! That suits a screen. A job that writes a file must know it.
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 use hayro_interpret::hayro_syntax::object::{Dict, Object, Stream};
 use zune_jpeg::zune_core::{bytestream::ZCursor, options::DecoderOptions};
@@ -90,11 +89,11 @@ pub(crate) fn is_cut(stream: &Stream<'_>, channels: Option<u32>, inflater: &mut 
             },
             StreamFilter::Flate if index == last => {
                 return dict.obj_id().is_none()
-                    && inflate(&data, limit, inflater, |_| ()).is_ok_and(plain);
+                    && inflate(&data, limit, inflater, &mut |_| ()).is_ok_and(plain);
             }
             StreamFilter::Flate => {
                 let mut decoded = Vec::new();
-                let read = inflate(&data, limit, inflater, |part| {
+                let read = inflate(&data, limit, inflater, &mut |part| {
                     decoded.extend_from_slice(part);
                 });
                 if read.is_err() {
@@ -141,11 +140,13 @@ pub(crate) fn planes<'a: 'd, 'd>(
         })
 }
 
-struct RowCount(u32);
+/// Takes the rows of a fax. All callers share it, so that the decoder is
+/// compiled only once and the web module stays small.
+pub(crate) struct FaxRows<'a>(pub &'a mut dyn FnMut(&[u32]));
 
-impl hayro_ccitt::Decoder for RowCount {
-    fn push_row(&mut self, _: &[u32]) {
-        self.0 += 1;
+impl hayro_ccitt::Decoder for FaxRows<'_> {
+    fn push_row(&mut self, changes: &[u32]) {
+        (self.0)(changes);
     }
 }
 
@@ -171,11 +172,11 @@ fn fax_is_cut(data: &[u8], dict: &Dict<'_>, params: &Dict<'_>) -> bool {
 }
 
 fn fax_rows_are_missing(data: &[u8], settings: &hayro_ccitt::DecodeSettings) -> bool {
-    let mut count = RowCount(0);
-    let read = hayro_ccitt::decode(data, &mut count, settings);
+    let mut count = 0;
+    let read = hayro_ccitt::decode(data, &mut FaxRows(&mut |_| count += 1), settings);
     // Fewer rows than the dictionary says, but closed by the encoder: the
     // height is wrong, and nothing is lost.
-    count.0 < settings.rows && !read.is_ok_and(|read| ends_fax_block(&data[..read.min(data.len())]))
+    count < settings.rows && !read.is_ok_and(|read| ends_fax_block(&data[..read.min(data.len())]))
 }
 
 /// Whether two end-of-line codes, with or without tag bits, close the data.
@@ -399,12 +400,15 @@ fn codestream_is_cut(data: &[u8]) -> Option<bool> {
         }
         at += 2 + u16_at(data, at + 2)?;
     }
+    // More tiles than a part can name make the header worthless.
+    let tiles = tiles.filter(|tiles| *tiles <= 1 << 16)?;
     // The parts seen and, if stated, expected of each tile.
-    let mut parts = HashMap::<usize, (u32, u8)>::new();
+    let mut parts = vec![(0, 0); tiles];
+    let lacks_tiles = |parts: &[(u32, u8)]| parts.iter().any(|(seen, _)| *seen == 0);
     while let Some(marker) = u16_at(data, at) {
         match marker {
             0xff90 => {}
-            0xffd9 => return Some(parts.len() < tiles?),
+            0xffd9 => return Some(lacks_tiles(&parts)),
             // Not a codestream any more.
             _ => return Some(false),
         }
@@ -415,20 +419,20 @@ fn codestream_is_cut(data: &[u8]) -> Option<bool> {
         ) else {
             return Some(true);
         };
-        let part = parts.entry(tile).or_default();
+        let part = parts.get_mut(tile)?;
         part.0 += 1;
         part.1 = part.1.max(*expected);
         if len == 0 {
             // The last part has no length. It ends with the codestream.
             let tail = &data[data.len().saturating_sub(16)..];
             let ended = tail.windows(2).any(|pair| pair == [0xff, 0xd9]);
-            return Some(!ended || parts.len() < tiles?);
+            return Some(!ended || lacks_tiles(&parts));
         }
         at = at.checked_add(len)?;
         if at > data.len() + 2 {
             return Some(true);
         }
     }
-    let short = |(seen, expected): &(u32, u8)| *seen < u32::from(*expected);
-    Some(parts.len() < tiles? || parts.values().any(short))
+    let short = |(seen, expected): &(u32, u8)| *seen == 0 || *seen < u32::from(*expected);
+    Some(parts.iter().any(short))
 }

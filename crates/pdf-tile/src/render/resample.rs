@@ -28,8 +28,9 @@ pub(crate) static FAST_JBIG2_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
 
 use super::ccitt_fast::try_decode_group4_packed;
 use super::jbig2_fast::try_decode_jbig2_generic_packed;
+use crate::codec_cut::FaxRows;
 use fearless_simd::{u16x8, u32x4, u8x16, Bytes, Level, Simd, SimdBase};
-use hayro_ccitt::{DecodeSettings, Decoder, EncodingMode};
+use hayro_ccitt::{DecodeSettings, EncodingMode};
 use hayro_interpret::hayro_syntax::object::dict::keys::{
     BITS_PER_COMPONENT, BLACK_IS_1, BPC, COLORSPACE, COLUMNS, CS, D, DECODE, DECODE_PARMS, DP,
     ENCODED_BYTE_ALIGN, END_OF_BLOCK, END_OF_LINE, JBIG2_GLOBALS, K, MASK, PREDICTOR, ROWS, SMASK,
@@ -412,7 +413,7 @@ fn try_decode_ccitt_bilevel_packed(
         decoded_rows: u32,
     }
 
-    impl Decoder for BitPackDecoder {
+    impl BitPackDecoder {
         fn push_row(&mut self, changes: &[u32]) {
             let start = self.decoded_rows as usize * self.stride;
             let end = start + self.stride;
@@ -460,7 +461,8 @@ fn try_decode_ccitt_bilevel_packed(
         last_byte_mask: 0xFFu8 << ((8 - columns % 8) % 8),
         decoded_rows: 0,
     };
-    let result = hayro_ccitt::decode(&raw, &mut decoder, &settings);
+    let mut rows_of = FaxRows(&mut |changes| decoder.push_row(changes));
+    let result = hayro_ccitt::decode(&raw, &mut rows_of, &settings);
     if result.is_err() || decoder.decoded_rows != rows {
         return None;
     }
@@ -3458,7 +3460,7 @@ mod tests {
             last_byte_mask: u8,
             decoded_rows: u32,
         }
-        impl Decoder for RefPack {
+        impl hayro_ccitt::Decoder for RefPack {
             fn push_row(&mut self, changes: &[u32]) {
                 let start = self.decoded_rows as usize * self.stride;
                 let end = start + self.stride;

@@ -1305,7 +1305,7 @@ fn validate_stream_decompression(
                 data = Cow::Owned(decode_ascii85(&data, max_decoded_bytes)?);
             }
             StreamFilter::Flate => {
-                return inflate(&data, max_decoded_bytes, &mut budget.inflater, |_| ());
+                return inflate(&data, max_decoded_bytes, &mut budget.inflater, &mut |_| ());
             }
             StreamFilter::RunLength => {
                 return measure_run_length_bounded(&data, max_decoded_bytes);
@@ -1391,7 +1391,7 @@ pub(crate) fn inflate(
     data: &[u8],
     max_bytes: usize,
     inflater: &mut Inflater,
-    mut each: impl FnMut(&[u8]),
+    each: &mut dyn FnMut(&[u8]),
 ) -> Result<usize, NativeError> {
     let mut input = zlib_body(data).unwrap_or(data);
     let Inflater { inflate, scratch } = inflater;
