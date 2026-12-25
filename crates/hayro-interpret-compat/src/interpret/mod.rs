@@ -473,31 +473,27 @@ pub fn interpret_with_continuation<'a, 'b, D: Device<'a>>(
                 });
             }
             TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
-                let properties = bdc
-                    .1
-                    .clone()
-                    .into_name()
-                    .and_then(|name| resources.properties.get::<Dict<'_>>(name))
-                    .or_else(|| dict_or_stream(bdc.1).map(|(props, _)| props.clone()));
-
-                let oc = bdc
-                    .1
-                    .clone()
-                    .into_name()
-                    .and_then(|name| {
-                        let r = resources.properties.get_ref(name.as_ref())?;
-                        let d = resources
-                            .properties
-                            .get::<Dict<'_>>(name)
-                            .unwrap_or_default();
-                        Some((d, r))
+                // The nearest resources that hold the name give both the dictionary
+                // and the reference, which tells a layer.
+                let named = bdc.1.clone().into_name().and_then(|name| {
+                    context.find_resource(resources, |r| {
+                        let dict = r.properties.get::<Dict<'_>>(name.as_ref());
+                        let reference = r.properties.get_ref(name.as_ref());
+                        (dict.is_some() || reference.is_some()).then_some((dict, reference))
                     })
-                    .or_else(|| {
-                        let (props, _) = dict_or_stream(bdc.1)?;
+                });
+
+                let (properties, oc) = if let Some((dict, reference)) = named {
+                    let oc = reference.map(|r| (dict.clone().unwrap_or_default(), r));
+                    (dict, oc)
+                } else {
+                    let properties = dict_or_stream(bdc.1).map(|(props, _)| props.clone());
+                    let oc = properties.as_ref().and_then(|props| {
                         let r = props.get_ref(OC)?;
-                        let d = props.get::<Dict<'_>>(OC).unwrap_or_default();
-                        Some((d, r))
+                        Some((props.get::<Dict<'_>>(OC).unwrap_or_default(), r))
                     });
+                    (properties, oc)
+                };
 
                 if let Some((dict, oc_ref)) = oc {
                     context.ocg_state.begin_ocg(&dict, oc_ref.into());

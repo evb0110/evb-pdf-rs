@@ -1,7 +1,8 @@
 use evb_pdf_tile::{SinglePageSlice, TileBackground};
 
 /// A page of 100 by 100 points that draws the form `/Fm`. The page names a
-/// black picture `/Im`, a gray `/Cs`, a pattern `/Pt` and a state `/Gs`.
+/// black picture `/Im`, a gray `/Cs`, a pattern `/Pt`, a state `/Gs` and the
+/// layers `/Off`, which is hidden, and `/On`.
 fn page_with_form(form_resources: &str, form_content: &str) -> Vec<u8> {
     let stream = |dictionary: &str, data: &str| {
         format!(
@@ -10,13 +11,15 @@ fn page_with_form(form_resources: &str, form_content: &str) -> Vec<u8> {
         )
     };
     let objects = [
-        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [9 0 R 10 0 R] /D << /OFF [9 0 R] >> >> >>"
+            .to_owned(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources 5 0 R >>"
             .to_owned(),
         stream("", "/Fm Do"),
         "<< /XObject << /Fm 6 0 R /Im 7 0 R >> /ColorSpace << /Cs [/Indexed /DeviceGray 0 <00>] >> \
-         /Pattern << /Pt 8 0 R >> /ExtGState << /Gs << /ca 0 >> >> >>"
+         /Pattern << /Pt 8 0 R >> /ExtGState << /Gs << /ca 0 >> >> \
+         /Properties << /Off 9 0 R /On 10 0 R >> >>"
             .to_owned(),
         stream(
             &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] {form_resources}"),
@@ -32,6 +35,8 @@ fn page_with_form(form_resources: &str, form_content: &str) -> Vec<u8> {
              /XStep 10 /YStep 10 /Resources << >>",
             "0 g 0 0 10 10 re f",
         ),
+        "<< /Type /OCG /Name (Hidden) >>".to_owned(),
+        "<< /Type /OCG /Name (Shown) >>".to_owned(),
     ];
     let mut pdf = String::from("%PDF-1.7\n");
     let mut offsets = Vec::new();
@@ -100,4 +105,27 @@ fn a_form_prefers_its_own_names() {
     let own = "/Resources << /ColorSpace << /Cs [/Indexed /DeviceGray 0 <FF>] >> >>";
     let pdf = page_with_form(own, "/Cs cs 0 sc 10 10 50 50 re f");
     assert_eq!(dark_pixels(&pdf), 0);
+}
+
+#[test]
+fn a_form_hides_a_layer_that_only_the_page_names() {
+    let own = |entry: &str| format!("/Resources << /Properties << {entry} >> >>");
+    for (resources, layer, dark) in [
+        (String::new(), "Off", 0),
+        ("/Resources << >>".to_owned(), "Off", 0),
+        (own("/Other 10 0 R"), "Off", 0),
+        ("/Resources << >>".to_owned(), "On", 2_500),
+        // The form's own entry of that name comes first, a layer or not.
+        (own("/Off 10 0 R"), "Off", 2_500),
+        (own("/On 9 0 R"), "On", 0),
+        (own("/Off << /MCID 0 >>"), "Off", 2_500),
+        (own("/Off null"), "Off", 0),
+    ] {
+        let content = format!("/OC /{layer} BDC {PICTURE} EMC");
+        assert_eq!(
+            dark_pixels(&page_with_form(&resources, &content)),
+            dark,
+            "{resources} {layer}"
+        );
+    }
 }
