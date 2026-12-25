@@ -1,8 +1,8 @@
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
-use zune_jpeg::JpegDecoder;
+use zune_jpeg::{JpegDecoder, ScanlineDecodeSession, ScanlineReadStatus};
 
-use super::{Layout, Samples};
+use super::{ImageBudget, Layout, Samples};
 use crate::validate::too_large;
 
 pub(crate) fn decoder(
@@ -47,6 +47,26 @@ pub(crate) fn decoder(
         ));
     }
     Ok(decoder)
+}
+
+/// Decodes the rows before `end` without keeping them.
+pub(crate) fn skip_to(
+    rows: &mut ScanlineDecodeSession<'_, ZCursor<&[u8]>>,
+    end: usize,
+    budget: &ImageBudget,
+) -> Result<(), NativeError> {
+    rows.start().map_err(decode_error)?;
+    while rows.output_scanline() < end {
+        budget.check()?;
+        let skip = end - rows.output_scanline();
+        if !matches!(
+            rows.skip_scanlines(skip).map_err(decode_error)?,
+            ScanlineReadStatus::RowsProcessed { rows: 1.. }
+        ) {
+            return Err(decode_error("Missing JPEG rows"));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn decode_error(error: impl std::fmt::Debug) -> NativeError {

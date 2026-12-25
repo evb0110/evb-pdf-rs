@@ -48,18 +48,8 @@ pub(in crate::render) fn render(
         }
 
         let mut scanlines = decoder.scanline_output();
-        scanlines.start().map_err(jpeg::decode_error)?;
         return resample(global, image, layout, size, region, |y, row, _| {
-            while scanlines.output_scanline() < y {
-                bands.budget.check()?;
-                let skip = y - scanlines.output_scanline();
-                if !matches!(
-                    scanlines.skip_scanlines(skip).map_err(jpeg::decode_error)?,
-                    ScanlineReadStatus::RowsProcessed { rows: 1.. }
-                ) {
-                    return Err(jpeg::decode_error("Missing JPEG rows"));
-                }
-            }
+            jpeg::skip_to(&mut scanlines, y, &bands.budget)?;
             match scanlines
                 .read_scanlines(row, row.len())
                 .map_err(jpeg::decode_error)?
