@@ -1,7 +1,7 @@
 use super::{
     cmap, extract_link_captions, extract_page_content, fonts, read_page_text,
-    read_page_text_with_limits, text_run, Decline, Limits, LinkTextTarget, TextBox, TextOptions,
-    MAX_DIFFERENCES_LEN,
+    read_page_text_with_cache, read_page_text_with_limits, text_run, Decline, Limits,
+    LinkTextTarget, TextBox, TextOptions, MAX_DIFFERENCES_LEN,
 };
 use crate::pdf_source::SourcePdf;
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream, StringFormat};
@@ -6845,7 +6845,6 @@ q 2 0 0 2 0 0 cm BT /F2 10 Tf 36 320 Td [(A)-200(B)-500(C)] TJ ET Q";
 #[test]
 fn session_text_font_cache_matches_uncached_and_enforces_per_page_budgets() {
     use super::fonts::SessionTextFontCache;
-    use super::read_page_text_with_cache;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -7085,7 +7084,7 @@ fn a_character_without_a_width_takes_the_missing_width_of_its_font() {
 
 #[test]
 fn a_to_unicode_table_of_many_one_code_ranges_is_read() {
-    let table = |count: u32, span: u32| {
+    let cmap = |count: u32, span: u32| {
         let mut cmap =
             b"begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange\n".to_vec();
         let ranges: Vec<_> = (0..count).map(|range| range * (span + 1)).collect();
@@ -7098,12 +7097,39 @@ fn a_to_unicode_table_of_many_one_code_ranges_is_read() {
             cmap.extend(b"endbfrange\n");
         }
         cmap.extend(b"endcmap");
-        cmap::parse_to_unicode_cmap(&cmap, 2)
+        cmap
     };
+    let table = |count, span| cmap::parse_to_unicode_cmap(&cmap(count, span), 2);
     assert_eq!(
         table(20_000, 0).unwrap().lookup(19_999).as_deref(),
         Some("A")
     );
     assert_eq!(table(5_000, 1).unwrap_err(), Decline::BudgetExceeded);
     assert_eq!(table(65_536, 0).unwrap_err(), Decline::BudgetExceeded);
+
+    // Strict callers keep the old limit, also for a font that a tolerant
+    // request has already put into the cache of the session.
+    for (count, strict) in [(4_096, Some("A")), (4_097, None)] {
+        let mut doc = Document::with_version("1.7");
+        let to_unicode = doc.add_object(Stream::new(dictionary! {}, cmap(count, 0)));
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            "ToUnicode" => to_unicode,
+        });
+        let content = b"BT /F1 10 Tf 72 700 Td (Z) Tj ET";
+        let (bytes, page_id) = build_single_page_with_font(font, content, &mut doc);
+        let source = SourcePdf::open_plaintext(&bytes[..], bytes.len() as u64).unwrap();
+        let session = fonts::SharedTextFontCache::default();
+        let read = |options: &TextOptions| {
+            let session = Some(session.clone());
+            let raw =
+                read_page_text_with_cache(&source, page_id, options, Limits::PRODUCTION, session);
+            let json: Value = serde_json::from_slice(&raw.unwrap()).unwrap();
+            json.is_object().then(|| joined_text(&json))
+        };
+        for _ in 0..2 {
+            assert_eq!(read(&TextOptions::default()).as_deref(), strict);
+            assert_eq!(read(&readable()).as_deref(), Some("A"));
+        }
+    }
 }

@@ -21,7 +21,7 @@ use super::pdf_helpers::{
     resolve_object, Matrix2D,
 };
 use super::vertical::{load_type0_cmap_font, Type0CMapFont};
-use super::{Decline, Limits, PdfTextStyle, MAX_CMAP_BYTES, MAX_DIFFERENCES_LEN};
+use super::{Decline, Limits, PdfTextStyle, TextOptions, MAX_CMAP_BYTES, MAX_DIFFERENCES_LEN};
 use crate::font_metrics::{parse_font_metrics, FontMetrics};
 use crate::pdf_source::{ByteSource, SourcePdf};
 
@@ -962,12 +962,13 @@ pub(super) struct FontCache {
     remaining_cmap_bytes: usize,
     remaining_font_program_bytes: usize,
     allow_unmapped_fonts: bool,
+    allow_many_ranges: bool,
 }
 
 impl FontCache {
     pub(super) fn new(
         limits: Limits,
-        allow_unmapped_fonts: bool,
+        options: &TextOptions,
         session: Option<SharedTextFontCache>,
     ) -> Self {
         Self {
@@ -977,8 +978,26 @@ impl FontCache {
             max_fonts: limits.max_fonts,
             remaining_cmap_bytes: limits.max_total_cmap_bytes,
             remaining_font_program_bytes: MAX_TOTAL_FONT_PROGRAM_BYTES,
-            allow_unmapped_fonts,
+            allow_unmapped_fonts: options.apply_actual_text || options.omit_unmapped_text,
+            allow_many_ranges: options.keeps_readable_text(),
         }
+    }
+
+    /// The session shares fonts between strict and tolerant requests, so each
+    /// request decides by itself whether it accepts a font.
+    fn admit(&self, font: &ResolvedFont) -> Result<(), Decline> {
+        let to_unicode = match &font.unicode {
+            FontUnicode::ActualTextOnly if !self.allow_unmapped_fonts => {
+                return Err(Decline::UnsupportedEncoding);
+            }
+            FontUnicode::ActualTextOnly | FontUnicode::Type0CidUcs2 { .. } => None,
+            FontUnicode::Simple { to_unicode, .. } => to_unicode.as_ref(),
+            FontUnicode::Type0ToUnicode { to_unicode } => Some(to_unicode),
+        };
+        if !self.allow_many_ranges && to_unicode.is_some_and(|cmap| cmap.exceeds_strict_ranges) {
+            return Err(Decline::BudgetExceeded);
+        }
+        Ok(())
     }
 
     pub(super) fn resolve<S: ByteSource>(
@@ -1012,11 +1031,7 @@ impl FontCache {
                     .remaining_font_program_bytes
                     .checked_sub(font_program_bytes)
                     .ok_or(Decline::BudgetExceeded)?;
-                if !self.allow_unmapped_fonts
-                    && matches!(resolved.unicode, FontUnicode::ActualTextOnly)
-                {
-                    return Err(Decline::UnsupportedEncoding);
-                }
+                self.admit(&resolved)?;
                 self.by_id.insert(id, Rc::clone(&resolved));
                 return Ok(resolved);
             }
@@ -1044,11 +1059,7 @@ impl FontCache {
                     .remaining_font_program_bytes
                     .checked_sub(font_program_bytes)
                     .ok_or(Decline::BudgetExceeded)?;
-                if !self.allow_unmapped_fonts
-                    && matches!(resolved.unicode, FontUnicode::ActualTextOnly)
-                {
-                    return Err(Decline::UnsupportedEncoding);
-                }
+                self.admit(&resolved)?;
                 self.by_id.insert(id, Rc::clone(&resolved));
                 return Ok(resolved);
             }
@@ -1082,9 +1093,7 @@ impl FontCache {
                 );
             }
         }
-        if !self.allow_unmapped_fonts && matches!(resolved.unicode, FontUnicode::ActualTextOnly) {
-            return Err(Decline::UnsupportedEncoding);
-        }
+        self.admit(&resolved)?;
         if let Some(id) = obj_id {
             self.by_id.insert(id, Rc::clone(&resolved));
         }
