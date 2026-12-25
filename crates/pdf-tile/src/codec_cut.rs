@@ -15,6 +15,56 @@ use crate::validate::{
 };
 use crate::MAX_IMAGE_DECODED_BYTES;
 
+/// The data of one codec, without the filters around it.
+#[derive(Debug, Clone, Copy)]
+pub enum CodecData<'a> {
+    /// A plain CCITT Group 4 picture, not aligned to bytes.
+    Group4 {
+        data: &'a [u8],
+        columns: u32,
+        rows: u32,
+    },
+    Jpeg {
+        data: &'a [u8],
+        width: u32,
+        height: u32,
+    },
+    Jpx(&'a [u8]),
+}
+
+impl CodecData<'_> {
+    /// Whether the data ends before the last row, for a job that decodes a
+    /// picture itself. A page that it draws has the same verdict.
+    #[must_use]
+    pub fn is_cut(self) -> bool {
+        match self {
+            Self::Group4 {
+                data,
+                columns,
+                rows,
+            } => fax_rows_are_missing(
+                data,
+                &hayro_ccitt::DecodeSettings {
+                    columns,
+                    rows,
+                    end_of_block: true,
+                    end_of_line: false,
+                    rows_are_byte_aligned: false,
+                    encoding: hayro_ccitt::EncodingMode::Group4,
+                    strict: false,
+                    cancel: None,
+                },
+            ),
+            Self::Jpeg {
+                data,
+                width,
+                height,
+            } => jpeg_is_cut(data, width, height),
+            Self::Jpx(data) => jpx_is_cut(data),
+        }
+    }
+}
+
 /// Whether a picture that is drawn lost rows. Validation has measured the
 /// plain samples of every picture object, so for those only a codec is left.
 /// It never sees an inline picture, whose color `channels` the interpreter knows.
@@ -62,7 +112,10 @@ pub(crate) fn is_cut(stream: &Stream<'_>, channels: Option<u32>, inflater: &mut 
                 return measure_run_length_bounded(&data, limit).is_ok_and(plain);
             }
             StreamFilter::CcittFax => return fax_is_cut(&data, dict, params),
-            StreamFilter::Dct => return jpeg_is_cut(&data, dict),
+            StreamFilter::Dct => {
+                let (width, height) = image_dimensions(dict);
+                return jpeg_is_cut(&data, width, height);
+            }
             StreamFilter::Jbig2 => {
                 return jbig2_is_cut(&data)
                     || params
@@ -97,7 +150,7 @@ impl hayro_ccitt::Decoder for RowCount {
 }
 
 fn fax_is_cut(data: &[u8], dict: &Dict<'_>, params: &Dict<'_>) -> bool {
-    use hayro_ccitt::{decode, DecodeSettings, EncodingMode};
+    use hayro_ccitt::{DecodeSettings, EncodingMode};
     let flag = |key: &[u8], default| params.get::<bool>(key).unwrap_or(default);
     let (_, rows) = image_dimensions(dict);
     let settings = DecodeSettings {
@@ -114,11 +167,15 @@ fn fax_is_cut(data: &[u8], dict: &Dict<'_>, params: &Dict<'_>) -> bool {
         strict: false,
         cancel: None,
     };
+    fax_rows_are_missing(data, &settings)
+}
+
+fn fax_rows_are_missing(data: &[u8], settings: &hayro_ccitt::DecodeSettings) -> bool {
     let mut count = RowCount(0);
-    let read = decode(data, &mut count, &settings);
+    let read = hayro_ccitt::decode(data, &mut count, settings);
     // Fewer rows than the dictionary says, but closed by the encoder: the
     // height is wrong, and nothing is lost.
-    count.0 < rows && !read.is_ok_and(|read| ends_fax_block(&data[..read.min(data.len())]))
+    count.0 < settings.rows && !read.is_ok_and(|read| ends_fax_block(&data[..read.min(data.len())]))
 }
 
 /// Whether two end-of-line codes, with or without tag bits, close the data.
@@ -182,7 +239,7 @@ fn jpeg_headers(data: &[u8]) -> Option<JpegHeaders> {
     }
 }
 
-fn jpeg_is_cut(data: &[u8], dict: &Dict<'_>) -> bool {
+fn jpeg_is_cut(data: &[u8], width: u32, height: u32) -> bool {
     // Without a scan nothing can be drawn, which the interpreter reports.
     let Some(JpegHeaders {
         frame,
@@ -207,7 +264,6 @@ fn jpeg_is_cut(data: &[u8], dict: &Dict<'_>) -> bool {
     }
     // Only the end marker may be missing. With it in place, the decoder knows
     // whether it had all the data it needed.
-    let (width, height) = image_dimensions(dict);
     let mut data = data.to_vec();
     data.extend_from_slice(&[0xff, 0xd9]);
     // The interpreter corrects a frame larger than the dictionary says.

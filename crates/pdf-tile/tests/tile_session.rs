@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use evb_pdf_tile::{
-    ImageBudget, Rendered, SinglePageSlice, TileBackground, TileSession, ViewRect, MAX_PDF_BYTES,
-    OP_CLOSE, OP_OPEN, OP_RENDER, REQUEST_MAGIC, REQUEST_VERSION,
+    CodecData, ImageBudget, Rendered, SinglePageSlice, TileBackground, TileSession, ViewRect,
+    MAX_PDF_BYTES, OP_CLOSE, OP_OPEN, OP_RENDER, REQUEST_MAGIC, REQUEST_VERSION,
 };
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 
@@ -2904,6 +2904,33 @@ fn a_job_refuses_a_picture_whose_codec_ran_out_of_data() {
         &globals[..globals.len() / 2],
     );
     assert!(!job_accepts(cut), "shared symbols");
+}
+
+#[test]
+fn a_job_with_its_own_decoder_gets_the_same_verdict() {
+    let (width, height) = (128, 128);
+    let judge = |name: &str, data: &[u8]| match name {
+        "g4.fax" => CodecData::Group4 {
+            data,
+            columns: 256,
+            rows: 256,
+        }
+        .is_cut(),
+        "base.jpg" | "prog.jpg" => CodecData::Jpeg {
+            data,
+            width,
+            height,
+        }
+        .is_cut(),
+        _ => CodecData::Jpx(data).is_cut(),
+    };
+    for name in ["g4.fax", "base.jpg", "prog.jpg", "one.jp2", "tiles.j2k"] {
+        let data = codec_data(name);
+        assert!(!judge(name, &data), "{name}");
+        for percent in [50, 90] {
+            assert!(judge(name, &data[..data.len() * percent / 100]), "{name}");
+        }
+    }
 }
 
 #[test]

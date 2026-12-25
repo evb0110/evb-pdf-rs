@@ -15,6 +15,7 @@ mod view;
 mod wasm;
 
 pub use bands::ImageBudget;
+pub use codec_cut::CodecData;
 use std::fmt;
 use std::sync::{Arc, MutexGuard};
 pub use view::ViewRect;
