@@ -50,6 +50,8 @@ pub(crate) fn decoder(
 }
 
 /// Decodes the rows before `end` without keeping them.
+// One copy: the web modules are close to their size limit.
+#[inline(never)]
 pub(crate) fn skip_to(
     rows: &mut ScanlineDecodeSession<'_, ZCursor<&[u8]>>,
     end: usize,
