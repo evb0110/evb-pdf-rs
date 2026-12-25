@@ -973,13 +973,18 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                     if matches!(op, "Tj" | "TJ" | "'" | "\"") {
                         // How far the lost text went is unknown, but it began
                         // here. Half an em stands for its first character.
-                        let mut lost = state.clone();
-                        if matches!(op, "'" | "\"") {
-                            lost.carriage_return()?;
+                        let (matrix, down) = if matches!(op, "'" | "\"") {
+                            (state.text_line_matrix, -state.leading)
+                        } else {
+                            (state.text_matrix, 0.0)
+                        };
+                        let middle = 0.25 * state.font_size;
+                        if state.font.as_ref().is_some_and(|font| font.is_vertical()) {
+                            self.note_lost_text(&state, matrix, 0.0, down - middle)?;
+                        } else {
+                            let x = middle * state.text_h_scale;
+                            self.note_lost_text(&state, matrix, x, down)?;
                         }
-                        let vertical = lost.font.as_ref().is_some_and(|font| font.is_vertical());
-                        let advance = lost.font_size * if vertical { -0.5 } else { 0.5 };
-                        self.note_lost_text(lost, vertical, advance)?;
                     }
                 }
                 outcome => outcome?,
@@ -1095,24 +1100,21 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         result
     }
 
-    /// Tells the links that the text at the pen, `advance` long, is missing.
+    /// Tells the links that text is missing at a point of the text space.
     fn note_lost_text(
         &mut self,
-        mut pen: TextState,
-        vertical: bool,
-        advance: f64,
+        state: &TextState,
+        text_matrix: Matrix2D,
+        x: f64,
+        y: f64,
     ) -> Result<(), Decline> {
         let Some(intersector) = self.intersector.as_deref_mut() else {
             return Ok(());
         };
-        let (x, y) = if vertical {
-            (0.0, 0.5 * advance)
-        } else {
-            (0.5 * advance * pen.text_h_scale, 0.0)
-        };
-        pen.translate_text_matrix(x, y)?;
-        let middle = pen.current_text_transform()?;
-        intersector.add_unmapped_glyph(middle.e, middle.f)
+        let at = text_matrix
+            .translate_local(x, y + state.text_rise)?
+            .concat_onto(state.ctm)?;
+        intersector.add_unmapped_glyph(at.e, at.f)
     }
 
     fn ensure_state_font(
@@ -1339,9 +1341,12 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                     if omitted {
                         self.has_unmapped_text = true;
                         self.unmapped_glyphs += 1;
-                        if self.intersector.is_some() {
-                            self.note_lost_text(state.clone(), vertical, scaled_dim)?;
-                        }
+                        let (x, y) = if vertical {
+                            (0.0, 0.5 * scaled_dim)
+                        } else {
+                            (0.5 * scaled_dim * state.text_h_scale, 0.0)
+                        };
+                        self.note_lost_text(state, state.text_matrix, x, y)?;
                         self.flush_chunk(chunk)?;
                         reset_last_chars(two_last_chars, two_last_chars_pos);
                         if self.text_end == TextEnd::Word {
