@@ -1184,13 +1184,17 @@ fn a_blend_after_an_early_part_still_sees_all_of_the_backdrop() {
         "/ExtGState << /M << /BM /Multiply >> >>",
         &content,
     );
-    let mut slice = SinglePageSlice::open(pdf.clone()).unwrap();
-    assert_tiles_match_stock(
-        &mut slice,
-        &pdf,
-        (200., 200.),
-        1.5,
-        (1, 1),
-        TileBackground::OpaqueWhite,
-    );
+    // The first tile of a page finds the blend. One of 200 pixels is too small
+    // to be drawn in halves.
+    for zoom in [1., 1.5] {
+        let mut slice = SinglePageSlice::open(pdf.clone()).unwrap();
+        assert_tiles_match_stock(
+            &mut slice,
+            &pdf,
+            (200., 200.),
+            zoom,
+            (1, 1),
+            TileBackground::OpaqueWhite,
+        );
+    }
 }
