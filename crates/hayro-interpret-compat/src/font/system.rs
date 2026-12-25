@@ -515,8 +515,9 @@ impl Signs {
         let known = match self.encoding {
             Encoding::Own => true,
             Encoding::WinAnsi => !FREE_IN_WIN_ANSI.contains(&code) && !matches!(code, 0xA0 | 0xAD),
-            // Up to here the two encodings are the same.
-            Encoding::MacRoman => code < 0x7F,
+            // The name leads through the Macintosh table of the font, which has the
+            // same sign at each code as the Windows table. 0xCA is a second space.
+            Encoding::MacRoman => !matches!(code, 0x7F | 0xCA),
             Encoding::Other => false,
         };
         let index = usize::try_from(code.checked_sub(0x21)?).ok()?;

@@ -249,7 +249,7 @@ fn a_free_code_of_windows_text_is_a_bullet() {
 fn a_font_of_signs_never_shows_the_letters_of_its_codes() {
     let windows = "/Encoding/WinAnsiEncoding";
     for name in ["Wingdings", "Wingdings-Regular", "ABCDEF+Wingdings,Bold"] {
-        for more in ["", windows] {
+        for more in ["", windows, "/Encoding/MacRomanEncoding"] {
             let drawn = code(name, more, 0xA7);
             assert_eq!(drawn.ink, SQUARE, "{name} {more}");
             assert!(!drawn.lacks_text);
@@ -262,7 +262,7 @@ fn a_font_of_signs_never_shows_the_letters_of_its_codes() {
         ("Wingdings", "", 0x6C),
         // Published tables differ.
         ("Wingdings", "", 0x77),
-        ("Wingdings", "/Encoding/MacRomanEncoding", 0xA7),
+        ("Wingdings", "/Encoding/MacRomanEncoding", 0xCA),
         ("Wingdings", "/Encoding<</Differences[167/section]>>", 0xA7),
         ("Wingdings2", "", 0xA7),
         ("Webdings", windows, 0x61),
