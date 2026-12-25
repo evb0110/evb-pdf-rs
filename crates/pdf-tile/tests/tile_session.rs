@@ -1575,7 +1575,9 @@ fn damaged_flate_scans_draw_their_good_rows_in_every_path() {
                     )
                     .unwrap();
                 // Nothing that writes a file may take a cut picture for a whole one.
-                assert_eq!(tile.clone().complete().is_ok(), good == h, "{name}");
+                let refusal = tile.clone().complete().err().map(|error| error.code);
+                let expected = (good != h).then_some(NativeErrorCode::DamagedImage);
+                assert_eq!(refusal, expected, "{name}");
                 let (rgba, partial) = tile.shown();
                 assert_eq!(partial, good < h, "{name}");
                 // Good rows stay in their place, and what is lost stays blank.

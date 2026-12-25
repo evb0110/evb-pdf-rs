@@ -31,7 +31,7 @@ use vello_cpu::{
 use crate::render::{
     render_tile_into, RenderCache, RenderSettings as HayroRenderSettings, TileRenderOutput,
 };
-use crate::validate::{invalid_request, too_large};
+use crate::validate::{damaged, invalid_request, too_large};
 
 /// Binary request magic (`EVPT`).
 pub const REQUEST_MAGIC: &[u8; 4] = b"EVPT";
@@ -166,7 +166,7 @@ impl Rendered {
     pub fn complete(self) -> Result<Vec<u8>, NativeError> {
         match self {
             Self::Complete(pixels) => Ok(pixels),
-            Self::Partial(_) => Err(too_large(
+            Self::Partial(_) => Err(damaged(
                 "Flate scan does not match its declared row dimensions",
             )),
         }
