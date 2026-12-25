@@ -959,17 +959,8 @@ fn reader_request_runner_speaks_eppo_v6_for_op54_op55_close_and_rejects_other_op
     );
 }
 
-/// A one-page AES-256 (revision 6) file whose `/Encrypt` dictionary sits
-/// directly in the trailer, as MuPDF writes it.
-fn direct_encrypt_dictionary_pdf(user_password: &str) -> Vec<u8> {
-    use lopdf::encryption::crypt_filters::{Aes256CryptFilter, CryptFilter};
-    use lopdf::{
-        dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions, Stream,
-        StringFormat,
-    };
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-
+/// A one-page document encrypted as `state` says.
+fn encrypted_page(state: impl FnOnce(&Document) -> EncryptionState) -> Document {
     let mut document = Document::with_version("1.7");
     let id = Object::String(vec![7; 16], StringFormat::Hexadecimal);
     document.trailer.set("ID", vec![id.clone(), id]);
@@ -987,22 +978,64 @@ fn direct_encrypt_dictionary_pdf(user_password: &str) -> Vec<u8> {
     );
     let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
     document.trailer.set("Root", catalog);
-    let filters = BTreeMap::from([(
-        b"StdCF".to_vec(),
-        Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
-    )]);
-    let state = EncryptionState::try_from(EncryptionVersion::V5 {
-        encrypt_metadata: true,
-        crypt_filters: filters,
-        file_encryption_key: &[9; 32],
-        stream_filter: b"StdCF".to_vec(),
-        string_filter: b"StdCF".to_vec(),
-        owner_password: "reader",
-        user_password,
-        permissions: Permissions::all(),
-    })
-    .unwrap();
+    let state = state(&document);
     document.encrypt(&state).unwrap();
+    document
+}
+
+fn encrypt_dictionary(document: &mut Document) -> &mut lopdf::Dictionary {
+    let id = document.trailer.get(b"Encrypt").unwrap();
+    let id = id.as_reference().unwrap();
+    document.get_dictionary_mut(id).unwrap()
+}
+
+fn saved(mut document: Document) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+fn aes256_page(user_password: &str) -> Document {
+    use lopdf::encryption::crypt_filters::Aes256CryptFilter;
+
+    encrypted_page(|_| {
+        EncryptionState::try_from(EncryptionVersion::V5 {
+            encrypt_metadata: true,
+            crypt_filters: BTreeMap::from([(
+                b"StdCF".to_vec(),
+                Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+            )]),
+            file_encryption_key: &[9; 32],
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: "reader",
+            user_password,
+            permissions: Permissions::all(),
+        })
+        .unwrap()
+    })
+}
+
+#[allow(deprecated)]
+fn rc4_page(key_length: usize, prepare: impl FnOnce(&mut Document)) -> Document {
+    encrypted_page(|document| {
+        let mut document = document.clone();
+        prepare(&mut document);
+        EncryptionState::try_from(EncryptionVersion::V2 {
+            document: &document,
+            owner_password: "reader",
+            user_password: "test",
+            key_length,
+            permissions: Permissions::all(),
+        })
+        .unwrap()
+    })
+}
+
+/// A one-page AES-256 (revision 6) file whose `/Encrypt` dictionary sits
+/// directly in the trailer, as MuPDF writes it.
+fn direct_encrypt_dictionary_pdf(user_password: &str) -> Vec<u8> {
+    let mut document = aes256_page(user_password);
     let reference = document
         .trailer
         .get(b"Encrypt")
@@ -1011,9 +1044,78 @@ fn direct_encrypt_dictionary_pdf(user_password: &str) -> Vec<u8> {
         .unwrap();
     let dictionary = document.objects.remove(&reference).unwrap();
     document.trailer.set("Encrypt", dictionary);
-    let mut bytes = Vec::new();
-    document.save_to(&mut bytes).unwrap();
-    bytes
+    saved(document)
+}
+
+#[test]
+fn encryption_that_other_readers_accept_opens() {
+    use crate::decrypt::decrypt_source_to_vec;
+
+    // Values of the dictionary, and of a dictionary in it, as their own objects.
+    let mut references = aes256_page("test");
+    let mut filters = encrypt_dictionary(&mut references)
+        .remove(b"CF")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .clone();
+    let filter = references.add_object(filters.remove(b"StdCF").unwrap());
+    filters.set("StdCF", filter);
+    let filters = references.add_object(filters);
+    let owner = encrypt_dictionary(&mut references).remove(b"O").unwrap();
+    let owner = references.add_object(owner);
+    let encrypt = encrypt_dictionary(&mut references);
+    encrypt.set("CF", filters);
+    encrypt.set("O", owner);
+
+    // The key of a file without /ID is derived from an empty one.
+    let empty = || Object::string_literal("");
+    let mut no_id = rc4_page(128, |document| {
+        document.trailer.set("ID", vec![empty(), empty()]);
+    });
+    no_id.trailer.remove(b"ID");
+
+    let mut short_key = rc4_page(40, |_| ());
+    let encrypt = encrypt_dictionary(&mut short_key);
+    encrypt.set("V", 4);
+    encrypt.set("R", 4);
+    encrypt.set("StmF", "StdCF");
+    encrypt.set("StrF", "StdCF");
+    let filter = dictionary! { "CFM" => "V2", "AuthEvent" => "DocOpen", "Length" => 5 };
+    encrypt.set("CF", dictionary! { "StdCF" => filter });
+
+    // The length in bytes, not in bits.
+    let mut byte_length = aes256_page("test");
+    encrypt_dictionary(&mut byte_length).set("Length", 32);
+
+    for (name, document) in [
+        ("references", references),
+        ("no /ID", no_id),
+        ("short key", short_key),
+        ("length in bytes", byte_length),
+    ] {
+        let bytes = saved(document);
+        let decrypt =
+            |password| decrypt_source_to_vec(bytes.as_slice(), bytes.len() as u64, password);
+        let plain = decrypt(Some("test"))
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .unwrap();
+        let document = Document::load_mem(&plain).unwrap();
+        let page = document.page_iter().next().unwrap();
+        assert_eq!(
+            document.get_page_content(page),
+            b"0 0 10 10 re f\n",
+            "{name}"
+        );
+        for password in [Some("Test"), None] {
+            let error = decrypt(password).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<NativeError>().unwrap().code,
+                NativeErrorCode::NeedsPassword,
+                "{name}: {password:?}"
+            );
+        }
+    }
 }
 
 #[test]

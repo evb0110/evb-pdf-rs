@@ -21,7 +21,7 @@ pub(in crate::render) fn render(
     let bands = &global.bands;
     let stream = image.stream();
     if layout.is_jpeg() {
-        let data = stream.raw_data();
+        let data = jpeg::data(stream, layout);
         let mut decoder = jpeg::decoder(&data, layout)?;
         for scale in [JpegScale::Eighth, JpegScale::Quarter, JpegScale::Half] {
             let (width, height) = decoder
