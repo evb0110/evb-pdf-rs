@@ -14,8 +14,9 @@ edition = "2024"
 rust-version = "1.92"
 name = "hayro-cmap"
 version = "0.1.2"
+publish = false
 authors = ["Laurenz Stampfl <laurenz.stampfl@gmail.com>"]
-build = false
+build = "build.rs"
 autolib = false
 autobins = false
 autoexamples = false
@@ -29,27 +30,20 @@ resolver = "2"
 
 [features]
 default = ["embed-cmaps"]
-embed-cmaps = [
-    "std",
-    "dep:brotli",
-]
+embed-cmaps = ["std"]
 std = []
 
 [lib]
 name = "hayro_cmap"
 path = "src/lib.rs"
 
-[dependencies.brotli]
-version = "8"
-features = [
-    "std",
-    "std",
-]
-optional = true
-default-features = false
-
 [dependencies.hayro-postscript]
 version = "0.2.0"
+default-features = false
+
+[build-dependencies.brotli]
+version = "8"
+features = ["std"]
 default-features = false
 
 [lints.clippy]
