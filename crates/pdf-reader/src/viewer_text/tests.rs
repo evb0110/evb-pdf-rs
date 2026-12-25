@@ -7176,6 +7176,21 @@ fn unreadable_text_on_a_page_costs_only_its_own_link_the_caption() {
         captions(&bytes, page_id, 2),
         [caption("One", false), caption("Two", false)]
     );
+
+    // A damaged operator that draws text: in the middle of a link, at the
+    // start of one, and on the next line.
+    let content = b"BT /F1 12 Tf 20 TL 72 700 Td (One) Tj 12 Tj (Two) Tj \
+        0 -20 Td [/Bad] TJ (Three) Tj 0 -20 Td (Four) Tj 12 ' 0 -20 Td (Five) Tj ET";
+    let (bytes, page_id) = single_page_helv_pdf(content);
+    assert_eq!(
+        captions(&bytes, page_id, 4),
+        [
+            caption("One Two", true),
+            caption("Three", true),
+            caption("Four", false),
+            caption("Five", true)
+        ]
+    );
 }
 
 #[test]
