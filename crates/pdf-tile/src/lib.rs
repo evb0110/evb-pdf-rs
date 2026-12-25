@@ -17,7 +17,7 @@ mod wasm;
 pub use bands::ImageBudget;
 pub use codec_cut::CodecData;
 use std::fmt;
-use std::sync::{Arc, MutexGuard};
+use std::sync::{atomic::Ordering, Arc, MutexGuard};
 pub use view::ViewRect;
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
@@ -330,6 +330,16 @@ impl SinglePageSlice {
             self.scratch.resources = scratch.resources;
         }
         result
+    }
+
+    /// Whether a picture that a job drew since it opened the page may lack
+    /// detail. All its rows are there, so the pixels are complete, but its
+    /// JPEG ends without scans that add detail. An encoder can do that on
+    /// purpose, or the file was cut there. Only the job can tell its user.
+    #[must_use]
+    pub fn may_lack_detail(&self) -> bool {
+        self.pdf
+            .with_dependent(|_, cache| cache.bands.budget.less_detail.load(Ordering::Relaxed))
     }
 
     fn render_tile_with_scratch(
