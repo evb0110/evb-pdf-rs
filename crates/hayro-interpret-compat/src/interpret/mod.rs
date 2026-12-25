@@ -386,7 +386,7 @@ pub fn interpret_with_continuation<'a, 'b, D: Device<'a>>(
                 close_path(context);
             }
             TypedInstruction::SetGraphicsState(gs) => {
-                if let Some(gs) = resources.get_ext_g_state(gs.0) {
+                if let Some(gs) = context.find_resource(resources, |r| r.get_ext_g_state(gs.0)) {
                     handle_gs(&gs, context, resources);
                 }
             }
@@ -459,45 +459,41 @@ pub fn interpret_with_continuation<'a, 'b, D: Device<'a>>(
             TypedInstruction::NonStrokeColorNamed(n) => {
                 context.fill_paint_mut().color = n.0.into_iter().map(|n| n.as_f32()).collect();
                 context.fill_paint_mut().pattern = n.1.and_then(|name| {
-                    resources
-                        .get_pattern(name)
+                    context
+                        .find_resource(resources, |r| r.get_pattern(name))
                         .and_then(|d| Pattern::new(d, context, context.fill_paint()))
                 });
             }
             TypedInstruction::StrokeColorNamed(n) => {
                 context.stroke_paint_mut().color = n.0.into_iter().map(|n| n.as_f32()).collect();
                 context.stroke_paint_mut().pattern = n.1.and_then(|name| {
-                    resources
-                        .get_pattern(name)
+                    context
+                        .find_resource(resources, |r| r.get_pattern(name))
                         .and_then(|d| Pattern::new(d, context, context.stroke_paint()))
                 });
             }
             TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
-                let properties = bdc
-                    .1
-                    .clone()
-                    .into_name()
-                    .and_then(|name| resources.properties.get::<Dict<'_>>(name))
-                    .or_else(|| dict_or_stream(bdc.1).map(|(props, _)| props.clone()));
-
-                let oc = bdc
-                    .1
-                    .clone()
-                    .into_name()
-                    .and_then(|name| {
-                        let r = resources.properties.get_ref(name.as_ref())?;
-                        let d = resources
-                            .properties
-                            .get::<Dict<'_>>(name)
-                            .unwrap_or_default();
-                        Some((d, r))
+                // The nearest resources that hold the name give both the dictionary
+                // and the reference, which tells a layer.
+                let named = bdc.1.clone().into_name().and_then(|name| {
+                    context.find_resource(resources, |r| {
+                        let dict = r.properties.get::<Dict<'_>>(name.as_ref());
+                        let reference = r.properties.get_ref(name.as_ref());
+                        (dict.is_some() || reference.is_some()).then_some((dict, reference))
                     })
-                    .or_else(|| {
-                        let (props, _) = dict_or_stream(bdc.1)?;
+                });
+
+                let (properties, oc) = if let Some((dict, reference)) = named {
+                    let oc = reference.map(|r| (dict.clone().unwrap_or_default(), r));
+                    (dict, oc)
+                } else {
+                    let properties = dict_or_stream(bdc.1).map(|(props, _)| props.clone());
+                    let oc = properties.as_ref().and_then(|props| {
                         let r = props.get_ref(OC)?;
-                        let d = props.get::<Dict<'_>>(OC).unwrap_or_default();
-                        Some((d, r))
+                        Some((props.get::<Dict<'_>>(OC).unwrap_or_default(), r))
                     });
+                    (properties, oc)
+                };
 
                 if let Some((dict, oc_ref)) = oc {
                     context.ocg_state.begin_ocg(&dict, oc_ref.into());
@@ -549,7 +545,9 @@ pub fn interpret_with_continuation<'a, 'b, D: Device<'a>>(
 
                 let font = if let Some(font_dict) = font_dict_cache.get(name).cloned() {
                     context.resolve_font(&font_dict)
-                } else if let Some(font_dict) = resources.get_font(name) {
+                } else if let Some(font_dict) =
+                    context.find_resource(resources, |r| r.get_font(name))
+                {
                     font_dict_cache.insert(name.clone(), font_dict.clone());
                     context.resolve_font(&font_dict)
                 } else {
@@ -621,15 +619,18 @@ pub fn interpret_with_continuation<'a, 'b, D: Device<'a>>(
                 let cache = context.interpreter_cache.object_cache.clone();
                 let warning_sink = context.settings.warning_sink.clone();
                 let transfer_function = context.compositing().transfer_function.clone();
-                if let Some(x_object) = resources.get_x_object(x.0).and_then(|s| {
-                    XObject::new(
-                        &s,
-                        |name| context.get_color_space(resources, name),
-                        &warning_sink,
-                        &cache,
-                        transfer_function.clone(),
-                    )
-                }) {
+                if let Some(x_object) = context
+                    .find_resource(resources, |r| r.get_x_object(x.0))
+                    .and_then(|s| {
+                        XObject::new(
+                            &s,
+                            |name| context.get_color_space(resources, name),
+                            &warning_sink,
+                            &cache,
+                            transfer_function.clone(),
+                        )
+                    })
+                {
                     x_object.draw(resources, context, device);
                 }
             }
@@ -657,10 +658,13 @@ pub fn interpret_with_continuation<'a, 'b, D: Device<'a>>(
 
                 let transfer_function = context.compositing().transfer_function.clone();
 
-                if let Some(mut shading) = resources.get_shading(s.0).and_then(|o| {
-                    let (dict, stream) = dict_or_stream(&o)?;
-                    Shading::new(dict, stream, &context.interpreter_cache.object_cache)
-                }) {
+                if let Some(mut shading) = context
+                    .find_resource(resources, |r| r.get_shading(s.0))
+                    .and_then(|o| {
+                        let (dict, stream) = dict_or_stream(&o)?;
+                        Shading::new(dict, stream, &context.interpreter_cache.object_cache)
+                    })
+                {
                     shading.background = None;
 
                     let mut bbox = context.bbox();
