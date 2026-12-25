@@ -1,7 +1,7 @@
 //! Text in fonts that are not in the PDF, in scripts the bundled fonts lack.
 //! Windows and macOS always have the system fonts; a test skips on a Linux machine without them.
 
-use evb_pdf_tile::{SinglePageSlice, TileBackground};
+use evb_pdf_tile::{Rendered, SinglePageSlice, TileBackground};
 use std::path::Path;
 
 fn page(font: &[String], text: &str) -> Vec<u8> {
@@ -57,6 +57,7 @@ fn letters(pdf: &[u8]) -> Vec<Vec<bool>> {
             TileBackground::OpaqueWhite,
             [1.0, 0.0, 0.0, -1.0, 0.0, 100.0],
         )
+        .and_then(Rendered::complete)
         .unwrap();
     (0..4)
         .map(|letter| {
