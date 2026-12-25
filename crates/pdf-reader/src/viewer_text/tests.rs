@@ -1,7 +1,7 @@
 use super::{
     cmap, extract_link_captions, extract_page_content, fonts, read_page_text,
-    read_page_text_with_limits, text_run, Decline, Limits, LinkTextTarget, TextBox, TextOptions,
-    MAX_DIFFERENCES_LEN,
+    read_page_text_with_cache, read_page_text_with_limits, text_run, Decline, Limits,
+    LinkTextTarget, TextBox, TextOptions, MAX_DIFFERENCES_LEN,
 };
 use crate::pdf_source::SourcePdf;
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream, StringFormat};
@@ -173,6 +173,7 @@ fn text_options_deserializes_camel_case_defaults_and_rejects_unknown_fields() {
             apply_actual_text: false,
             include_annotation_text: false,
             omit_unmapped_text: false,
+            count_unmapped_glyphs: false,
             include_char_metrics: false,
         }
     );
@@ -1813,7 +1814,7 @@ fn declines_incomplete_ambiguous_malformed_and_invalid_nesting_streams() {
         b"BT BT ET",
         b"ET",
         b"(A) Tj",
-        b"BT q Q ET",
+        b"BT Q ET",
         b"Q",
         b"q BT /F1 12 Tf (A) Tj ET",
         b"EMC",
@@ -2927,6 +2928,128 @@ endcmap end end";
     assert!((items[1]["height"].as_f64().unwrap() - 38.0).abs() < 1e-6);
     assert_eq!(items[2]["str"], "本");
     assert!((items[2]["transform"][5].as_f64().unwrap() - 642.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_rescaled_page_keeps_the_gap_between_words() {
+    // The second word stands 70 points on. Only `cm` says that its units
+    // changed, because `Td` places it.
+    for (label, second) in [
+        ("same units", "BT /F1 12 Tf 120 700 Td (B) Tj ET"),
+        (
+            "larger units",
+            "q 40 0 0 40 0 0 cm BT /F1 .3 Tf 3 17.5 Td (B) Tj ET Q",
+        ),
+        (
+            "smaller units",
+            "q .01 0 0 .01 0 0 cm BT /F1 1200 Tf 12000 70000 Td (B) Tj ET Q",
+        ),
+    ] {
+        let stream = format!("BT /F1 12 Tf 1 0 0 1 50 700 Tm (A) Tj ET {second}");
+        let (bytes, page_id) = single_page_helv_pdf(stream.as_bytes());
+        let json = open_and_read_json(&bytes, page_id, &TextOptions::default());
+        assert_eq!(joined_text(&json), "A B", "{label}");
+        let gap = json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["str"] == " ")
+            .unwrap();
+        let width = gap["width"].as_f64().unwrap();
+        assert!((55.0..=65.0).contains(&width), "{label}: {width}");
+    }
+}
+
+#[test]
+fn vertical_text_may_move_the_page_inside_a_text_object() {
+    // Each stream sets one column glyph by glyph. The first is the reference.
+    for (label, stream) in [
+        ("one run", b"BT /F1 20 Tf 1 0 0 1 200 700 Tm <000100020003> Tj ET".as_slice()),
+        (
+            "cm",
+            b"BT /F1 20 Tf 1 0 0 1 200 700 Tm <0001> Tj 1 0 0 1 0 -20 cm 1 0 0 1 200 700 Tm <0002> Tj 1 0 0 1 0 -20 cm 1 0 0 1 200 700 Tm <0003> Tj ET",
+        ),
+        (
+            "q cm Q",
+            b"BT /F1 20 Tf 1 0 0 1 200 700 Tm <0001> Tj q 1 0 0 1 0 -20 cm 1 0 0 1 200 700 Tm <0002> Tj Q q 1 0 0 1 0 -40 cm 1 0 0 1 200 700 Tm <0003> Tj Q ET",
+        ),
+        (
+            "Tm",
+            b"BT /F1 20 Tf 1 0 0 1 200 700 Tm <0001> Tj 1 0 0 1 200 680 Tm <0002> Tj 1 0 0 1 200 660 Tm <0003> Tj ET",
+        ),
+        (
+            "reduced page",
+            b"q .01 0 0 .01 0 0 cm BT /F1 2000 Tf 1 0 0 1 20000 70000 Tm <000100020003> Tj ET Q",
+        ),
+        // Glyphs 0.08 em apart are tracked, not separate words, also when the
+        // text is narrowed.
+        (
+            "narrow",
+            b"BT /F1 1 Tf 10 0 0 20 200 700 Tm <0001> Tj 10 0 0 20 200 678.4 Tm <0002> Tj 10 0 0 20 200 656.8 Tm <0003> Tj ET",
+        ),
+        (
+            "narrow by cm",
+            b"q .5 0 0 1 100 0 cm BT /F1 20 Tf 1 0 0 1 200 700 Tm <0001> Tj 0 -21.6 Td <0002> Tj 0 -21.6 Td <0003> Tj ET Q",
+        ),
+    ] {
+        let (bytes, page_id) = single_page_vertical_pdf(
+            stream,
+            Object::Name(b"Identity-V".to_vec()),
+            None,
+            None,
+            VERTICAL_TEST_TO_UNICODE,
+            None,
+        );
+        let json = open_and_read_json(&bytes, page_id, &TextOptions::default());
+        assert_eq!(joined_text(&json), "日本語", "{label}");
+    }
+}
+
+#[test]
+fn turned_text_on_an_unevenly_scaled_page_has_its_length_on_the_page() {
+    let length = |vertical: bool, page: &str, text: &str| {
+        let (show, side) = if vertical {
+            ("<000100020003>", "height")
+        } else {
+            ("(AAA)", "width")
+        };
+        let stream = format!("q {page} cm BT /F1 20 Tf {text} 100 400 Tm {show} Tj ET Q");
+        let (bytes, page_id) = if vertical {
+            single_page_vertical_pdf(
+                stream.as_bytes(),
+                Object::Name(b"Identity-V".to_vec()),
+                None,
+                None,
+                VERTICAL_TEST_TO_UNICODE,
+                None,
+            )
+        } else {
+            single_page_helv_pdf(stream.as_bytes())
+        };
+        let json = open_and_read_json(&bytes, page_id, &TextOptions::default());
+        json["items"][0][side].as_f64().unwrap()
+    };
+    let (upright, turned) = ("1 0 0 1", "0 1 -1 0");
+    let slanted = "0.6 0.8 -0.8 0.6";
+    for (vertical, page, text, factor) in [
+        (true, "1 0 0 1 0 0", turned, 1.0),
+        (true, "2 0 0 1 0 0", turned, 2.0),
+        (true, "1 0 0 .5 0 0", turned, 1.0),
+        (true, "1 0 0 .5 0 0", upright, 0.5),
+        (true, "2 0 0 1 0 0", slanted, 1.6_f64.hypot(0.6)),
+        (false, "1 0 0 1 0 0", turned, 1.0),
+        (false, "1 0 0 .5 0 0", turned, 0.5),
+        (false, "2 0 0 1 0 0", turned, 1.0),
+        (false, "2 0 0 1 0 0", upright, 2.0),
+        (false, "2 0 0 1 0 0", slanted, 1.2_f64.hypot(0.8)),
+    ] {
+        let expected = factor * length(vertical, "1 0 0 1 0 0", upright);
+        let actual = length(vertical, page, text);
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "vertical {vertical}, page {page}, text {text}: {actual}, not {expected}"
+        );
+    }
 }
 
 #[test]
@@ -6197,7 +6320,8 @@ fn mixed_fonts_expose_only_verified_text_and_keep_strict_readers_unchanged() {
         rect: r,
         quads: vec![],
     };
-    assert!(extract_link_captions(&pdf, pid, &[tgt]).is_none());
+    let captions = extract_link_captions(&pdf, pid, &[tgt]).unwrap();
+    assert_eq!(captions[0].as_ref().unwrap().text, "ABC");
     for id in [(25, 0), (26, 0), (27, 0), (28, 0)] {
         if let Some(o) = pdf.document.objects.get(&id) {
             assert!(o.as_stream().is_ok_and(|s| s.content.is_empty()));
@@ -6339,7 +6463,8 @@ fn actual_text_can_cover_unmapped_glyphs_but_cannot_bypass_limits() {
         let flag = env["content"].get("hasUnmappedText");
         assert_eq!(flag, unm.then_some(&json!(true)));
     }
-    // Missing metrics or malformed codes still invalidate the page.
+    // Missing metrics or a damaged font still invalidate the page. A string
+    // whose codes do not come out even loses only itself.
     let s_sim: &[u8] = b"BT /FOK 12 Tf 72 700 Td <0041> Tj /FBAD 12 Tf (x) Tj ET";
     let s_cid: &[u8] = b"BT /FOK 12 Tf 72 700 Td <0041> Tj /FBAD 12 Tf <0001> Tj ET";
     let s_odd: &[u8] = b"BT /FOK 12 Tf 72 700 Td <0041> Tj /FBAD 12 Tf <0001FF> Tj ET";
@@ -6364,7 +6489,14 @@ fn actual_text_can_cover_unmapped_glyphs_but_cannot_bypass_limits() {
         };
         let res = dictionary! { "Font" => dictionary! { "FOK" => f_ok, "FBAD" => f_bad } };
         let (bytes, _) = build_text_page(&mut d, res, stream, &[]);
-        assert_eq!(op54_text(&bytes, optin.clone()), unsup, "{lbl}");
+        assert_eq!(op54_text(&bytes, json!({})), unsup, "{lbl}");
+        let read = op54_text(&bytes, optin.clone());
+        if lbl == "odd_bytes" {
+            assert_eq!(joined_text(&read["content"]), "A");
+            assert_eq!(read["content"]["hasUnmappedText"], true);
+        } else {
+            assert_eq!(read, unsup, "{lbl}");
+        }
     }
     // Glyph budget is enforced across unmapped glyphs; strict default remains `b"null"`.
     let (mut d, f_ok, f_u) = mixed_pair();
@@ -6762,7 +6894,6 @@ q 2 0 0 2 0 0 cm BT /F2 10 Tf 36 320 Td [(A)-200(B)-500(C)] TJ ET Q";
 #[test]
 fn session_text_font_cache_matches_uncached_and_enforces_per_page_budgets() {
     use super::fonts::SessionTextFontCache;
-    use super::read_page_text_with_cache;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -6873,4 +7004,286 @@ fn ascii_fast_path_matches_general_unicode_classification_and_bidi() {
     let raw = read_page_text(&source, page_id, &TextOptions::default()).unwrap();
     let parsed: Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(joined_text(&parsed), "Hello, World! 0123456789 +-*/= [ok]");
+}
+
+// ---------------------------------------------------------------------------
+// Damaged pages: the page shown gives its readable text, any other reader none
+// ---------------------------------------------------------------------------
+
+fn readable() -> TextOptions {
+    TextOptions {
+        omit_unmapped_text: true,
+        ..TextOptions::default()
+    }
+}
+
+/// The text of a page that callers who need the whole page must not get.
+fn text_beside_damage(bytes: &[u8], page_id: ObjectId) -> (String, bool) {
+    let strict = TextOptions::default();
+    assert_eq!(open_and_read(bytes, page_id, &strict), b"null");
+    let json = open_and_read_json(bytes, page_id, &readable());
+    assert!(json.is_object(), "no text at all");
+    (joined_text(&json), json["hasUnmappedText"] == true)
+}
+
+#[test]
+fn a_shown_page_keeps_the_text_around_damaged_content() {
+    // Content, the text a reader sees, and whether some text may be missing.
+    let cases: &[(&[u8], &str, bool)] = &[
+        // Text blocks, marked content and saved states that do not match.
+        (b"ET BT /F1 12 Tf 72 720 Td (One) Tj ET ET", "One", false),
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj ET /F1 12 Tf 1 0 0 1 72 700 Tm (Two) Tj ET", "One\nTwo", false),
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj BT 72 700 Td (Two) Tj ET", "One\nTwo", false),
+        (b"/P BMC BT /F1 12 Tf 72 720 Td (One) Tj EMC ET", "One", false),
+        (b"BT /P BMC /F1 12 Tf 72 720 Td (One) Tj ET EMC", "One", false),
+        (b"EMC /P BMC BT /F1 12 Tf 72 720 Td (One) Tj ET", "One", false),
+        (b"Q BT /F1 12 Tf 72 720 Td (One) Tj ET Q", "One", false),
+        (b"q q BT /F1 12 Tf 72 720 Td (One) Tj ET", "One", false),
+        // Operations that cannot be read: the text before and after them stays.
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj 0 -20 Td (Two) Tj ET 1 0 ] 0 rg BT /F1 12 Tf 72 680 Td (Three) Tj ET", "One\nTwo\nThree", false),
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj BOGUS 0 -20 Td (Two) Tj ET", "One\nTwo", true),
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj 12 Tj 0 -20 Td (Two) Tj ET", "One\nTwo", true),
+        // Lost text in the middle of a line does not join the words around it.
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj 12 Tj (Two) Tj ET", "One Two", true),
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj 12 TJ (Two) Tj ET", "One Two", true),
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj (lost) Tq (Two) Tj ET", "One Two", true),
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj 1 Td (Two) Tj ET", "One Two", true),
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj 12 Tj 12 Tj (Two) Tj 12 Tj ET", "One Two", true),
+        // Nothing after an unclosed string is certain.
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj ET (BT (Two) Tj ET", "One", true),
+        (b"BT /F1 12 Tf 72 720 Td (One) Tj ET 7", "One", true),
+    ];
+    for &(content, text, incomplete) in cases {
+        let (bytes, page_id) = single_page_helv_pdf(content);
+        assert_eq!(
+            text_beside_damage(&bytes, page_id),
+            (text.to_owned(), incomplete),
+            "{}",
+            String::from_utf8_lossy(content)
+        );
+    }
+}
+
+#[test]
+fn a_lost_font_operator_does_not_read_text_in_the_font_before_it() {
+    for lost in ["/F2 12 Tq", "/F2 12 \u{1}Tf", "/F2 1.2.3 Tf", "/F2 Tf"] {
+        let content = format!(
+            "BT /F1 12 Tf 72 720 Td (One) Tj {lost} (secret) Tj /F1 12 Tf 0 -20 Td (Two) Tj ET"
+        );
+        let (bytes, page_id) = single_page_helv_pdf(content.as_bytes());
+        assert_eq!(
+            text_beside_damage(&bytes, page_id),
+            ("One\nTwo".to_owned(), true),
+            "{lost}"
+        );
+    }
+}
+
+#[test]
+fn marked_content_stays_paired_on_a_damaged_page() {
+    let content = b"EMC /P BMC BT /F1 12 Tf 72 720 Td (One) Tj EMC ET /P BMC /P BMC";
+    let (bytes, page_id) = single_page_helv_pdf(content);
+    let options = TextOptions {
+        include_marked_content: true,
+        ..readable()
+    };
+    let json = open_and_read_json(&bytes, page_id, &options);
+    let mut open = 0;
+    for entry in json["items"].as_array().unwrap() {
+        match entry["type"].as_str() {
+            Some("beginMarkedContent") => open += 1,
+            Some("endMarkedContent") => open -= 1,
+            _ => {}
+        }
+        assert!(open >= 0);
+    }
+    assert_eq!(open, 0);
+    assert_eq!(joined_text(&json), "One");
+}
+
+#[test]
+fn a_character_without_a_width_takes_the_missing_width_of_its_font() {
+    // The standard Helvetica has no Omega, so no width for it either.
+    let page = |missing: Option<i64>| {
+        let mut doc = Document::with_version("1.7");
+        let descriptor = missing.map(|width| {
+            doc.add_object(dictionary! {
+                "Type" => "FontDescriptor", "FontName" => "Helvetica", "Flags" => 32,
+                "MissingWidth" => width,
+            })
+        });
+        let mut font = dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            "Encoding" => dictionary! {
+                "Type" => "Encoding", "BaseEncoding" => "WinAnsiEncoding",
+                "Differences" => vec![1.into(), "Omega".into()],
+            },
+        };
+        if let Some(descriptor) = descriptor {
+            font.set("FontDescriptor", descriptor);
+        }
+        let font = doc.add_object(font);
+        build_single_page_with_font(font, b"BT /F1 10 Tf 72 700 Td (A\\001B) Tj ET", &mut doc)
+    };
+    let width = |missing| {
+        let (bytes, page_id) = page(missing);
+        assert_eq!(
+            text_beside_damage(&bytes, page_id),
+            ("A\u{3a9}B".to_owned(), false)
+        );
+        let json = open_and_read_json(&bytes, page_id, &readable());
+        json["items"][0]["width"].as_f64().unwrap()
+    };
+    assert!((width(Some(500)) - width(None) - 5.0).abs() < 1e-3);
+}
+
+#[test]
+fn a_to_unicode_table_of_many_one_code_ranges_is_read() {
+    let cmap = |count: u32, span: u32| {
+        let mut cmap =
+            b"begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange\n".to_vec();
+        let ranges: Vec<_> = (0..count).map(|range| range * (span + 1)).collect();
+        for chunk in ranges.chunks(100) {
+            cmap.extend(format!("{} beginbfrange\n", chunk.len()).bytes());
+            for low in chunk {
+                let high = low + span;
+                cmap.extend(format!("<{low:04X}> <{high:04X}> <0041>\n").bytes());
+            }
+            cmap.extend(b"endbfrange\n");
+        }
+        cmap.extend(b"endcmap");
+        cmap
+    };
+    let table = |count, span| cmap::parse_to_unicode_cmap(&cmap(count, span), 2);
+    assert_eq!(
+        table(20_000, 0).unwrap().lookup(19_999).as_deref(),
+        Some("A")
+    );
+    assert_eq!(table(5_000, 1).unwrap_err(), Decline::BudgetExceeded);
+    assert_eq!(table(65_536, 0).unwrap_err(), Decline::BudgetExceeded);
+
+    // Strict callers keep the old limit, also for a font that a tolerant
+    // request has already put into the cache of the session.
+    for (count, strict) in [(4_096, Some("A")), (4_097, None)] {
+        let mut doc = Document::with_version("1.7");
+        let to_unicode = doc.add_object(Stream::new(dictionary! {}, cmap(count, 0)));
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            "ToUnicode" => to_unicode,
+        });
+        let content = b"BT /F1 10 Tf 72 700 Td (Z) Tj ET";
+        let (bytes, page_id) = build_single_page_with_font(font, content, &mut doc);
+        let source = SourcePdf::open_plaintext(&bytes[..], bytes.len() as u64).unwrap();
+        let session = fonts::SharedTextFontCache::default();
+        let read = |options: &TextOptions| {
+            let session = Some(session.clone());
+            let raw =
+                read_page_text_with_cache(&source, page_id, options, Limits::PRODUCTION, session);
+            let json: Value = serde_json::from_slice(&raw.unwrap()).unwrap();
+            json.is_object().then(|| joined_text(&json))
+        };
+        for _ in 0..2 {
+            assert_eq!(read(&TextOptions::default()).as_deref(), strict);
+            assert_eq!(read(&readable()).as_deref(), Some("A"));
+        }
+    }
+}
+
+#[test]
+fn unreadable_text_on_a_page_costs_only_its_own_link_the_caption() {
+    let captions = |bytes: &[u8], page_id, count: usize| {
+        let targets: Vec<_> = (0..count)
+            .map(|row| 700.0 - 20.0 * row as f64)
+            .map(|y| LinkTextTarget {
+                rect: [70.0, y - 5.0, 300.0, y + 10.0],
+                quads: vec![],
+            })
+            .collect();
+        let pdf = SourcePdf::open_plaintext(bytes, bytes.len() as u64).unwrap();
+        extract_link_captions(&pdf, page_id, &targets)
+            .expect("no captions at all")
+            .into_iter()
+            .map(|caption| caption.map(|caption| (caption.text, caption.clipped)))
+            .collect::<Vec<_>>()
+    };
+    let caption = |text: &str, clipped| Some((text.to_owned(), clipped));
+
+    // A character without Unicode, and a font that tells nothing about it.
+    for map in [Some(PARTIAL_AB_CMAP), None] {
+        let mut doc = Document::with_version("1.7");
+        let readable = add_partial_type0(&mut doc, &[], None, Some(PARTIAL_AB_CMAP));
+        let other = add_partial_type0(&mut doc, &[], None, map);
+        let content = b"BT /F1 10 Tf 72 700 Td <00410042> Tj 0 -20 Td <0041> Tj \
+            /F2 10 Tf <0099> Tj /F1 10 Tf <0042> Tj /F2 10 Tf 0 -20 Td <00990099> Tj ET";
+        let resources = dictionary! { "Font" => dictionary! { "F1" => readable, "F2" => other } };
+        let (bytes, page_id) = build_text_page(&mut doc, resources, content, &[]);
+        assert_eq!(
+            captions(&bytes, page_id, 3),
+            [caption("AB", false), caption("A B", true), None]
+        );
+    }
+
+    let content = b"BT /F1 12 Tf 72 700 Td (One) Tj BOGUS 0 -20 Td (Two) Tj ET";
+    let (bytes, page_id) = single_page_helv_pdf(content);
+    assert_eq!(
+        captions(&bytes, page_id, 2),
+        [caption("One", false), caption("Two", false)]
+    );
+
+    // A damaged operator that draws text: in the middle of a link, at the
+    // start of one, and on the next line.
+    let content = b"BT /F1 12 Tf 20 TL 72 700 Td (One) Tj 12 Tj (Two) Tj \
+        0 -20 Td [/Bad] TJ (Three) Tj 0 -20 Td (Four) Tj 12 ' 0 -20 Td (Five) Tj ET";
+    let (bytes, page_id) = single_page_helv_pdf(content);
+    assert_eq!(
+        captions(&bytes, page_id, 4),
+        [
+            caption("One Two", true),
+            caption("Three", true),
+            caption("Four", false),
+            caption("Five", true)
+        ]
+    );
+}
+
+#[test]
+fn omitted_glyphs_are_counted_only_on_request() {
+    let mut doc = Document::with_version("1.7");
+    let font = add_partial_type0(&mut doc, &[], None, Some(PARTIAL_AB_CMAP));
+    let content = b"BT /F1 10 Tf 72 700 Td <00410099009900420098> Tj ET";
+    let (bytes, page_id) = build_single_page_with_font(font, content, &mut doc);
+    let shown = open_and_read_json(&bytes, page_id, &readable());
+    assert!(shown.get("unmappedGlyphs").is_none());
+    let options = TextOptions {
+        count_unmapped_glyphs: true,
+        ..readable()
+    };
+    let counted = open_and_read_json(&bytes, page_id, &options);
+    assert_eq!(counted["unmappedGlyphs"], 3);
+}
+
+#[test]
+fn a_known_number_of_omitted_glyphs_differs_from_an_unknown_one() {
+    let counting = TextOptions {
+        count_unmapped_glyphs: true,
+        ..readable()
+    };
+    let cases: [(&[u8], u64, bool); 5] = [
+        (b"BT /F1 10 Tf 72 700 Td <0041> Tj ET", 0, false),
+        (b"BT /F1 10 Tf 72 700 Td <00410099> Tj ET", 1, false),
+        (b"BT /F1 10 Tf 72 700 Td <0041> Tj 12 Tj ET", 0, true),
+        (b"BT /F1 10 Tf 72 700 Td <00410099> Tj 12 Tj ET", 1, true),
+        (b"BT /F1 10 Tf 72 700 Td <0041> Tj BOGUS ET", 0, true),
+    ];
+    for (content, count, uncounted) in cases {
+        let mut doc = Document::with_version("1.7");
+        let font = add_partial_type0(&mut doc, &[], None, Some(PARTIAL_AB_CMAP));
+        let (bytes, page_id) = build_single_page_with_font(font, content, &mut doc);
+        let counted = open_and_read_json(&bytes, page_id, &counting);
+        let name = String::from_utf8_lossy(content);
+        assert_eq!(counted["unmappedGlyphs"], count, "{name}");
+        assert_eq!(counted["hasUncountedText"] == true, uncounted, "{name}");
+        let shown = open_and_read_json(&bytes, page_id, &readable());
+        assert!(shown.get("hasUncountedText").is_none(), "{name}");
+    }
 }

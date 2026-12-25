@@ -47,6 +47,8 @@ export type TPdfPageTileRenderRequest = Pick<TPdfPageTileRequest, 'width' | 'hei
 export interface IPdfPageTileSession {
     render(request: TPdfPageTileRenderRequest, signal?: AbortSignal): Uint8Array<ArrayBuffer>;
     close(): void;
+    /** Whether the last tile shows a picture whose data ends early. Its last rows are blank. */
+    readonly partial: boolean;
     readonly memory: WebAssembly.Memory | null;
     readonly closed: boolean;
 }
@@ -58,13 +60,18 @@ export interface IPdfPageTileRunner {
     dispose(): void;
 }
 
+interface ITileOutput {
+    readonly output: Uint8Array<ArrayBuffer>;
+    readonly partial: boolean;
+}
+
 function invokeTileTool(
     tool: IWasmToolExports,
     operation: number,
     size: number,
     expected: number,
     write?: (target: Uint8Array, view: DataView) => void,
-): Uint8Array<ArrayBuffer> {
+): ITileOutput {
     const result = callWasmToolWithWriter(
         tool,
         {
@@ -87,7 +94,7 @@ function invokeTileTool(
     if (result.output.byteLength !== expected) {
         throw new PdfEngineError('native-failure', 'Unexpected PDF tile length');
     }
-    return result.output;
+    return { output: result.output, partial: result.partial === true };
 }
 
 function renderSubtile(
@@ -98,7 +105,7 @@ function renderSubtile(
     y: number,
     w: number,
     h: number,
-): Uint8Array<ArrayBuffer> {
+): ITileOutput {
     return invokeTileTool(tool, PDF_TILE_WIRE.opRender, PDF_TILE_WIRE.renderFrameBytes, w * h * 4, (_, view) => {
         view.setUint32(12, w, true);
         view.setUint32(16, h, true);
@@ -114,7 +121,7 @@ function renderFromTool(
     tool: IWasmToolExports,
     { width, height, opaque, matrix }: TPdfPageTileRenderRequest,
     signal?: AbortSignal,
-): Uint8Array<ArrayBuffer> {
+): ITileOutput {
     signal?.throwIfAborted();
     if (
         !Number.isSafeInteger(width) ||
@@ -138,6 +145,7 @@ function renderFromTool(
     // Preserve antialiasing across subtile seams by rendering a 2px gutter and cropping.
     const { innerWidth, innerHeight } = chooseSubtileGrid(width, height);
     const pixels = new Uint8Array(width * height * 4);
+    let partial = false;
     for (let y = 0; y < height; y += innerHeight) {
         const top = Math.max(0, y - GUTTER);
         const bottom = Math.min(height, y + innerHeight + GUTTER);
@@ -147,7 +155,8 @@ function renderFromTool(
             const left = Math.max(0, x - GUTTER);
             const right = Math.min(width, x + innerWidth + GUTTER);
             const w = right - left;
-            const tile = renderSubtile(tool, opaque, matrix, left, top, w, bottom - top);
+            const { output: tile, partial: cut } = renderSubtile(tool, opaque, matrix, left, top, w, bottom - top);
+            partial ||= cut;
             if (innerWidth === width) {
                 const start = (y - top) * width * 4;
                 pixels.set(tile.subarray(start, start + outHeight * width * 4), y * width * 4);
@@ -160,7 +169,7 @@ function renderFromTool(
             }
         }
     }
-    return pixels;
+    return { output: pixels, partial };
 }
 
 /**
@@ -190,13 +199,16 @@ export function createPdfPageTileRunner(
     }
 
     function createSession(): IPdfPageTileSession {
+        let partial = false;
         const session: IPdfPageTileSession = {
             render(request, signal) {
                 if (active !== session || !tool) {
                     throw new PdfEngineError('invalid-request', 'PDF tile session is closed');
                 }
                 try {
-                    return renderFromTool(tool, request, signal);
+                    const tile = renderFromTool(tool, request, signal);
+                    partial = tile.partial;
+                    return tile.output;
                 } catch (error) {
                     // The cancellation checkpoints are outside WASM. No call
                     // was interrupted and the next tile can reuse the page.
@@ -218,6 +230,9 @@ export function createPdfPageTileRunner(
                 } catch {
                     discard();
                 }
+            },
+            get partial() {
+                return partial;
             },
             get memory() {
                 return active === session && tool ? tool.memory : null;

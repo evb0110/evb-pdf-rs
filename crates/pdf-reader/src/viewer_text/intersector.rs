@@ -283,28 +283,47 @@ impl LinkTextIntersector {
         self.intersectors.is_empty()
     }
 
+    /// The grid cell at a point, with the work of testing its targets paid.
+    fn cell_at(&mut self, x: f64, y: f64) -> Result<Option<usize>, Decline> {
+        if !(self.min_x <= x && x <= self.max_x && self.min_y <= y && y <= self.max_y) {
+            return Ok(None);
+        }
+        let (gx, gy) = grid_coords(
+            x,
+            y,
+            self.min_x,
+            self.min_y,
+            self.inv_x_ratio,
+            self.inv_y_ratio,
+        );
+        let cell = gy * STEPS + gx;
+        self.remaining_work_steps = self
+            .remaining_work_steps
+            .checked_sub(self.grid[cell].len())
+            .ok_or(Decline::BudgetExceeded)?;
+        Ok(Some(cell))
+    }
+
+    /// A drawn glyph without a known character: the links it stands in do not
+    /// have their whole text, and the words around it stay apart.
+    pub(super) fn add_unmapped_glyph(&mut self, x: f64, y: f64) -> Result<(), Decline> {
+        let cell = self.cell_at(x, y)?;
+        for &slot in cell.map_or(&[][..], |cell| &self.grid[cell]) {
+            let single = &mut self.intersectors[usize::from(slot)];
+            if single.intersects(x, y) {
+                single.clipped = true;
+            }
+        }
+        self.add_extra_char(" ");
+        Ok(())
+    }
+
     pub(super) fn add_glyph(&mut self, x: f64, y: f64, glyph: &str) -> Result<(), Decline> {
         let joined = continues_word(self.last_char, glyph.chars().next());
         self.last_char = glyph.chars().next_back();
         self.glyph_count += 1;
-        let cell = if self.min_x <= x && x <= self.max_x && self.min_y <= y && y <= self.max_y {
-            let (gx, gy) = grid_coords(
-                x,
-                y,
-                self.min_x,
-                self.min_y,
-                self.inv_x_ratio,
-                self.inv_y_ratio,
-            );
-            &self.grid[gy * STEPS + gx][..]
-        } else {
-            &[]
-        };
-        self.remaining_work_steps = self
-            .remaining_work_steps
-            .checked_sub(cell.len())
-            .ok_or(Decline::BudgetExceeded)?;
-        for &slot in cell {
+        let cell = self.cell_at(x, y)?;
+        for &slot in cell.map_or(&[][..], |cell| &self.grid[cell]) {
             let single = &mut self.intersectors[usize::from(slot)];
             if single.overflowed || !single.intersects(x, y) {
                 continue;
@@ -334,7 +353,9 @@ impl LinkTextIntersector {
 
     pub(super) fn add_extra_char(&mut self, ch: &str) {
         self.last_char = None;
-        if !self.previous_hits.is_empty()
+        // One gap between words may be seen as a space, an omitted glyph and a
+        // distance.
+        if !(self.previous_hits.is_empty() || ch == " " && self.separator.ends_with(' '))
             && self.separator.len() + ch.len() <= MAX_EXTRA_CHARS_BYTES
         {
             self.separator.push_str(ch);

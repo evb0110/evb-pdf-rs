@@ -28,8 +28,9 @@ pub(crate) static FAST_JBIG2_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
 
 use super::ccitt_fast::try_decode_group4_packed;
 use super::jbig2_fast::try_decode_jbig2_generic_packed;
+use crate::codec_cut::FaxRows;
 use fearless_simd::{u16x8, u32x4, u8x16, Bytes, Level, Simd, SimdBase};
-use hayro_ccitt::{DecodeSettings, Decoder, EncodingMode};
+use hayro_ccitt::{DecodeSettings, EncodingMode};
 use hayro_interpret::hayro_syntax::object::dict::keys::{
     BITS_PER_COMPONENT, BLACK_IS_1, BPC, COLORSPACE, COLUMNS, CS, D, DECODE, DECODE_PARMS, DP,
     ENCODED_BYTE_ALIGN, END_OF_BLOCK, END_OF_LINE, JBIG2_GLOBALS, K, MASK, PREDICTOR, ROWS, SMASK,
@@ -412,7 +413,7 @@ fn try_decode_ccitt_bilevel_packed(
         decoded_rows: u32,
     }
 
-    impl Decoder for BitPackDecoder {
+    impl BitPackDecoder {
         fn push_row(&mut self, changes: &[u32]) {
             let start = self.decoded_rows as usize * self.stride;
             let end = start + self.stride;
@@ -460,7 +461,8 @@ fn try_decode_ccitt_bilevel_packed(
         last_byte_mask: 0xFFu8 << ((8 - columns % 8) % 8),
         decoded_rows: 0,
     };
-    let result = hayro_ccitt::decode(&raw, &mut decoder, &settings);
+    let mut rows_of = FaxRows(&mut |changes| decoder.push_row(changes));
+    let result = hayro_ccitt::decode(&raw, &mut rows_of, &settings);
     if result.is_err() || decoder.decoded_rows != rows {
         return None;
     }
@@ -3458,7 +3460,7 @@ mod tests {
             last_byte_mask: u8,
             decoded_rows: u32,
         }
-        impl Decoder for RefPack {
+        impl hayro_ccitt::Decoder for RefPack {
             fn push_row(&mut self, changes: &[u32]) {
                 let start = self.decoded_rows as usize * self.stride;
                 let end = start + self.stride;
@@ -4268,11 +4270,17 @@ mod tests {
         };
 
         fn render_both(pdf_bytes: Vec<u8>, w: u32, h: u32) {
+            assert!(!compare(pdf_bytes, w, h), "a whole picture");
+        }
+
+        /// Whether the picture lacks a part of its data.
+        fn compare(pdf_bytes: Vec<u8>, w: u32, h: u32) -> bool {
             let matrix = [1.0, 0.0, 0.0, -1.0, 0.0, f64::from(h)];
             let mut slice = SinglePageSlice::open(pdf_bytes.clone()).unwrap();
-            let got = slice
+            let (got, partial) = slice
                 .render_tile(w, h, TileBackground::OpaqueWhite, matrix)
-                .unwrap();
+                .unwrap()
+                .shown();
 
             let pdf = Pdf::new(std::sync::Arc::new(pdf_bytes)).unwrap();
             let cache = hayro::RenderCache::new();
@@ -4314,6 +4322,7 @@ mod tests {
             );
             let expected = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
             assert_eq!(got, expected);
+            partial
         }
 
         fn build_image_pdf(w: u32, h: u32, extra_dict: &str, stream: &[u8]) -> Vec<u8> {
@@ -4419,7 +4428,7 @@ mod tests {
         let mut g4_with_eol = vec![0x00u8, 0x10]; // 12-bit EOL (000000000001) + 4 pad bits -> triggers fallback
         g4_with_eol.extend_from_slice(&g4_stencil);
         let before_eol_fb = FAST_CCITT_FALLBACKS.load(Ordering::Relaxed);
-        render_both(
+        let partial = compare(
             build_image_pdf(
                 w,
                 h,
@@ -4431,6 +4440,7 @@ mod tests {
             47,
             13,
         );
+        assert!(partial, "no row follows the stray line code");
         assert!(FAST_CCITT_FALLBACKS.load(Ordering::Relaxed) > before_eol_fb);
 
         // 4. Multi-tile large packed bilevel scan (> 512x512 output) exercises both
@@ -4526,6 +4536,7 @@ mod tests {
                     let m = [1.0, 0.0, 0.0, -1.0, -(x0 as f64), 450.0 - y0 as f64];
                     let got = slice
                         .render_tile(tw, th, TileBackground::OpaqueWhite, m)
+                        .and_then(crate::Rendered::complete)
                         .unwrap();
                     let mut ctx = RenderContext::new_with(
                         tw as u16,

@@ -48,18 +48,8 @@ pub(in crate::render) fn render(
         }
 
         let mut scanlines = decoder.scanline_output();
-        scanlines.start().map_err(jpeg::decode_error)?;
         return resample(global, image, layout, size, region, |y, row, _| {
-            while scanlines.output_scanline() < y {
-                bands.budget.check()?;
-                let skip = y - scanlines.output_scanline();
-                if !matches!(
-                    scanlines.skip_scanlines(skip).map_err(jpeg::decode_error)?,
-                    ScanlineReadStatus::RowsProcessed { rows: 1.. }
-                ) {
-                    return Err(jpeg::decode_error("Missing JPEG rows"));
-                }
-            }
+            jpeg::skip_to(&mut scanlines, y, &bands.budget)?;
             match scanlines
                 .read_scanlines(row, row.len())
                 .map_err(jpeg::decode_error)?
@@ -82,7 +72,7 @@ pub(in crate::render) fn render(
             bands.budget.check()?;
             input.read_row(layout, row)?;
             if let Some(alpha) = &mut opacity {
-                alpha.read(mask)?;
+                alpha.read_known(mask)?;
             }
             next += 1;
         }
@@ -146,7 +136,15 @@ fn resample(
         let cols = (right - left) as u32;
         let channels = layout.samples.channels();
         let cropped = || &samples[left * channels..right * channels];
+        let calibrated = layout.managed && {
+            converted.resize(cols as usize * 3, 0);
+            // Without a usable profile the JPEG's own colours stand.
+            image
+                .convert_samples_to_rgb(cropped(), &mut converted)
+                .is_some()
+        };
         let pixels = match layout.samples {
+            _ if calibrated => ImagePlanes::Rgb(&converted),
             Samples::Rgb if layout.alpha => ImagePlanes::RgbAlpha(cropped(), &mask[left..right]),
             Samples::Rgb => ImagePlanes::Rgb(cropped()),
             Samples::Gray8 if layout.alpha => ImagePlanes::LumaAlpha(cropped(), &mask[left..right]),

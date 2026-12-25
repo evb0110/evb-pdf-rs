@@ -37,7 +37,7 @@ pub(crate) use fonts::SharedTextFontCache;
 use interpreter::{extract_text, ExtractionContext};
 use intersector::LinkTextIntersector;
 pub use intersector::{LinkTextTarget, MAX_LINK_TARGETS};
-use pdf_helpers::{parse_content_strict, read_and_decode_stream, resolve_object, LoadedResources};
+use pdf_helpers::{parse_content, read_and_decode_stream, resolve_object, LoadedResources};
 
 /// Maximum serialized JSON payload emitted by [`read_page_text`] (1 MiB).
 pub const MAX_OUTPUT_JSON_BYTES: usize = 1024 * 1024;
@@ -115,11 +115,32 @@ pub struct TextOptions {
     /// When `true`, reliably measurable glyphs without a Unicode mapping are
     /// omitted instead of declining the whole page, while setting
     /// `hasUnmappedText: true` on the returned `PdfTextContent`.
+    ///
+    /// The page is then read for showing it: damaged content streams give the
+    /// text around the damage, as in other viewers, with `hasUnmappedText`
+    /// where text may be missing. Callers that must know the whole page, such
+    /// as the check of written text boxes, leave it `false`.
     pub omit_unmapped_text: bool,
+    /// When `true`, adds `unmappedGlyphs`, how many glyphs were omitted, so
+    /// that OCR can tell a page with a few unreadable characters from one
+    /// whose text is mostly unreadable. Off by default: the answer for showing
+    /// a page has a fixed set of fields.
+    ///
+    /// A damaged operator loses an amount of text that nobody knows. Then
+    /// `hasUncountedText: true` is added, and the number is only the least that
+    /// is missing, also where it is 0.
+    pub count_unmapped_glyphs: bool,
     /// When `true`, attaches compact per-font `charWidths` (in 1/1000 em) on
     /// `styles` and per-item `spaceWidth` (in PDF units) on `items` so the DOM
     /// text layer can align every character with rendered PDF glyphs.
     pub include_char_metrics: bool,
+}
+
+impl TextOptions {
+    /// Whether a damaged page gives its readable text instead of none.
+    fn keeps_readable_text(&self) -> bool {
+        self.omit_unmapped_text
+    }
 }
 
 /// Hard execution ceilings for one page extraction.
@@ -215,6 +236,10 @@ struct PdfTextContent {
     has_unsupported_actual_text: bool,
     #[serde(skip_serializing_if = "is_false")]
     has_unmapped_text: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unmapped_glyphs: Option<usize>,
+    #[serde(skip_serializing_if = "is_false")]
+    has_uncounted_text: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -289,9 +314,10 @@ pub fn read_page_text<S: ByteSource>(
 /// `page_id` by reusing the page text interpreter with `TextBox::View`
 /// (`CropBox ∩ MediaBox`) clipping and no annotation appearance evaluation.
 ///
-/// Returns `Ok(None)` when the page's text/fonts are unsupported, malformed,
-/// incomplete, or over budget so callers can preserve non-fatal annotation
-/// extraction with no captions.
+/// Text that cannot be read costs only its own link the whole caption: the
+/// caption keeps the readable part and is marked `clipped`. Returns `None` when
+/// the page cannot be read at all or is over budget, so callers can preserve
+/// non-fatal annotation extraction with no captions.
 pub fn extract_link_captions<S: ByteSource>(
     pdf: &SourcePdf<S>,
     page_id: ObjectId,
@@ -310,7 +336,8 @@ pub fn extract_link_captions<S: ByteSource>(
         text_box: TextBox::View,
         apply_actual_text: false,
         include_annotation_text: false,
-        omit_unmapped_text: false,
+        omit_unmapped_text: true,
+        count_unmapped_glyphs: false,
         include_char_metrics: false,
     };
     extract_page_content_inner(
@@ -416,12 +443,17 @@ fn extract_page_content_inner<S: ByteSource>(
             lang,
             has_unsupported_actual_text: false,
             has_unmapped_text: false,
+            unmapped_glyphs: options.count_unmapped_glyphs.then_some(0),
+            has_uncounted_text: false,
         });
     }
 
     let (mut bytes, mut alternate) = page_content_parts(parts);
-    let mut primary = parse_content_strict(&mut bytes)?;
-    let mut alternate = alternate.as_mut().map(parse_content_strict).transpose()?;
+    let mut primary = parse_content(&mut bytes, options)?;
+    let mut alternate = alternate
+        .as_mut()
+        .map(|bytes| parse_content(bytes, options))
+        .transpose()?;
     // Compare both readings of ambiguous boundaries in lockstep, including
     // EOF. No text is returned until the entire logical page has succeeded.
     let operations = std::iter::from_fn(move || {

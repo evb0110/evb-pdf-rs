@@ -594,6 +594,8 @@ export const PDF_PAGE_IMAGE_RESULT_SCHEMA = v.strictObject({
                 value.byteLength % 4 === 0,
         ),
     ),
+    // The page has a picture whose data ends early. Its last rows are blank.
+    partial: v.exactOptional(v.literal(true)),
 });
 
 export type TPdfPageImageResult = v.InferOutput<typeof PDF_PAGE_IMAGE_RESULT_SCHEMA>;

@@ -4912,6 +4912,42 @@ mod tests {
     }
 
     #[test]
+    fn a_signature_behind_another_objects_offset_is_refused_not_read_as_null() {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = BTreeMap::new();
+        for (number, body) in [
+            (
+                1,
+                "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] /SigFlags 3 >> >>",
+            ),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            (3, "<< /Type /Page /Parent 2 0 R /Annots [5 0 R] >>"),
+            (4, "<< /Producer (x) >>"),
+            (
+                5,
+                "<< /FT /Sig /T (S) /Type /Annot /Subtype /Widget /V 6 0 R >>",
+            ),
+            (6, "<< /Type /Sig /ByteRange [0 1 2 3] /Contents <00> >>"),
+        ] {
+            offsets.insert(number, pdf.len());
+            pdf.extend_from_slice(format!("{number} 0 obj\n{body}\nendobj\n").as_bytes());
+        }
+        let sound = finish_with_xref_stream(pdf.clone(), &offsets, &[]);
+        SourcePdf::open(&sound[..], sound.len() as u64).unwrap();
+        // The index alone reads the same whether object 6 is lost or, as here,
+        // still in the file. As null, a signed document would look unsigned.
+        offsets.insert(6, offsets[&4]);
+        let misplaced = finish_with_xref_stream(pdf, &offsets, &[]);
+        let error = SourcePdf::open(&misplaced[..], misplaced.len() as u64)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.downcast_ref::<NativeError>().unwrap().code,
+            NativeErrorCode::CorruptXref
+        );
+    }
+
+    #[test]
     fn append_inspection_keeps_compressed_pages_and_visits_their_siblings() {
         let page = "<< /Type /Page /Parent 2 0 R /Resources 20 0 R >> ";
         let pdf = page_with_object_stream(

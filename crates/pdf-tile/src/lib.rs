@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 mod bands;
+mod codec_cut;
 mod drawing;
 mod render;
 mod validate;
@@ -14,6 +15,7 @@ mod view;
 mod wasm;
 
 pub use bands::ImageBudget;
+pub use codec_cut::CodecData;
 use std::fmt;
 use std::sync::{Arc, MutexGuard};
 pub use view::ViewRect;
@@ -31,7 +33,7 @@ use vello_cpu::{
 use crate::render::{
     render_tile_into, RenderCache, RenderSettings as HayroRenderSettings, TileRenderOutput,
 };
-use crate::validate::{invalid_request, too_large};
+use crate::validate::{damaged, invalid_request, too_large};
 
 /// Binary request magic (`EVPT`).
 pub const REQUEST_MAGIC: &[u8; 4] = b"EVPT";
@@ -139,6 +141,46 @@ fn cores() -> usize {
         return 1;
     }
     std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+}
+
+/// The straight RGBA8 pixels of a page or a part of it.
+///
+/// The rows that a damaged picture still has are worth looking at. A file
+/// must not get them as if they were the whole picture.
+#[must_use]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rendered {
+    Complete(Vec<u8>),
+    /// The page draws a picture whose data ends early, or lacks one that cannot
+    /// be read. What is lost is blank.
+    Partial(Vec<u8>),
+}
+
+impl Rendered {
+    fn new(pixels: Vec<u8>, partial: bool) -> Self {
+        if partial {
+            Self::Partial(pixels)
+        } else {
+            Self::Complete(pixels)
+        }
+    }
+
+    /// For everything that is stored, exported or analyzed.
+    pub fn complete(self) -> Result<Vec<u8>, NativeError> {
+        match self {
+            Self::Complete(pixels) => Ok(pixels),
+            Self::Partial(_) => Err(damaged("A picture on the page lacks a part of its data")),
+        }
+    }
+
+    /// For a screen, which must also tell the reader that rows are missing.
+    #[must_use]
+    pub fn shown(self) -> (Vec<u8>, bool) {
+        match self {
+            Self::Complete(pixels) => (pixels, false),
+            Self::Partial(pixels) => (pixels, true),
+        }
+    }
 }
 
 /// Reusable `vello_cpu` rasterizer scratch state shared across slices within
@@ -278,7 +320,7 @@ impl SinglePageSlice {
         height: u32,
         background: TileBackground,
         pdf_to_target: [f64; 6],
-    ) -> Result<Vec<u8>, NativeError> {
+    ) -> Result<Rendered, NativeError> {
         let mut scratch = std::mem::take(&mut self.scratch);
         let result =
             self.render_tile_with_scratch(&mut scratch, width, height, background, pdf_to_target);
@@ -297,8 +339,31 @@ impl SinglePageSlice {
         height: u32,
         background: TileBackground,
         pdf_to_target: [f64; 6],
+    ) -> Result<Rendered, NativeError> {
+        let drew_partial =
+            |page: &Self| (page.pdf).with_dependent(|_, cache| cache.bands.take_drew_partial());
+        drew_partial(self);
+        let pixels = self.render_pixels(scratch, width, height, background, pdf_to_target)?;
+        Ok(Rendered::new(pixels, drew_partial(self)))
+    }
+
+    fn render_pixels(
+        &mut self,
+        scratch: &mut RenderScratch,
+        width: u32,
+        height: u32,
+        background: TileBackground,
+        pdf_to_target: [f64; 6],
     ) -> Result<Vec<u8>, NativeError> {
-        match self.render_at_once(scratch, width, height, background, pdf_to_target)? {
+        let blends = |page: &Self| page.pdf.with_dependent(|_, cache| cache.blends.get());
+        let blended = blends(self);
+        let mut pixels = self.render_at_once(scratch, width, height, background, pdf_to_target)?;
+        if pixels.is_none() && !blended && blends(self) {
+            // The first blend came after an early part was painted. Now that it
+            // is known, the scenes stay whole, and the tile may well fit.
+            pixels = self.render_at_once(scratch, width, height, background, pdf_to_target)?;
+        }
+        match pixels {
             Some(pixels) => Ok(pixels),
             None => self.render_halves(scratch, width, height, background, pdf_to_target),
         }
@@ -319,23 +384,15 @@ impl SinglePageSlice {
         let mut matrix = pdf_to_target;
         if width <= height {
             let top = height / 2;
-            let mut pixels =
-                self.render_tile_with_scratch(scratch, width, top, background, matrix)?;
+            let mut pixels = self.render_pixels(scratch, width, top, background, matrix)?;
             matrix[5] -= f64::from(top);
-            pixels.extend(self.render_tile_with_scratch(
-                scratch,
-                width,
-                height - top,
-                background,
-                matrix,
-            )?);
+            pixels.extend(self.render_pixels(scratch, width, height - top, background, matrix)?);
             return Ok(pixels);
         }
         let left = width / 2;
-        let first = self.render_tile_with_scratch(scratch, left, height, background, matrix)?;
+        let first = self.render_pixels(scratch, left, height, background, matrix)?;
         matrix[4] -= f64::from(left);
-        let second =
-            self.render_tile_with_scratch(scratch, width - left, height, background, matrix)?;
+        let second = self.render_pixels(scratch, width - left, height, background, matrix)?;
         let mut pixels = Vec::with_capacity(first.len() + second.len());
         for (first, second) in first
             .chunks_exact(left as usize * 4)
@@ -372,6 +429,9 @@ impl SinglePageSlice {
 
         let interp_settings = InterpreterSettings {
             render_content: RenderContent::PAGE,
+            warning_sink: self
+                .pdf
+                .with_dependent(|_, cache| cache.bands.warning_sink()),
             ..InterpreterSettings::default()
         };
         let render_settings = HayroRenderSettings {
@@ -402,7 +462,10 @@ impl SinglePageSlice {
             .inspect_err(|_| scratch.ctx = None)?;
         let pixels = match output {
             TileRenderOutput::Direct(rgba) => rgba,
-            TileRenderOutput::Vello { complete } => {
+            TileRenderOutput::Vello {
+                complete,
+                mut painted,
+            } => {
                 if !complete {
                     scratch.ctx = None;
                     return Ok(None);
@@ -411,18 +474,13 @@ impl SinglePageSlice {
                     .ctx
                     .as_mut()
                     .expect("vello context initialized for vello output");
-                ctx.flush();
-
-                let mut pixmap = Pixmap::new(w, h);
-                ctx.render_with(
-                    &mut pixmap,
-                    &mut scratch.resources,
-                    rasterizer_settings(background),
-                );
+                // Free the large buffers of a tile that took several scenes.
+                let keep = self.reuse_context && painted.is_none();
+                let pixmap = paint(ctx, &mut painted, background, &mut scratch.resources);
 
                 // A retained rasterizer can pin a large decoded image across tiles.
                 // Keep the parsed page and font caches in either case.
-                if !self.reuse_context {
+                if !keep {
                     scratch.ctx = None;
                 }
 
@@ -430,7 +488,7 @@ impl SinglePageSlice {
                     TileBackground::Transparent => ImageAlphaType::Alpha,
                     TileBackground::OpaqueWhite => ImageAlphaType::AlphaPremultiplied,
                 };
-                pixmap.take_rgba8(alpha_type)
+                std::mem::replace(pixmap, Pixmap::new(1, 1)).take_rgba8(alpha_type)
             }
         };
 
@@ -496,6 +554,7 @@ impl SinglePageSlice {
 pub struct TileSession {
     slice: Option<SinglePageSlice>,
     scratch: Option<RenderScratch>,
+    drew_partial: bool,
 }
 
 impl TileSession {
@@ -504,6 +563,7 @@ impl TileSession {
         Self {
             slice: None,
             scratch: None,
+            drew_partial: false,
         }
     }
 
@@ -511,6 +571,12 @@ impl TileSession {
     pub fn close(&mut self) {
         self.slice = None;
         self.scratch = None;
+    }
+
+    /// Whether the last request drew a picture whose data ends early. Its last
+    /// rows are blank in the tile, see [`Rendered::Partial`].
+    pub const fn drew_partial(&self) -> bool {
+        self.drew_partial
     }
 
     /// Whether a single-page slice is currently open.
@@ -538,6 +604,7 @@ impl TileSession {
     }
 
     fn handle_operation(&mut self, operation: u32, request: &[u8]) -> Result<Vec<u8>, NativeError> {
+        self.drew_partial = false;
         match operation {
             OP_OPEN => {
                 // Always clear any previously open slice before validating/opening the new one.
@@ -582,7 +649,11 @@ impl TileSession {
                     read_f64_le(request, 64),
                 ];
                 let scratch = self.scratch.get_or_insert_with(RenderScratch::default);
-                slice.render_tile_with_scratch(scratch, width, height, background, matrix)
+                let tile =
+                    slice.render_tile_with_scratch(scratch, width, height, background, matrix)?;
+                let (pixels, partial) = tile.shown();
+                self.drew_partial = partial;
+                Ok(pixels)
             }
             OP_CLOSE => {
                 if request.len() != REQUEST_HEADER_BYTES {
@@ -673,15 +744,30 @@ pub(crate) fn acquire_context(
     slot.as_mut().expect("context initialized")
 }
 
-fn rasterizer_settings(background: TileBackground) -> RasterizerSettings {
-    let clear = match background {
-        TileBackground::Transparent => TRANSPARENT,
-        TileBackground::OpaqueWhite => WHITE,
+/// Paints the scene in `ctx` over what the tile already has, or over the
+/// background.
+fn paint<'a>(
+    ctx: &mut RenderContext,
+    painted: &'a mut Option<Pixmap>,
+    background: TileBackground,
+    resources: &mut Resources,
+) -> &'a mut Pixmap {
+    let target_init = match (&painted, background) {
+        (Some(_), _) => TargetInit::SrcOver,
+        (None, TileBackground::Transparent) => TargetInit::Clear(TRANSPARENT),
+        (None, TileBackground::OpaqueWhite) => TargetInit::Clear(WHITE),
     };
-    RasterizerSettings {
-        target_init: TargetInit::Clear(clear),
-        ..RasterizerSettings::default()
-    }
+    let pixmap = painted.get_or_insert_with(|| Pixmap::new(ctx.width(), ctx.height()));
+    ctx.flush();
+    ctx.render_with(
+        &mut *pixmap,
+        resources,
+        RasterizerSettings {
+            target_init,
+            ..RasterizerSettings::default()
+        },
+    );
+    pixmap
 }
 
 #[cfg(test)]

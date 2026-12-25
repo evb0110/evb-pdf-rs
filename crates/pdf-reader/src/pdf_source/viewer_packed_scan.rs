@@ -9,9 +9,11 @@ use crate::content_parse::collect_direct_image_names;
 use crate::pdf_source::ByteSource;
 use crate::types::{domain_error, PdfObjectSource, Result};
 use evb_pdf_wasm_support::NativeErrorCode;
+use lopdf::filters::png::{decode_row, FilterType};
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use zlib_rs::{Inflate, InflateFlush, Status};
 
 const MAX_DIRECT_IMAGE_PIXELS: u64 = 64_000_000;
 const MAX_PACKED_SCAN_PIXELS: u64 = 120_000_000;
@@ -20,6 +22,8 @@ const MAX_PACKED_SCAN_PIXELS: u64 = 120_000_000;
 // number of codec pixels.
 const MAX_DESKTOP_PACKED_BYTES: u64 = 64 << 20;
 const MAX_DESKTOP_PACKED_PIXELS: u64 = 512_000_000;
+/// The tile renderer streams a direct DeviceGray Flate scan up to this size.
+const MAX_STREAMED_PIXELS: u64 = 160_000_000;
 const TILE_SIZE: u32 = 1024; // Divisible by 32 for word-aligned JBIG2 rows.
 const MAX_PACKED_TILES: usize = 2_048;
 const MAX_JBIG2_GLOBALS_BYTES: usize = 16 * 1024 * 1024;
@@ -31,6 +35,7 @@ const MAX_DESKTOP_JBIG2_DECODE_MEMORY_BYTES: usize = 160 * 1024 * 1024;
 enum ScanCodec {
     Ccitt,
     Jbig2,
+    Flate,
 }
 
 struct CandidateScan {
@@ -104,9 +109,13 @@ impl<'a> FormTileBuilder<'a> {
         self.band.resize(offset + stride, 0);
         fill(&mut self.band[offset..]);
         self.rows += 1;
-        if !self.rows.is_multiple_of(TILE_SIZE) && self.rows < self.scan.height {
-            return;
+        if self.rows.is_multiple_of(TILE_SIZE) || self.rows == self.scan.height {
+            self.flush();
         }
+    }
+
+    fn flush(&mut self) {
+        let stride = self.scan.width.div_ceil(8) as usize;
         let height = (self.band.len() / stride) as u32;
         for x in (0..self.scan.width).step_by(TILE_SIZE as usize) {
             let width = (self.scan.width - x).min(TILE_SIZE);
@@ -157,7 +166,11 @@ impl<'a> FormTileBuilder<'a> {
 
     fn finish(self, doc: &mut Document, streams: &mut HashMap<ObjectId, (u64, u64)>) {
         let mut xobjects = Dictionary::new();
-        for (name, image) in self.xobjects {
+        for (name, mut image) in self.xobjects {
+            // The renderer only sees the rows that are there.
+            if self.rows < self.scan.height {
+                image.dict.set("EVBPartial", true);
+            }
             xobjects.set(name, doc.add_object(image));
         }
         let mut dict = dictionary! {
@@ -183,10 +196,18 @@ pub(super) fn tile_oversized_bilevel_scan<S: ByteSource>(
     output_streams: &mut HashMap<ObjectId, (u64, u64)>,
     max_bytes: usize,
     desktop: bool,
+    streams_flate: bool,
 ) -> Result<()> {
     let Some(scan) = find_candidate_scan(doc, page_id, desktop)? else {
         return Ok(());
     };
+    if streams_flate
+        && matches!(scan.codec, ScanCodec::Flate)
+        && matches!(&scan.color_space, Object::Name(_))
+        && u64::from(scan.width) * u64::from(scan.height) <= MAX_STREAMED_PIXELS
+    {
+        return Ok(());
+    }
     let page = doc.get_dictionary(page_id)?;
     let content = match resolved_entry(doc, page, b"Contents") {
         Some(Object::Array(entries)) if entries.len() == 1 => &entries[0],
@@ -211,8 +232,10 @@ pub(super) fn tile_oversized_bilevel_scan<S: ByteSource>(
     let decoded = match scan.codec {
         ScanCodec::Ccitt => decode_ccitt(&raw, &scan, doc, &mut builder),
         ScanCodec::Jbig2 => decode_jbig2(&raw, &scan, source, doc, output_streams, &mut builder)?,
+        ScanCodec::Flate => decode_flate(&raw, &scan, doc, &mut builder)?,
     };
-    if decoded.is_none() || builder.rows != scan.height {
+    let partial = matches!(scan.codec, ScanCodec::Flate);
+    if decoded.is_none() || (builder.rows != scan.height && !partial) {
         return Ok(());
     }
     builder.finish(doc, output_streams);
@@ -357,6 +380,7 @@ fn parse_bilevel_filter(doc: &Document, dict: &Dictionary) -> Option<(ScanCodec,
     let codec_of = |n: &[u8]| match n {
         b"CCITTFaxDecode" | b"CCF" => Some(ScanCodec::Ccitt),
         b"JBIG2Decode" => Some(ScanCodec::Jbig2),
+        b"FlateDecode" => Some(ScanCodec::Flate),
         _ => None,
     };
     let (codec, is_arr) = match resolved_entry(doc, dict, b"Filter")? {
@@ -435,6 +459,69 @@ fn decode_ccitt(
     };
     hayro_ccitt::decode(raw, &mut decoder, &settings).ok()?;
     Some(())
+}
+
+/// Keeps the rows before any damage, like the renderer does for other scans.
+fn decode_flate(
+    raw: &[u8],
+    scan: &CandidateScan,
+    doc: &Document,
+    builder: &mut FormTileBuilder<'_>,
+) -> Result<Option<()>> {
+    let parm = |key: &[u8], default| match scan.parms.get(key) {
+        Ok(_) => du32(doc, &scan.parms, key),
+        Err(_) => Some(default),
+    };
+    let png = match parm(b"Predictor", 1) {
+        Some(1) => false,
+        Some(10..=15) => true,
+        _ => return Ok(None),
+    };
+    if png
+        && (parm(b"Colors", 1) != Some(1)
+            || parm(b"BitsPerComponent", 8) != Some(1)
+            || parm(b"Columns", 1) != Some(scan.width))
+    {
+        return Ok(None);
+    }
+    let mut inflater = Inflate::new(true, 15);
+    let mut line = vec![0; scan.width.div_ceil(8) as usize + usize::from(png)];
+    let mut previous = vec![0; line.len()];
+    while builder.rows < scan.height && inflate_row(&mut inflater, raw, &mut line) {
+        if png {
+            let Ok(filter) = FilterType::try_from(line[0]) else {
+                break;
+            };
+            decode_row(filter, 1, &previous[1..], &mut line[1..]);
+            previous.copy_from_slice(&line);
+        }
+        builder.row(|out| out.copy_from_slice(&line[usize::from(png)..]));
+    }
+    if builder.rows == 0 {
+        return Err(domain_error(
+            NativeErrorCode::DamagedImage,
+            "The Flate picture has no readable rows",
+        ));
+    }
+    if !builder.band.is_empty() {
+        builder.flush();
+    }
+    Ok(Some(()))
+}
+
+fn inflate_row(inflater: &mut Inflate, raw: &[u8], mut row: &mut [u8]) -> bool {
+    while !row.is_empty() {
+        let (read, written) = (inflater.total_in(), inflater.total_out());
+        let input = &raw[read as usize..];
+        let result = inflater.decompress(input, row, InflateFlush::NoFlush);
+        let filled = (inflater.total_out() - written) as usize;
+        row = &mut row[filled..];
+        let stalled = filled == 0 && inflater.total_in() == read;
+        if stalled || !matches!(result, Ok(Status::Ok | Status::BufError)) {
+            return row.is_empty();
+        }
+    }
+    true
 }
 
 fn decode_jbig2<S: ByteSource>(

@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use evb_pdf_tile::{
-    ImageBudget, SinglePageSlice, TileBackground, TileSession, ViewRect, MAX_PDF_BYTES, OP_CLOSE,
-    OP_OPEN, OP_RENDER, REQUEST_MAGIC, REQUEST_VERSION,
+    CodecData, ImageBudget, Rendered, SinglePageSlice, TileBackground, TileSession, ViewRect,
+    MAX_PDF_BYTES, OP_CLOSE, OP_OPEN, OP_RENDER, REQUEST_MAGIC, REQUEST_VERSION,
 };
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 
@@ -1097,6 +1097,7 @@ fn decompression_and_resource_work_caps_reject_bombs_before_decode() {
             TileBackground::OpaqueWhite,
             [0.1, 0.0, 0.0, -0.1, 0.0, 10.0],
         )
+        .and_then(Rendered::complete)
         .unwrap();
     assert_eq!(rgba.len(), 20 * 10 * 4);
     assert!(rgba.chunks_exact(4).all(|p| p[3] == 255));
@@ -1133,6 +1134,7 @@ fn high_resolution_fax_scans_require_a_single_mask_free_grayscale_draw() {
             TileBackground::OpaqueWhite,
             [1., 0., 0., -1., 0., 100.],
         )
+        .and_then(Rendered::complete)
         .unwrap();
     assert_eq!(pixel_at(&rgba, 80, 40, 50), [0, 0, 0, 255]);
     // Only the dictionary paired with the fax filter sets its Columns. A
@@ -1216,6 +1218,7 @@ fn jbig2_checks_bitmap_size_from_the_codec_and_charges_shared_globals() {
             TileBackground::OpaqueWhite,
             [1., 0., 0., -1., 0., 100.],
         )
+        .and_then(Rendered::complete)
         .unwrap();
     assert_eq!(pixel_at(&tile, 100, 50, 50), [0, 0, 0, 255]);
     for result in [
@@ -1235,7 +1238,7 @@ fn scan_page(
     SinglePageSlice::open(scan_pdf(objects, streams, resources))
 }
 
-fn scan_pdf(objects: &[&[u8]], streams: &[&str], resources: &str) -> Vec<u8> {
+fn scan_pdf(objects: &[&[u8]], streams: &[impl AsRef<[u8]>], resources: &str) -> Vec<u8> {
     let mut pdf = MiniPdfBuilder::new();
     for object in objects {
         pdf.add_obj(object);
@@ -1243,7 +1246,7 @@ fn scan_pdf(objects: &[&[u8]], streams: &[&str], resources: &str) -> Vec<u8> {
     let refs: Vec<_> = streams
         .iter()
         .map(|body| {
-            let id = pdf.add_obj(stream_obj("", body.as_bytes()));
+            let id = pdf.add_obj(stream_obj("", body.as_ref()));
             format!("{id} 0 R")
         })
         .collect();
@@ -1353,6 +1356,7 @@ fn desktop_reopens_a_24mp_photo_in_an_appearance_form() {
             TileBackground::OpaqueWhite,
             [1., 0., 0., -1., 0., 100.],
         )
+        .and_then(Rendered::complete)
         .unwrap();
     assert_eq!(pixel_at(&rgba, 100, 50, 50), [0, 0, 0, 255]);
     assert_eq!(pixel_at(&rgba, 100, 50, 10), [255; 4]);
@@ -1372,12 +1376,14 @@ fn desktop_photo_mask_and_cancellation_survive_tile_reuse() {
     )
     .unwrap();
     let render = |slice: &mut SinglePageSlice, x: f64| {
-        slice.render_tile(
-            32,
-            32,
-            TileBackground::Transparent,
-            [60., 0., 0., -60., -x, 3000.],
-        )
+        slice
+            .render_tile(
+                32,
+                32,
+                TileBackground::Transparent,
+                [60., 0., 0., -60., -x, 3000.],
+            )
+            .and_then(Rendered::complete)
     };
     let left = render(&mut slice, 2968.).unwrap();
     assert_eq!(pixel_at(&left, 32, 31, 16), [0, 0, 0, 128]);
@@ -1414,6 +1420,7 @@ fn desktop_photo_uses_full_image_filter_phase_across_tiles_and_zooms() {
                 TileBackground::OpaqueWhite,
                 [zoom, 0., 0., -zoom, dx - zoom * 50., zoom * 50. + 16.],
             )
+            .and_then(Rendered::complete)
             .unwrap()
     };
     let preview = tile(1., 32., 64);
@@ -1452,12 +1459,13 @@ fn desktop_repeated_draw_of_a_cached_picture_counts_against_the_tile_budget() {
             TileBackground::OpaqueWhite,
             [1., 0., 0., -1., 0., 100.],
         )
+        .and_then(Rendered::complete)
         .unwrap_err();
     assert_eq!(error.code, NativeErrorCode::TooLarge);
 }
 
 #[test]
-fn desktop_rejects_wrong_rows_truncated_streams_and_excess_aggregate_work() {
+fn desktop_rejects_excess_aggregate_work_and_cancelled_validation() {
     let open = |plane: &[u8], mask: Option<&[u8]>| {
         let pdf = placed_photo(plane, mask);
         SinglePageSlice::open_with_image_budget(
@@ -1467,19 +1475,9 @@ fn desktop_rejects_wrong_rows_truncated_streams_and_excess_aggregate_work() {
         .unwrap_err()
         .code
     };
-    let mut exact = flate_plane(72_000_000, 0);
+    let exact = flate_plane(72_000_000, 0);
     let alpha = flate_plane(24_000_000, 128);
     assert_eq!(open(&exact, Some(&alpha)), NativeErrorCode::TooLarge);
-    let malformed_mask = placed_photo(&exact, Some(&flate_plane(23_999_999, 128)));
-    assert_eq!(
-        SinglePageSlice::open_with_image_budget(
-            malformed_mask,
-            evb_pdf_tile::ImageBudget::new(96_000_000, || false)
-        )
-        .unwrap_err()
-        .code,
-        NativeErrorCode::TooLarge
-    );
     let checks = std::cell::Cell::new(0);
     assert_eq!(
         SinglePageSlice::open_with_image_budget(
@@ -1493,17 +1491,225 @@ fn desktop_rejects_wrong_rows_truncated_streams_and_excess_aggregate_work() {
         .code,
         NativeErrorCode::Timeout
     );
-    for n in [71_999_999, 72_000_001] {
-        assert_eq!(open(&flate_plane(n, 0), None), NativeErrorCode::TooLarge);
-    }
-    exact.push(0);
-    assert_eq!(open(&exact, None), NativeErrorCode::TooLarge);
-    exact.truncate(exact.len() - 2);
-    assert_eq!(open(&exact, None), NativeErrorCode::TooLarge);
+}
+
+fn partly(tile: Rendered) -> Vec<u8> {
+    let (pixels, partial) = tile.shown();
+    assert!(partial);
+    pixels
+}
+
+/// The damage that scanners and broken transfers leave in a Flate picture of
+/// `rows` rows, with the number of rows that are still good.
+fn damaged_planes(row: usize, rows: usize, value: u8) -> Vec<(&'static str, Vec<u8>, usize)> {
+    let good = flate_plane(row * rows, value);
+    let mut checksum = good.clone();
+    *checksum.last_mut().unwrap() ^= 0x55;
+    // Nine good tenths of the rows, then a reserved block type.
+    let kept = rows / 10 * 9;
+    let mut broken = {
+        use zlib_rs::{Deflate, DeflateFlush};
+        let mut encoder = Deflate::new(1, true, 15);
+        let mut out = vec![0; 4 << 20];
+        let line = vec![value; row];
+        for _ in 0..kept {
+            let at = encoder.total_out() as usize;
+            encoder
+                .compress(&line, &mut out[at..], DeflateFlush::NoFlush)
+                .unwrap();
+        }
+        let at = encoder.total_out() as usize;
+        encoder
+            .compress(&[], &mut out[at..], DeflateFlush::SyncFlush)
+            .unwrap();
+        out.truncate(encoder.total_out() as usize);
+        out
+    };
+    let cut = broken.clone();
+    broken.extend_from_slice(&[0xff; 64]);
+    vec![
+        (
+            "one row and a byte short",
+            flate_plane(row * (rows - 1) - 1, value),
+            rows - 2,
+        ),
+        (
+            "half the rows",
+            flate_plane(row * (rows / 2), value),
+            rows / 2,
+        ),
+        ("a surplus row", flate_plane(row * (rows + 1), value), rows),
+        ("trailing bytes", [&good[..], b"\r\n\0"].concat(), rows),
+        ("no checksum", good[..good.len() - 4].to_vec(), rows),
+        ("a wrong checksum", checksum, rows),
+        ("cut off", cut, kept),
+        ("invalid data", broken, kept),
+    ]
 }
 
 #[test]
-fn large_flate_rgb_scans_require_exact_shape_and_single_direct_draw() {
+fn damaged_flate_scans_draw_their_good_rows_in_every_path() {
+    use evb_pdf_tile::ImageBudget;
+    let desktop = || ImageBudget::new(128 << 20, || false).with_scan_bytes(320 << 20);
+    // Streamed on the desktop, and decoded whole by jobs and other builds.
+    for (w, h, budgets) in [
+        (5000, 6500, vec![desktop()]),
+        (
+            5000,
+            5000,
+            vec![ImageBudget::for_job(), ImageBudget::default()],
+        ),
+    ] {
+        let dict = format!("/Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode");
+        for (name, data, good) in damaged_planes(w * 3, h, 53) {
+            for budget in &budgets {
+                let pdf = direct_scan(&dict, &data, SCAN_DRAW);
+                let mut page = SinglePageSlice::open_with_image_budget(pdf, budget.clone())
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let tile = page
+                    .render_tile(
+                        100,
+                        100,
+                        TileBackground::OpaqueWhite,
+                        [1., 0., 0., -1., 0., 100.],
+                    )
+                    .unwrap();
+                // Nothing that writes a file may take a cut picture for a whole one.
+                let refusal = tile.clone().complete().err().map(|error| error.code);
+                let expected = (good != h).then_some(NativeErrorCode::DamagedImage);
+                assert_eq!(refusal, expected, "{name}");
+                let (rgba, partial) = tile.shown();
+                assert_eq!(partial, good < h, "{name}");
+                // Good rows stay in their place, and what is lost stays blank.
+                let edge = (good * 100 / h) as u32;
+                for y in (0..edge.saturating_sub(1)).chain(edge + 1..100) {
+                    let want = if y < edge {
+                        [53, 53, 53, 255]
+                    } else {
+                        [255; 4]
+                    };
+                    assert_eq!(pixel_at(&rgba, 100, 50, y), want, "{name}: row {y}");
+                }
+            }
+        }
+        let garbage = direct_scan(&dict, &[0x55; 4096], SCAN_DRAW);
+        if w * h * 3 > 96_000_000 {
+            let error = SinglePageSlice::open_with_image_budget(garbage, desktop()).unwrap_err();
+            assert_eq!(error.code, NativeErrorCode::DamagedImage);
+        }
+    }
+}
+
+#[test]
+fn only_a_page_that_draws_a_partial_picture_is_partial() {
+    use evb_pdf_tile::{ImageBudget, ViewRect};
+    let image = |rows: usize| {
+        scan_image(
+            "/Width 100 /Height 100 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+            &flate_plane(100 * rows, 53),
+        )
+    };
+    let form = b"<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /Cut 2 0 R >> >> /Length 26 >>\nstream\n100 0 0 100 0 0 cm /Cut Do\nendstream".to_vec();
+    let (whole, cut) = (image(100), image(90));
+    for (draw, partial) in [
+        ("q 100 0 0 100 0 0 cm /Whole Do Q", false),
+        ("q 100 0 0 100 0 0 cm /Cut Do Q", true),
+        ("/Form Do", true),
+        ("", false),
+    ] {
+        let mut page = SinglePageSlice::open_with_image_budget(
+            scan_pdf(
+                &[&whole, &cut, &form],
+                &[draw],
+                "/XObject << /Whole 1 0 R /Cut 2 0 R /Form 3 0 R >>",
+            ),
+            ImageBudget::for_job(),
+        )
+        .unwrap();
+        let matrix = [2., 0., 0., -2., 0., 200.];
+        let white = TileBackground::OpaqueWhite;
+        // The second round reads the kept pictures.
+        for _ in 0..2 {
+            let tile = page.render_tile(200, 200, white, matrix).unwrap();
+            assert_eq!(tile.shown().1, partial, "{draw}");
+            let mut rows = 0;
+            let result = page.render_rows(200, 200, white, matrix, |part| {
+                rows += part.len() / 800;
+                Ok::<_, evb_pdf_wasm_support::NativeError>(())
+            });
+            assert_eq!(result.is_err(), partial, "{draw}");
+            assert_eq!(rows, if partial { 0 } else { 200 }, "{draw}");
+            // Even the part of a view that has all its rows.
+            for y in [0, 100] {
+                let mut matrix = matrix;
+                matrix[5] -= f64::from(y);
+                let view = ViewRect {
+                    x: 0,
+                    y: -y,
+                    width: 200,
+                    height: 200,
+                };
+                let tile = page
+                    .render_view_tile(200, 100, white, matrix, view)
+                    .unwrap();
+                assert_eq!(tile.shown().1, partial, "{draw}: {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_session_says_when_its_last_tile_lacks_rows() {
+    let page = |rows: usize| {
+        scan_pdf(
+            &[&scan_image(
+                "/Width 100 /Height 100 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+                &flate_plane(100 * rows, 53),
+            )],
+            &["q 100 0 0 100 0 0 cm /Scan Do Q"],
+            "/XObject << /Scan 1 0 R >>",
+        )
+    };
+    let render = encode_render(100, 100, 1, [1., 0., 0., -1., 0., 100.]);
+    let mut session = TileSession::new();
+    for (rows, partial) in [(90, true), (100, false), (90, true)] {
+        session.handle_request(&encode_open(&page(rows))).unwrap();
+        assert!(!session.drew_partial(), "{rows} rows, opened");
+        // The second tile reads the kept picture.
+        for _ in 0..2 {
+            let pixels = session.handle_request(&render).unwrap();
+            assert_eq!(pixels.len(), 100 * 100 * 4);
+            assert_eq!(session.drew_partial(), partial, "{rows} rows");
+        }
+    }
+    session.handle_request(&encode_close()).unwrap();
+    assert!(!session.drew_partial());
+}
+
+#[test]
+fn a_damaged_opacity_plane_keeps_the_rows_that_both_planes_have() {
+    let mask = flate_plane(6000 * 2000, 255);
+    let mut page = SinglePageSlice::open_with_image_budget(
+        placed_photo(&flate_plane(72_000_000, 0), Some(&mask)),
+        evb_pdf_tile::ImageBudget::new(96_000_000, || false),
+    )
+    .unwrap();
+    let rgba = page
+        .render_tile(
+            100,
+            100,
+            TileBackground::OpaqueWhite,
+            [1., 0., 0., -1., 0., 100.],
+        )
+        .map(partly)
+        .unwrap();
+    // The picture covers rows 20 to 80 of the page.
+    assert_eq!(pixel_at(&rgba, 100, 50, 30), [0, 0, 0, 255]);
+    assert_eq!(pixel_at(&rgba, 100, 50, 60), [255; 4]);
+}
+
+#[test]
+fn large_flate_rgb_scans_require_a_known_shape_and_single_direct_draw() {
     use NativeErrorCode::TooLarge;
     use TileBackground::{OpaqueWhite, Transparent};
     const IMG: &str = "/Width 5000 /Height 5000 /ColorSpace /DeviceRGB /BitsPerComponent 8";
@@ -1531,7 +1737,9 @@ fn large_flate_rgb_scans_require_exact_shape_and_single_direct_draw() {
         ("32MP", cap, &cap_32m, OpaqueWhite, [0, 0, 0, 255]),
     ] {
         let mut s = open(d, b, DRAW, "").unwrap_or_else(|e| panic!("{tag}: {e}"));
-        let rgba = s.render_tile(100, 100, bg, [1., 0., 0., -1., 0., 100.]);
+        let rgba = s
+            .render_tile(100, 100, bg, [1., 0., 0., -1., 0., 100.])
+            .and_then(Rendered::complete);
         assert_eq!(pixel_at(&rgba.unwrap(), 100, 50, 50), want, "{tag}");
     }
     // Ordinary <=64 MiB keeps existing behavior (repeated draw, undersized, DefaultRGB).
@@ -1539,17 +1747,14 @@ fn large_flate_rgb_scans_require_exact_shape_and_single_direct_draw() {
     let mid = base.replace("5000 /Color", "4000 /Color");
     open(&mid, &under_64m, "/Scan Do /Scan Do", def_rgb).unwrap();
     open(&base, &z(1024), "/Scan Do /Scan Do", "").unwrap();
-    // Exact shape (>64 MiB), over-32 MP cap, and >u16::MAX image axis.
+    // Over-32 MP cap, and >u16::MAX image axis.
     let over_cap = base.replace("5000 /Height 5000", "8000 /Height 4001");
     let wide = base.replace("5000 /Height 5000", "65536 /Height 400");
-    bad(&png, &plain);
     for (d, n) in [
-        (base.as_str(), 75_000_001),
-        (base.as_str(), 74_999_999),
-        (&png, 75_005_001),
-        (&png, 75_004_999),
         (&over_cap, 8000 * 4001 * 3),
         (&wide, 65_536 * 400 * 3),
+        // Surplus data must not unpack without end.
+        (&base, 100_000_000),
     ] {
         bad(d, &z(n));
     }
@@ -1643,7 +1848,7 @@ fn large_flate_scans_preserve_icc_color_and_charge_overlays_per_draw() {
     const CMYK: &str = "/Width 6000 /Height 4000 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /FlateDecode /Decode [1 0 1 0 1 0 1 0]";
     const PREDICTOR: &str = "/DecodeParms << /Predictor 15 /Colors 4 /Columns 6000 >>";
     let zeros = build_deflate_zero_bomb;
-    let pixels = |objects: &[&[u8]], streams: &[&str], resources: &str| {
+    let render = |objects: &[&[u8]], streams: &[&str], resources: &str| {
         scan_page(objects, streams, resources)
             .unwrap()
             .render_tile(
@@ -1653,6 +1858,9 @@ fn large_flate_scans_preserve_icc_color_and_charge_overlays_per_draw() {
                 [1., 0., 0., -1., 0., 100.],
             )
             .unwrap()
+    };
+    let pixels = |objects: &[&[u8]], streams: &[&str], resources: &str| {
+        render(objects, streams, resources).complete().unwrap()
     };
     let reject = |objects: &[&[u8]], body: &str, resources: &str| {
         assert_eq!(
@@ -1683,8 +1891,12 @@ fn large_flate_scans_preserve_icc_color_and_charge_overlays_per_draw() {
     ] {
         reject(&[&stream_obj(descriptor, &[]), &profiled], DRAW, PROFILED);
     }
+    // A lost last row and a surplus byte leave the rest of the scan as it is.
     for size in [96_003_999, 96_004_001] {
-        reject(&[&profile, &scan_image(&png, &zeros(size))], DRAW, PROFILED);
+        let scan = scan_image(&png, &zeros(size));
+        let (drawn, partial) = render(&[&profile, &scan], &[DRAW], PROFILED).shown();
+        assert_eq!(partial, size < 96_004_000);
+        assert_eq!(drawn[..99 * 400], expected[..99 * 400]);
     }
     let too_tall = scan_image(&CMYK.replace("4000", "4001"), &zeros(6000 * 4001 * 4));
     reject(&[&too_tall], DRAW, SINGLE);
@@ -1791,6 +2003,7 @@ fn oversized_line_drawing_preserves_paint_order_clip_dashes_and_zoom() {
                 TileBackground::OpaqueWhite,
                 [1., 0., 0., -1., 0., 100.],
             )
+            .and_then(Rendered::complete)
             .unwrap();
         assert_eq!(pixel_at(&pixels, 100, 1, 80), [255, 255, 255, 255]);
         assert_eq!(pixel_at(&pixels, 100, 7, 80), [255, 0, 0, 255]);
@@ -1804,6 +2017,7 @@ fn oversized_line_drawing_preserves_paint_order_clip_dashes_and_zoom() {
                 TileBackground::Transparent,
                 [3., 0., 0., -3., -60., 80.],
             )
+            .and_then(Rendered::complete)
             .unwrap();
         assert_eq!(pixel_at(&detail, 50, 10, 20), [255, 0, 0, 255]);
         assert_eq!(pixel_at(&detail, 50, 45, 20), [0, 0, 0, 0]);
@@ -1853,6 +2067,7 @@ fn oversized_drawing_replays_flattened_appearances_and_restores_graphics_state()
             TileBackground::OpaqueWhite,
             [1., 0., 0., -1., 0., 100.],
         )
+        .and_then(Rendered::complete)
         .unwrap();
     assert_eq!(pixel_at(&px, 100, 50, 50), [255, 0, 255, 255]);
     assert_eq!(pixel_at(&px, 100, 30, 50), [255, 0, 0, 255]);
@@ -1892,6 +2107,7 @@ fn oversized_drawing_preserves_dash_dots_rotation_stretch_and_tile_seams() {
     let mut page = SinglePageSlice::open(finish_drawing(b, &format!("[{ids}]"), "")).unwrap();
     let mut render = |w, h, transform| {
         page.render_tile(w, h, TileBackground::Transparent, transform)
+            .and_then(Rendered::complete)
             .unwrap()
     };
     let normal = render(100, 100, [1., 0., 0., -1., 0., 100.]);
@@ -1927,6 +2143,7 @@ fn oversized_drawing_preserves_dash_dots_rotation_stretch_and_tile_seams() {
 fn page_tile(pdf: &[u8], matrix: [f64; 6], height: u32) -> Vec<u8> {
     let mut page = SinglePageSlice::open(pdf.to_vec()).unwrap();
     page.render_tile(256, height, TileBackground::OpaqueWhite, matrix)
+        .and_then(Rendered::complete)
         .unwrap()
 }
 
@@ -1954,8 +2171,12 @@ fn assert_views_match_single_tiles(pdf: Vec<u8>, limit: u8) {
                 };
                 let shared = page
                     .render_view_tile(w, h, background, matrix, view)
+                    .and_then(Rendered::complete)
                     .unwrap();
-                let single = page.render_tile(w, h, background, matrix).unwrap();
+                let single = page
+                    .render_tile(w, h, background, matrix)
+                    .and_then(Rendered::complete)
+                    .unwrap();
                 let worst = shared
                     .iter()
                     .zip(&single)
@@ -1975,8 +2196,12 @@ fn assert_views_match_single_tiles(pdf: Vec<u8>, limit: u8) {
         };
         let shared = page
             .render_view_tile(100, 100, background, matrix, alone)
+            .and_then(Rendered::complete)
             .unwrap();
-        let single = page.render_tile(100, 100, background, matrix).unwrap();
+        let single = page
+            .render_tile(100, 100, background, matrix)
+            .and_then(Rendered::complete)
+            .unwrap();
         assert!(shared
             .iter()
             .zip(&single)
@@ -2016,10 +2241,13 @@ fn assert_views_match_single_tiles(pdf: Vec<u8>, limit: u8) {
         width: 60_000,
         height: 60_000,
     };
-    let tile = page.render_view_tile(64, 64, TileBackground::OpaqueWhite, matrix, huge);
+    let tile = page
+        .render_view_tile(64, 64, TileBackground::OpaqueWhite, matrix, huge)
+        .and_then(Rendered::complete);
     assert_eq!(
         tile.unwrap(),
         page.render_tile(64, 64, TileBackground::OpaqueWhite, matrix)
+            .and_then(Rendered::complete)
             .unwrap()
     );
     assert!(page.reuse_with_image_budget(&ImageBudget::new(0, || true)));
@@ -2029,7 +2257,9 @@ fn assert_views_match_single_tiles(pdf: Vec<u8>, limit: u8) {
         width: 700,
         height: 500,
     };
-    let cancelled = page.render_view_tile(64, 64, TileBackground::OpaqueWhite, matrix, view);
+    let cancelled = page
+        .render_view_tile(64, 64, TileBackground::OpaqueWhite, matrix, view)
+        .and_then(Rendered::complete);
     assert_eq!(cancelled.unwrap_err().code, NativeErrorCode::Timeout);
 }
 
@@ -2107,6 +2337,7 @@ fn a_host_with_memory_opens_pages_of_many_instructions_and_objects() {
                 TileBackground::OpaqueWhite,
                 [1., 0., 0., -1., 0., 100.],
             )
+            .and_then(Rendered::complete)
             .unwrap()
     };
     // Curved fills are not a drawing the reader can compile.
@@ -2157,6 +2388,7 @@ fn a_drawing_with_too_many_layers_for_one_tile_is_drawn_in_halves() {
     let matrix = [20., 0., 0., -20., 0., 2000.];
     let whole = page
         .render_tile(2000, 2000, TileBackground::OpaqueWhite, matrix)
+        .and_then(Rendered::complete)
         .unwrap();
     for (left, top) in [(0, 0), (900, 900), (1744, 1744)] {
         let mut matrix = matrix;
@@ -2164,6 +2396,7 @@ fn a_drawing_with_too_many_layers_for_one_tile_is_drawn_in_halves() {
         matrix[5] -= f64::from(top);
         let part = page
             .render_tile(256, 256, TileBackground::OpaqueWhite, matrix)
+            .and_then(Rendered::complete)
             .unwrap();
         for (y, row) in part.chunks_exact(256 * 4).enumerate() {
             let start = ((top as usize + y) * 2000 + left as usize) * 4;
@@ -2174,6 +2407,7 @@ fn a_drawing_with_too_many_layers_for_one_tile_is_drawn_in_halves() {
     let error = SinglePageSlice::open(layered_drawing(2000))
         .unwrap()
         .render_tile(2000, 2000, TileBackground::OpaqueWhite, matrix)
+        .and_then(Rendered::complete)
         .unwrap_err();
     assert_eq!(error.code, NativeErrorCode::TooLarge);
 }
@@ -2293,6 +2527,7 @@ fn desktop_direct_scans_decode_oversized_pages_in_rows() {
         let matrix = [w as f64 / 100., 0., 0., -(h as f64) / 100., -256., 32.];
         let rgba = slice
             .render_tile(128, 32, TileBackground::OpaqueWhite, matrix)
+            .and_then(Rendered::complete)
             .unwrap();
         assert_eq!(&rgba[..3], &expected, "{dict}");
         if bits == 1 {
@@ -2302,7 +2537,7 @@ fn desktop_direct_scans_decode_oversized_pages_in_rows() {
 }
 
 #[test]
-fn desktop_direct_scans_check_dimensions_end_of_stream_and_each_draw() {
+fn desktop_direct_scans_check_dimensions_and_each_draw() {
     use evb_pdf_tile::ImageBudget;
     const DICT: &str =
         "/Width 5000 /Height 6500 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode";
@@ -2319,7 +2554,7 @@ fn desktop_direct_scans_check_dimensions_end_of_stream_and_each_draw() {
             NativeErrorCode::TooLarge
         );
     };
-    let mut good = flate_plane(LEN, 0);
+    let good = flate_plane(LEN, 0);
     open(DICT, &good, SCAN_DRAW, LEN).unwrap();
     bad(DICT, &good, SCAN_DRAW, LEN - 1);
     bad(DICT, &good, "/Scan Do /Scan Do", 2 * LEN);
@@ -2332,17 +2567,10 @@ fn desktop_direct_scans_check_dimensions_end_of_stream_and_each_draw() {
     ] {
         bad(&format!("{DICT} {extra}"), &good, SCAN_DRAW, LEN);
     }
-    for n in [LEN - 1, LEN + 1] {
-        bad(DICT, &flate_plane(n, 0), SCAN_DRAW, LEN);
-    }
-    good.push(0);
-    bad(DICT, &good, SCAN_DRAW, LEN);
-    good.truncate(good.len() - 2);
-    bad(DICT, &good, SCAN_DRAW, LEN);
 }
 
 #[test]
-fn desktop_direct_scans_preserve_png_history_and_reject_bad_predictors() {
+fn desktop_direct_scans_preserve_png_history_and_stop_at_a_bad_predictor() {
     use evb_pdf_tile::ImageBudget;
     const ROW: usize = 4000 * 3 + 1;
     const LEN: usize = ROW * 8050;
@@ -2372,6 +2600,7 @@ fn desktop_direct_scans_preserve_png_history_and_reject_bad_predictors() {
             TileBackground::OpaqueWhite,
             [40., 0., 0., -80.5, -128., 32.],
         )
+        .and_then(Rendered::complete)
         .unwrap();
     for y in 0..32 {
         let expected = (96 + 8050 - 32 + y) as u8;
@@ -2380,12 +2609,22 @@ fn desktop_direct_scans_preserve_png_history_and_reject_bad_predictors() {
             [expected, expected, expected, 255]
         );
     }
-    let invalid = SinglePageSlice::open_with_image_budget(
+    let mut damaged = SinglePageSlice::open_with_image_budget(
         direct_scan(dict, &png(5), SCAN_DRAW),
         ImageBudget::new(128 << 20, || false).with_scan_bytes(LEN),
     )
-    .unwrap_err();
-    assert_eq!(invalid.code, NativeErrorCode::TooLarge);
+    .unwrap();
+    let last_rows = damaged
+        .render_tile(
+            32,
+            32,
+            TileBackground::OpaqueWhite,
+            [40., 0., 0., -80.5, -128., 32.],
+        )
+        .map(partly)
+        .unwrap();
+    assert_eq!(last_rows[..31 * 32 * 4], rgba[..31 * 32 * 4]);
+    assert_eq!(pixel_at(&last_rows, 32, 4, 31), [255; 4]);
 }
 
 #[test]
@@ -2423,18 +2662,16 @@ fn desktop_scan_reads_only_the_bound_range_and_reuses_it_across_tiles() {
                 TileBackground::OpaqueWhite,
                 [50., 0., 0., -65., x, 32.],
             )
+            .and_then(Rendered::complete)
             .unwrap();
         assert!(rgba.chunks_exact(4).all(|p| p == [53, 53, 53, 255]));
     }
     assert_eq!(reads.get(), data.len().div_ceil(64 * 1024) * 3);
     assert_eq!(
         open(source(2, data.len())).unwrap_err().code,
-        NativeErrorCode::TooLarge
+        NativeErrorCode::DamagedImage
     );
-    assert_eq!(
-        open(source(1, data.len() - 1)).unwrap_err().code,
-        NativeErrorCode::TooLarge
-    );
+    open(source(1, data.len() - 1)).unwrap();
     let fail = limit().with_file_scan(1, data.len(), |_, _| {
         Err(std::io::ErrorKind::UnexpectedEof.into())
     });
@@ -2448,6 +2685,7 @@ fn desktop_scan_reads_only_the_bound_range_and_reuses_it_across_tiles() {
             TileBackground::OpaqueWhite,
             [50., 0., 0., -65., 0., 32.]
         )
+        .and_then(Rendered::complete)
         .unwrap_err()
         .code,
         NativeErrorCode::Timeout
@@ -2542,6 +2780,7 @@ fn desktop_scan_predictors_use_the_same_samples_for_every_filter() {
                 TileBackground::OpaqueWhite,
                 [0.7, 0., 0., -0.72, -9., 47.],
             )
+            .and_then(Rendered::complete)
             .unwrap();
         if let Some(expected) = &reference {
             assert_eq!(&pixels, expected);
@@ -2561,9 +2800,379 @@ fn desktop_scan_predictors_use_the_same_samples_for_every_filter() {
                     TileBackground::OpaqueWhite,
                     [0.7, 0., 0., -0.72, -9., 47.],
                 )
+                .and_then(Rendered::complete)
                 .unwrap();
             assert_eq!(pixels, control);
             reference = Some(pixels);
         }
+    }
+}
+
+/// Synthetic pictures: file name, side in pixels, dictionary, and the length
+/// of an end marker that a writer may leave out.
+const CODECS: &[(&str, u32, &str, usize)] = &[
+    (
+        "g4.fax",
+        256,
+        "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 256 >>",
+        0,
+    ),
+    (
+        "g3-1d.fax",
+        256,
+        "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K 0 /Columns 256 >>",
+        0,
+    ),
+    (
+        "g3-2d.fax",
+        256,
+        "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K 4 /Columns 256 >>",
+        0,
+    ),
+    (
+        "generic.jb2",
+        256,
+        "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+        0,
+    ),
+    (
+        "symbols.jb2",
+        256,
+        "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 1 0 R >>",
+        0,
+    ),
+    (
+        "base.jpg",
+        128,
+        "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+        2,
+    ),
+    (
+        "prog.jpg",
+        128,
+        "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+        // Without it nobody can tell that all scans are there.
+        0,
+    ),
+    ("one.jp2", 128, "/Filter /JPXDecode", 2),
+    ("tiles.j2k", 128, "/Filter /JPXDecode", 2),
+];
+
+fn codec_data(name: &str) -> Vec<u8> {
+    read_fixture(&format!("crates/pdf-tile/tests/fixtures/codecs/{name}"))
+}
+
+/// Whether a job may write the page. Every way to draw it must agree.
+fn job_accepts(pdf: Vec<u8>) -> bool {
+    let mut page =
+        SinglePageSlice::open_with_image_budget(pdf, evb_pdf_tile::ImageBudget::for_job()).unwrap();
+    let matrix = [1., 0., 0., -1., 0., 100.];
+    let white = TileBackground::OpaqueWhite;
+    let mut whole = || match page
+        .render_tile(100, 100, white, matrix)
+        .unwrap()
+        .complete()
+    {
+        Ok(_) => true,
+        Err(error) => {
+            assert_eq!(error.code, NativeErrorCode::DamagedImage);
+            false
+        }
+    };
+    let first = whole();
+    // The second time the page has its pictures and its verdict already.
+    assert_eq!(whole(), first);
+    let rows = page.render_rows(100, 100, white, matrix, |_| Ok::<_, NativeError>(()));
+    assert_eq!(rows.is_ok(), first);
+    first
+}
+
+fn codec_page(side: u32, dict: &str, data: &[u8], globals: &[u8]) -> Vec<u8> {
+    let image = scan_image(&format!("/Width {side} /Height {side} {dict}"), data);
+    scan_pdf(
+        &[&stream_obj("", globals), &image],
+        &[SCAN_DRAW],
+        "/XObject << /Scan 2 0 R >>",
+    )
+}
+
+#[test]
+fn a_job_refuses_a_picture_whose_codec_ran_out_of_data() {
+    let globals = codec_data("symbols.globals");
+    for (name, side, dict, marker) in CODECS {
+        let data = codec_data(name);
+        let accepts = |data: &[u8]| job_accepts(codec_page(*side, dict, data, &globals));
+        assert!(accepts(&data), "{name}");
+        assert!(
+            accepts(&data[..data.len() - marker]),
+            "{name}: no end marker"
+        );
+        assert!(accepts(&[&data, b"\r\n".as_slice()].concat()), "{name}");
+        for percent in [10, 30, 50, 70, 90, 98] {
+            let cut = &data[..data.len() * percent / 100];
+            assert!(!accepts(cut), "{name}: {percent} %");
+        }
+        // The page does not show it, so the page lacks nothing.
+        let cut = scan_image(
+            &format!("/Width {side} /Height {side} {dict}"),
+            &data[..data.len() / 2],
+        );
+        let hidden = scan_pdf(
+            &[&stream_obj("", &globals), &cut],
+            &[""],
+            "/XObject << /Scan 2 0 R >>",
+        );
+        assert!(job_accepts(hidden), "{name}: not drawn");
+    }
+    let (_, side, dict, _) = CODECS[4];
+    let cut = codec_page(
+        side,
+        dict,
+        &codec_data("symbols.jb2"),
+        &globals[..globals.len() / 2],
+    );
+    assert!(!job_accepts(cut), "shared symbols");
+}
+
+#[test]
+fn a_job_with_its_own_decoder_gets_the_same_verdict() {
+    let (width, height) = (128, 128);
+    let judge = |name: &str, data: &[u8]| match name {
+        "g4.fax" => CodecData::Group4 {
+            data,
+            columns: 256,
+            rows: 256,
+        }
+        .is_cut(),
+        "base.jpg" | "prog.jpg" => CodecData::Jpeg {
+            data,
+            width,
+            height,
+        }
+        .is_cut(),
+        _ => CodecData::Jpx(data).is_cut(),
+    };
+    for name in ["g4.fax", "base.jpg", "prog.jpg", "one.jp2", "tiles.j2k"] {
+        let data = codec_data(name);
+        assert!(!judge(name, &data), "{name}");
+        for percent in [50, 90] {
+            assert!(judge(name, &data[..data.len() * percent / 100]), "{name}");
+        }
+    }
+}
+
+fn jpeg_is_whole(jpeg: &[u8], (width, height): (u32, u32)) -> bool {
+    let image = scan_image(
+        &format!("/Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode"),
+        jpeg,
+    );
+    let page = scan_pdf(&[&image], &[SCAN_DRAW], "/XObject << /Scan 1 0 R >>");
+    let accepted = job_accepts(page);
+    let data = CodecData::Jpeg {
+        data: jpeg,
+        width,
+        height,
+    };
+    assert_eq!(!data.is_cut(), accepted);
+    accepted
+}
+
+/// A name, the JPEG, its size, and where to cut it.
+type CutCase<'a> = (&'a str, &'a [u8], (u32, u32), &'a [usize]);
+
+#[test]
+fn an_end_marker_does_not_make_a_cut_jpeg_whole() {
+    let (base, progressive) = (codec_data("base.jpg"), codec_data("prog.jpg"));
+    let (spectral, gray) = (codec_data("spectral.jpg"), codec_data("prog-gray.jpg"));
+    let small = (43, 49);
+    // The cuts lie inside of scans and between them. The last scan of the
+    // progressive picture begins at 4233, and only adds precision.
+    let cases: [CutCase; 8] = [
+        ("base", &base, (128, 128), &[900, 2000, 3700, 6000, 7180]),
+        (
+            "progressive",
+            &progressive,
+            (128, 128),
+            &[
+                487, 900, 1346, 1379, 1426, 2000, 2744, 3400, 4069, 4153, 4233,
+            ],
+        ),
+        // This one sends the color at once and then all detail of a component.
+        // A cut between its scans is also what a whole file looks like whose
+        // encoder left out the detail, so that is refused as well.
+        (
+            "progressive without later bits",
+            &spectral,
+            (128, 128),
+            &[314, 536, 3628, 6710, 6743],
+        ),
+        (
+            "gray progressive",
+            &gray,
+            (128, 128),
+            &[257, 815, 1911, 3232, 3934, 3968],
+        ),
+        (
+            "interleaved",
+            include_bytes!("fixtures/red-blue-interleaved.jpg"),
+            small,
+            &[320, 347, 370],
+        ),
+        (
+            "planar",
+            include_bytes!("fixtures/red-blue-planar.jpg"),
+            small,
+            &[262, 285, 360, 372, 447],
+        ),
+        (
+            "mixed, with restarts",
+            include_bytes!("fixtures/red-blue-mixed.jpg"),
+            small,
+            &[350, 397, 480],
+        ),
+        (
+            "restarts",
+            include_bytes!("fixtures/red-blue-restart.jpg"),
+            small,
+            &[300, 357, 440, 461, 545],
+        ),
+    ];
+    for (name, jpeg, size, cuts) in cases {
+        assert!(jpeg_is_whole(jpeg, size), "{name}");
+        // Bytes that do not belong there cost nothing.
+        let header = 4 + usize::from(jpeg[5]);
+        let odd = [&jpeg[..header], &[0x11; 8], &jpeg[header..]].concat();
+        assert!(jpeg_is_whole(&odd, size), "{name}: odd header");
+        for &cut in cuts {
+            let closed = [&jpeg[..cut], &[0xff, 0xd9]].concat();
+            assert!(!jpeg_is_whole(&closed, size), "{name}: {cut}");
+        }
+    }
+}
+
+#[test]
+fn a_jpeg_that_lost_whole_scans_is_cut() {
+    // The first scan holds one or two of the three components. The decoder is
+    // content when the data ends behind it, and draws false colors.
+    let whole = |jpeg: &[u8]| jpeg_is_whole(jpeg, (43, 49));
+    for jpeg in [
+        include_bytes!("fixtures/red-blue-planar.jpg").as_slice(),
+        include_bytes!("fixtures/red-blue-mixed.jpg").as_slice(),
+    ] {
+        assert!(whole(jpeg));
+        let scans: Vec<_> = (0..jpeg.len() - 1)
+            .filter(|&at| jpeg[at..].starts_with(&[0xff, 0xda]))
+            .collect();
+        assert!(scans.len() > 1);
+        for next in &scans[1..] {
+            // A table segment may stand between two scans.
+            for cut in next - 40..=*next {
+                assert!(!whole(&jpeg[..cut]), "{cut}");
+            }
+        }
+    }
+    // One scan with all components may lack its end marker.
+    let single = include_bytes!("fixtures/red-blue-interleaved.jpg").as_slice();
+    assert!(whole(&single[..single.len() - 2]));
+}
+
+#[test]
+fn a_fax_that_its_encoder_closed_early_is_whole() {
+    let closed = |end: &[u8]| [&codec_data("g4.fax"), end].concat();
+    let dict = "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 256 >>";
+    let accepts = |height: u32, data: &[u8]| {
+        let image = scan_image(&format!("/Width 256 /Height {height} {dict}"), data);
+        job_accepts(scan_pdf(
+            &[&image],
+            &[SCAN_DRAW],
+            "/XObject << /Scan 1 0 R >>",
+        ))
+    };
+    let end = [0x00, 0x10, 0x01];
+    assert!(accepts(256, &closed(&end)));
+    // The dictionary states too many rows.
+    assert!(accepts(300, &closed(&end)));
+    assert!(!accepts(300, &closed(&[])));
+}
+
+#[test]
+fn a_codec_is_judged_behind_other_filters_and_in_an_opacity_plane() {
+    let jpeg = codec_data("base.jpg");
+    let fax = codec_data("g4.fax");
+    let hex = |data: &[u8]| {
+        data.iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    for (part, whole) in [(1, true), (2, false)] {
+        let jpeg = &jpeg[..jpeg.len() / part];
+        let dict = "/ColorSpace /DeviceRGB /BitsPerComponent 8";
+        let flate = compressed_rows(jpeg.len(), jpeg.len(), |_, row| row.copy_from_slice(jpeg));
+        let packed = format!("{dict} /Filter [/FlateDecode /DCTDecode]");
+        assert_eq!(job_accepts(codec_page(128, &packed, &flate, b"")), whole);
+        let text = format!("{dict} /Filter [/ASCIIHexDecode /DCTDecode]");
+        let page = codec_page(128, &text, hex(jpeg).as_bytes(), b"");
+        assert_eq!(job_accepts(page), whole);
+
+        let mask = scan_image(
+            "/Width 256 /Height 256 /ImageMask true /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 256 >>",
+            &fax[..fax.len() / part],
+        );
+        let image = scan_image(
+            "/Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Mask 1 0 R",
+            &[0],
+        );
+        let page = scan_pdf(&[&mask, &image], &[SCAN_DRAW], "/XObject << /Scan 2 0 R >>");
+        assert_eq!(job_accepts(page), whole);
+    }
+}
+
+#[test]
+fn a_job_refuses_a_cut_inline_picture() {
+    let gray = vec![53; 64 * 64];
+    let flate = compressed_rows(gray.len(), 64, |_, row| row.fill(53));
+    let run_length = [193u8, 53].repeat(64);
+    let fax = codec_data("g4.fax");
+    let jpeg = codec_data("base.jpg");
+    let hex = |data: &[u8]| {
+        let mut text: String = data.iter().map(|byte| format!("{byte:02x}")).collect();
+        text.push('>');
+        text.into_bytes()
+    };
+    let small = "/W 64 /H 64 /BPC 8";
+    for (dict, data) in [
+        (format!("{small} /CS /G"), gray.clone()),
+        (format!("{small} /CS /G /F /Fl"), flate.clone()),
+        (format!("{small} /CS /Page /F /Fl"), flate),
+        (format!("{small} /CS /G /F /RL"), run_length),
+        (format!("{small} /CS /G /F /AHx"), hex(&gray)),
+        (
+            "/W 256 /H 256 /IM true /F /CCF /DP << /K -1 /Columns 256 >>".into(),
+            fax,
+        ),
+        ("/W 128 /H 128 /BPC 8 /CS /RGB /F /DCT".into(), jpeg),
+    ] {
+        let page = |data: &[u8]| {
+            let head = format!("q 100 0 0 100 0 0 cm BI {dict} ID ");
+            let content = [head.as_bytes(), data, b"\nEI Q"].concat();
+            scan_pdf(
+                &[],
+                &[content],
+                "/ColorSpace << /Page [/Separation /Ink /DeviceGray << /FunctionType 2 /Domain [0 1] /N 1 /C0 [0] /C1 [1] >>] >>",
+            )
+        };
+        assert!(job_accepts(page(&data)), "{dict}");
+        assert!(!job_accepts(page(&data[..data.len() / 2])), "{dict}: cut");
+    }
+}
+
+#[test]
+fn a_job_refuses_a_page_without_its_unreadable_picture() {
+    for filter in ["DCTDecode", "JPXDecode", "JBIG2Decode"] {
+        let dict = format!("/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /{filter}");
+        assert!(
+            !job_accepts(codec_page(64, &dict, &[0x55; 500], b"")),
+            "{filter}"
+        );
     }
 }

@@ -436,7 +436,11 @@ export async function openSyncPdfDocument(source: ISyncByteSource, options: ISyn
                 tileSession = sessionEntry;
             }
             const pixels = sessionEntry.session.render(validated, tileSignal);
-            const parsedResult = v.safeParse(PDF_PAGE_IMAGE_RESULT_SCHEMA, { pixels }, { abortEarly: true });
+            const parsedResult = v.safeParse(
+                PDF_PAGE_IMAGE_RESULT_SCHEMA,
+                { pixels, ...(sessionEntry.session.partial ? { partial: true as const } : {}) },
+                { abortEarly: true },
+            );
             if (!parsedResult.success || parsedResult.output.pixels === null) {
                 closeTileSession();
                 throw new PdfEngineError('native-failure', 'Page tile renderer returned malformed output');
@@ -790,7 +794,11 @@ export async function openJspiRangePdfDocument(range: IPdfRangeSource, options: 
                 tileSession = sessionEntry;
             }
             const pixels = sessionEntry.session.render(validated, mergedSignal);
-            const parsedResult = v.safeParse(PDF_PAGE_IMAGE_RESULT_SCHEMA, { pixels }, { abortEarly: true });
+            const parsedResult = v.safeParse(
+                PDF_PAGE_IMAGE_RESULT_SCHEMA,
+                { pixels, ...(sessionEntry.session.partial ? { partial: true as const } : {}) },
+                { abortEarly: true },
+            );
             if (!parsedResult.success || parsedResult.output.pixels === null) {
                 closeTileSession();
                 throw new PdfEngineError('native-failure', 'Page tile renderer returned malformed output');
@@ -1142,7 +1150,7 @@ async function openWorkerPdfDocument(options: IOpenWorkerDocumentOptions): Promi
                 } else if (message.pixels.byteLength !== op.request.width * op.request.height * 4) {
                     op.reject(new PdfEngineError('native-failure', 'PDF worker returned incomplete tile pixels'));
                 } else {
-                    op.resolve({ pixels: message.pixels });
+                    op.resolve({ pixels: message.pixels, ...(message.partial ? { partial: true as const } : {}) });
                 }
             }
             pumpQueue();

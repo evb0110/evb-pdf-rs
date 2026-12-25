@@ -5,9 +5,11 @@
 //! seams are the same as for tiles drawn one by one.
 
 use super::{
-    cores, validate, CachedPdf, NativeError, Pdf, RenderCache, RenderScratch, SinglePageSlice,
-    TileBackground, MAX_CACHED_LINEAR_TRANSFORMS, MAX_TILE_PIXELS,
+    cores, validate, CachedPdf, NativeError, Pdf, RenderCache, RenderScratch, Rendered,
+    SinglePageSlice, TileBackground, MAX_CACHED_LINEAR_TRANSFORMS, MAX_TILE_PIXELS,
 };
+use hayro_interpret::hayro_syntax::object::ObjectIdentifier;
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
@@ -82,6 +84,7 @@ pub(super) struct ViewPicture {
     width: u32,
     height: u32,
     pixels: Vec<u8>,
+    partial: bool,
 }
 
 impl ViewPicture {
@@ -96,7 +99,7 @@ impl ViewPicture {
         height: u32,
         background: TileBackground,
         matrix: [f64; 6],
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Rendered> {
         if background != self.background || matrix[..4] != self.matrix[..4] {
             return None;
         }
@@ -119,7 +122,7 @@ impl ViewPicture {
         {
             tile.extend_from_slice(&row[x * 4..(x + width as usize) * 4]);
         }
-        Some(tile)
+        Some(Rendered::new(tile, self.partial))
     }
 }
 
@@ -135,7 +138,7 @@ impl SinglePageSlice {
         background: TileBackground,
         pdf_to_target: [f64; 6],
         view: ViewRect,
-    ) -> Result<Vec<u8>, NativeError> {
+    ) -> Result<Rendered, NativeError> {
         validate::validate_dimensions(width, height)?;
         validate::validate_matrix(pdf_to_target)?;
         let kept = |page: &Self| {
@@ -156,16 +159,20 @@ impl SinglePageSlice {
             matrix[4] -= f64::from(view.x);
             matrix[5] -= f64::from(view.y);
             // Without a picture of the whole view, the tile reports what is wrong.
-            if let Some(pixels) = self.render_strips(view.width, view.height, background, matrix)? {
+            if let Some(picture) =
+                self.render_strips(view.width, view.height, background, matrix)?
+            {
                 if alone {
-                    return Ok(pixels);
+                    return Ok(picture);
                 }
+                let (pixels, partial) = picture.shown();
                 self.view = Some(ViewPicture {
                     matrix,
                     background,
                     width: view.width,
                     height: view.height,
                     pixels,
+                    partial,
                 });
                 if let Some(tile) = kept(self) {
                     return Ok(tile);
@@ -178,7 +185,8 @@ impl SinglePageSlice {
     /// Rasterize a whole picture for a caller that needs it once, such as OCR
     /// or an export. `sink` gets full rows from top to bottom, as many at a
     /// time as fit the budget, because each part replays the page. Such jobs
-    /// already work on several pages at once, so this uses one thread.
+    /// already work on several pages at once, so this uses one thread. A page
+    /// with a partial picture fails, maybe after some rows.
     pub fn render_rows<E: From<NativeError>>(
         &mut self,
         width: u32,
@@ -192,7 +200,8 @@ impl SinglePageSlice {
         for top in (0..height).step_by(rows as usize) {
             let mut matrix = pdf_to_target;
             matrix[5] -= f64::from(top);
-            sink(self.render_tile(width, rows.min(height - top), background, matrix)?)?;
+            let part = self.render_tile(width, rows.min(height - top), background, matrix)?;
+            sink(part.complete()?)?;
         }
         Ok(())
     }
@@ -215,7 +224,7 @@ impl SinglePageSlice {
         height: u32,
         background: TileBackground,
         matrix: [f64; 6],
-    ) -> Result<Option<Vec<u8>>, NativeError> {
+    ) -> Result<Option<Rendered>, NativeError> {
         if validate::validate_dimensions(width, 1).is_err() {
             return Ok(None);
         }
@@ -229,7 +238,7 @@ impl SinglePageSlice {
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         // Draws the next strip. False when there is none left or one failed.
-        let draw = |page: &mut SinglePageSlice, done: &mut Vec<(usize, Vec<u8>)>| {
+        let draw = |page: &mut SinglePageSlice, done: &mut Vec<(usize, Rendered)>| {
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
@@ -241,22 +250,25 @@ impl SinglePageSlice {
             let mut matrix = matrix;
             matrix[5] -= f64::from(top);
             match page.render_tile(width, rows.min(height - top), background, matrix) {
-                Ok(pixels) => done.push((strip, pixels)),
+                Ok(part) => done.push((strip, part)),
                 Err(_) => stop.store(true, Ordering::Relaxed),
             }
             true
         };
         let pdf = Arc::clone(self.pdf.borrow_owner());
         let drawing = self.drawing.clone();
+        let (partial, job) = (self.pdf)
+            .with_dependent(|_, cache| (cache.bands.partial(), cache.bands.budget.is_job()));
         let mut done = Vec::with_capacity(count);
         let cancelled = thread::scope(|scope| {
             let helpers: Vec<_> = (1..threads.min(count))
                 .filter_map(|_| {
                     let (pdf, drawing, draw) = (Arc::clone(&pdf), drawing.clone(), &draw);
+                    let partial = partial.clone();
                     thread::Builder::new()
                         .spawn_scoped(scope, move || {
                             let mut done = Vec::new();
-                            let mut page = Self::strip_painter(pdf, drawing);
+                            let mut page = Self::strip_painter(pdf, drawing, partial, job);
                             while draw(&mut page, &mut done) {}
                             done
                         })
@@ -287,20 +299,25 @@ impl SinglePageSlice {
         }
         done.sort_unstable_by_key(|(strip, _)| *strip);
         let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+        let mut partial = false;
         for (_, strip) in done {
-            pixels.extend_from_slice(&strip);
+            let (rows, cut) = strip.shown();
+            pixels.extend_from_slice(&rows);
+            partial |= cut;
         }
-        Ok(Some(pixels))
+        Ok(Some(Rendered::new(pixels, partial)))
     }
 
     /// The same validated page for another thread, with caches of its own.
-    fn strip_painter(pdf: Arc<Pdf>, drawing: Option<Arc<crate::drawing::Drawing>>) -> Self {
+    fn strip_painter(
+        pdf: Arc<Pdf>,
+        drawing: Option<Arc<crate::drawing::Drawing>>,
+        partial: HashMap<ObjectIdentifier, bool>,
+        job: bool,
+    ) -> Self {
         Self {
             pdf: CachedPdf::new(pdf, |_| {
-                RenderCache::new(
-                    false,
-                    crate::bands::Bands::new(crate::ImageBudget::default()),
-                )
+                RenderCache::new(false, crate::bands::Bands::with_partial(partial, job))
             }),
             drawing,
             view: None,

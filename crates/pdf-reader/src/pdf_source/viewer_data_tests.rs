@@ -328,3 +328,95 @@ fn desktop_text_keeps_its_state_through_a_long_page_and_rejects_an_unread_tail()
         assert_eq!(reply(&page(tail), TEXT, true)["kind"], "unsupported");
     }
 }
+
+/// Each `/Pages` node holds one page and the node with all later pages.
+fn chained_pages(pages: usize) -> Vec<u8> {
+    let mut doc = Document::with_version("1.7");
+    let nodes: Vec<_> = (0..pages).map(|_| doc.new_object_id()).collect();
+    let mut last_page = None;
+    for (index, &node) in nodes.iter().enumerate() {
+        let page = doc.add_object(dictionary! {
+            "Type"=>"Page","Parent"=>node,
+            "MediaBox"=>vec![0.into(),0.into(),(index as i64 + 1).into(),1000.into()],
+        });
+        last_page = Some(page);
+        let mut kids = vec![page.into()];
+        kids.extend(nodes.get(index + 1).map(|&next| next.into()));
+        let mut dict = dictionary! {
+            "Type"=>"Pages","Kids"=>kids,"Count"=>(pages - index) as i64,
+        };
+        if index > 0 {
+            dict.set("Parent", nodes[index - 1]);
+        }
+        doc.set_object(node, dict);
+    }
+    let outlines = doc.new_object_id();
+    let item = doc.add_object(dictionary! {
+        "Title"=>Object::string_literal("End"),"Parent"=>outlines,
+        "Dest"=>vec![last_page.unwrap().into(),"Fit".into()],
+    });
+    doc.set_object(
+        outlines,
+        dictionary! {"Type"=>"Outlines","First"=>item,"Last"=>item,"Count"=>1},
+    );
+    let id = doc.add_object(dictionary! {
+        "Type"=>"Catalog","Pages"=>nodes[0],"Outlines"=>outlines,
+    });
+    doc.trailer.set("Root", id);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn the_viewer_reads_a_page_tree_as_deep_as_the_document_is_long() {
+    use crate::pdf_source::viewer::slice::read_viewer_page_slice;
+    use crate::types::PageTreeResolver;
+
+    // Deep enough to end the call stack of a thread, were the walk recursive.
+    for pages in [300_usize, 20_000] {
+        let bytes = chained_pages(pages);
+        let slice =
+            read_viewer_page_slice(&bytes[..], bytes.len() as u64, pages as u32, 1 << 20).unwrap();
+        let shown = Document::load_mem(&slice).unwrap();
+        let page = shown.get_dictionary(shown.get_pages()[&1]).unwrap();
+        let page_box = page.get(b"MediaBox").unwrap().as_array().unwrap();
+        assert_eq!(page_box[2].as_float().unwrap(), pages as f32);
+        let outline = reply(&bytes, br#"{"kind":"outline"}"#, true);
+        assert_eq!(outline["items"][0]["pageIndex"], pages - 1);
+
+        // Edits and signatures still refuse such a tree.
+        let document = Document::load_mem(&bytes).unwrap();
+        for refused in [
+            PageTreeResolver::validated(&document).unwrap_err(),
+            PageTreeResolver::with_both_ends(&document).unwrap_err(),
+            PageTreeResolver::new(&document)
+                .unwrap()
+                .for_each_page_id(&document, |_| Ok(()))
+                .unwrap_err(),
+        ] {
+            assert!(refused.to_string().contains("depth limit"), "{refused}");
+        }
+    }
+}
+
+#[test]
+fn the_viewer_stops_at_a_loop_in_the_page_tree() {
+    use crate::types::PageTreeResolver;
+
+    let mut document = Document::load_mem(&chained_pages(300)).unwrap();
+    let resolver = PageTreeResolver::for_viewer(&document).unwrap();
+    let (_, chain) = resolver.page_id_with_ancestors(&document, 300).unwrap();
+    let chain = chain.unwrap();
+    let looped = document.get_dictionary_mut(chain[270]).unwrap();
+    looped.set("Kids", vec![chain[0].into()]);
+    let resolver = PageTreeResolver::for_viewer(&document).unwrap();
+    for refused in [
+        resolver.page_id(&document, 300).unwrap_err(),
+        resolver
+            .for_each_page_id(&document, |_| Ok(()))
+            .unwrap_err(),
+    ] {
+        assert!(refused.to_string().contains("cycle"), "{refused}");
+    }
+}

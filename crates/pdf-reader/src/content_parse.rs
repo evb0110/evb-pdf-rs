@@ -181,6 +181,168 @@ pub(crate) fn complete_content_operations(
     }))
 }
 
+/// [`complete_content_operations`] for showing a page: what cannot be read is
+/// skipped as the renderer skips it, and the operations around it are kept.
+/// A damaged operation keeps its operator, and its operands where they are
+/// readable, so that the caller can tell what was lost. A skipped part without
+/// an operator has an empty one.
+///
+/// An intact stream is read once, exactly as the complete reader reads it. At
+/// the first unreadable operation, the token walk finds that place again and
+/// hands the rest over one operation at a time.
+pub(crate) fn readable_content_operations(
+    bytes: &mut Vec<u8>,
+) -> Result<impl Iterator<Item = Result<Operation>> + '_> {
+    let length = bytes.len();
+    walk_inline_images(bytes, MAX_OPERATION_VALUES)?;
+    bytes.reserve_exact(END_OF_CONTENT.len() + 1);
+    bytes.push(b'\n');
+    bytes.extend_from_slice(END_OF_CONTENT.as_bytes());
+    let bytes = &*bytes;
+    let mut intact = Some(Content::decode_iter(bytes));
+    let mut read = 0usize;
+    let mut rest = None;
+    let mut finished = false;
+    Ok(std::iter::from_fn(move || {
+        if finished {
+            return None;
+        }
+        if let Some(operations) = &mut intact {
+            match operations.next() {
+                Some(Ok(operation)) if operation.operator != END_OF_CONTENT => {
+                    read += 1;
+                    return Some(Ok(operation));
+                }
+                Some(Ok(end)) if end.operands.is_empty() => {
+                    finished = true;
+                    return None;
+                }
+                _ => {
+                    intact = None;
+                    let mut damaged = DamagedContent::new(&bytes[..length]);
+                    if let Err(error) = damaged.skip_read(read) {
+                        finished = true;
+                        return Some(Err(error));
+                    }
+                    rest = Some(damaged);
+                }
+            }
+        }
+        let next = rest.as_mut()?.next_operation().transpose();
+        finished = !matches!(next, Some(Ok(_)));
+        next
+    }))
+}
+
+/// Reads the operations of a damaged content stream, one bounded by the token
+/// walk at a time.
+struct DamagedContent<'a> {
+    reader: CandidateReader<'a>,
+    position: usize,
+    /// Set once a part was not read as it stands.
+    damaged: bool,
+}
+
+impl<'a> DamagedContent<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            reader: CandidateReader {
+                bytes,
+                steps: bytes
+                    .len()
+                    .saturating_mul(STEPS_PER_BYTE)
+                    .saturating_add(STEP_FLOOR),
+                values_left: MAX_OPERATION_VALUES,
+                inline_images: Vec::new(),
+            },
+            position: 0,
+            damaged: false,
+        }
+    }
+
+    /// Passes the operations that were already read. The walk has to find the
+    /// same ones, or the place to continue at is not known.
+    fn skip_read(&mut self, count: usize) -> Result<()> {
+        for _ in 0..count {
+            if self.next_operation()?.is_none() || self.damaged {
+                return Err(content_refusal("is incomplete"));
+            }
+        }
+        Ok(())
+    }
+
+    fn next_operation(&mut self) -> Result<Option<Operation>> {
+        let skipped = || Operation {
+            operator: String::new(),
+            operands: Vec::new(),
+        };
+        self.reader.values_left = MAX_OPERATION_VALUES;
+        let mut start = self.reader.space(self.position)?;
+        // Operands read before a stray bracket still belong to the operator
+        // after it, so they are kept without the bracket.
+        let mut operands = Vec::new();
+        let mut position = start;
+        loop {
+            let Some(first) = self.reader.at(position) else {
+                self.position = position;
+                let unread = start < position || !operands.is_empty();
+                self.damaged |= unread;
+                return Ok(unread.then(skipped));
+            };
+            let rest = self.reader.rest(position);
+            let image =
+                rest.starts_with(b"BI") && !rest.get(2).is_some_and(|byte| is_regular(*byte));
+            let end = if image {
+                self.reader
+                    .check_inline_image(position + 2)?
+                    .unwrap_or(position + 2)
+            } else if let Some((_, end)) = self.reader.value(position, 0)? {
+                position = end;
+                continue;
+            } else if matches!(first, b'(' | b'<' | b'[') {
+                // Without its end, nothing after an opening bracket is certain.
+                self.position = self.reader.bytes.len();
+                self.damaged = true;
+                return Ok(Some(skipped()));
+            } else if !is_regular(first) {
+                self.damaged = true;
+                operands.extend_from_slice(&self.reader.bytes[start..position]);
+                operands.push(b' ');
+                start = self.reader.space(position + 1)?;
+                position = start;
+                continue;
+            } else {
+                let is_operator =
+                    |byte: &u8| byte.is_ascii_alphanumeric() || b"*'\"".contains(byte);
+                let operator = rest.iter().take_while(|byte| is_operator(byte)).count();
+                let word = rest.iter().take_while(|byte| is_regular(**byte)).count();
+                self.reader.charge(word)?;
+                position + if operator > 0 { operator } else { word }
+            };
+            self.position = self.reader.space(end)?;
+            operands.extend_from_slice(&self.reader.bytes[start..position]);
+            let operator = &self.reader.bytes[position..end];
+            let decode = |operator: &[u8]| {
+                let operation = [&operands, operator].concat();
+                let mut operations = Content::decode_iter(&operation);
+                match (operations.next(), operations.next()) {
+                    (Some(Ok(operation)), None) => Some(operation),
+                    _ => None,
+                }
+            };
+            if let Some(operation) = decode(operator) {
+                return Ok(Some(operation));
+            }
+            self.damaged = true;
+            let name = if image { b"BI" } else { operator };
+            return Ok(Some(Operation {
+                operator: String::from_utf8_lossy(name).into_owned(),
+                operands: decode(b" unread").map_or_else(Vec::new, |known| known.operands),
+            }));
+        }
+    }
+}
+
 /// Also refuses an operation of more than `max_values` operands, which lopdf
 /// would hold at once.
 fn walk_inline_images(bytes: &[u8], max_values: usize) -> Result<Vec<TInlineImageFacts>> {

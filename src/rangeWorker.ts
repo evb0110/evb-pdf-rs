@@ -786,6 +786,7 @@ export function createPdfEngineWorkerController(postReply: TPdfEngineWorkerPostR
                     id,
                     ok: true,
                     pixels: transferable,
+                    ...(entry.session.partial ? { partial: true as const } : {}),
                 },
                 [transferable.buffer],
             );

@@ -10,9 +10,8 @@ use super::annotations::{resolve_appearance_resources, AnnotationAppearance};
 use super::fonts::{FontCache, ResolvedFont, SharedTextFontCache};
 use super::intersector::LinkTextIntersector;
 use super::pdf_helpers::{
-    normalize_zero, object_to_finite_f64, parse_content_strict, read_and_decode_stream,
-    resolve_dict, resolve_name, resolve_number, resolve_object, resolve_stream, LoadedResources,
-    Matrix2D,
+    normalize_zero, object_to_finite_f64, parse_content, read_and_decode_stream, resolve_dict,
+    resolve_name, resolve_number, resolve_object, resolve_stream, LoadedResources, Matrix2D,
 };
 use super::text_run::{classify_glyph_text, run_bidi_transform, TextRun};
 use super::{
@@ -272,6 +271,8 @@ struct TextExtractor<'a, 'b, S: ByteSource> {
     font_char_widths: HashMap<String, BTreeMap<String, Option<u16>>>,
     has_unsupported_actual_text: bool,
     has_unmapped_text: bool,
+    unmapped_glyphs: usize,
+    has_uncounted_text: bool,
     text_end: TextEnd,
     pending_boundary_eol: bool,
     intersector: Option<&'b mut LinkTextIntersector>,
@@ -296,17 +297,15 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             glyphs_left,
             visited_forms: 0,
             form_path: Vec::new(),
-            fonts: FontCache::new(
-                context.limits,
-                context.options.apply_actual_text || context.options.omit_unmapped_text,
-                context.session_fonts,
-            ),
+            fonts: FontCache::new(context.limits, context.options, context.session_fonts),
             items: Vec::new(),
             output_bytes: 0,
             styles: BTreeMap::new(),
             font_char_widths: HashMap::new(),
             has_unsupported_actual_text: false,
             has_unmapped_text: false,
+            unmapped_glyphs: 0,
+            has_uncounted_text: false,
             text_end: TextEnd::LineStart,
             pending_boundary_eol: false,
             intersector,
@@ -343,6 +342,11 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             lang: self.lang.take(),
             has_unsupported_actual_text: self.has_unsupported_actual_text,
             has_unmapped_text: self.has_unmapped_text,
+            unmapped_glyphs: self
+                .options
+                .count_unmapped_glyphs
+                .then_some(self.unmapped_glyphs),
+            has_uncounted_text: self.options.count_unmapped_glyphs && self.has_uncounted_text,
         })
     }
 
@@ -365,7 +369,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             .remaining_content_bytes
             .checked_sub(bytes.len())
             .ok_or(Decline::BudgetExceeded)?;
-        let mut operations = parse_content_strict(&mut bytes)?.peekable();
+        let mut operations = parse_content(&mut bytes, self.options)?.peekable();
         if operations.peek().is_none() {
             return Ok(());
         }
@@ -465,6 +469,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         mut parent_actual_text: Option<&mut ActualTextFrame>,
     ) -> Result<(), Decline> {
         let document = &self.pdf.document;
+        let tolerant = self.options.keeps_readable_text();
         let mut stack: Vec<TextState> = Vec::new();
         let mut in_text = false;
         let mut compat_depth = 0usize;
@@ -487,215 +492,157 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             let op = operation.operator.as_str();
             let operands = operation.operands.as_slice();
 
-            match op {
-                "q" => {
-                    require_empty_operands(operands)?;
-                    if in_text {
-                        return Err(Decline::InvalidNesting);
+            #[allow(clippy::redundant_closure_call)] // a `try` block
+            let outcome = (|| -> Result<(), Decline> {
+                match op {
+                    "q" => {
+                        require_empty_operands(operands)?;
+                        if stack.len() >= self.limits.max_graphics_state_depth {
+                            return Err(Decline::BudgetExceeded);
+                        }
+                        stack.push(state.clone());
                     }
-                    if stack.len() >= self.limits.max_graphics_state_depth {
-                        return Err(Decline::BudgetExceeded);
+                    "Q" => {
+                        require_empty_operands(operands)?;
+                        state = stack.pop().ok_or(Decline::InvalidNesting)?;
                     }
-                    stack.push(state.clone());
-                }
-                "Q" => {
-                    require_empty_operands(operands)?;
-                    if in_text {
-                        return Err(Decline::InvalidNesting);
+                    "cm" => {
+                        // Not allowed inside BT/ET, but viewers all apply it there.
+                        let m =
+                            Matrix2D::from_operands(operands).ok_or(Decline::MalformedOperator)?;
+                        state.ctm = m.concat_onto(state.ctm)?;
                     }
-                    state = stack.pop().ok_or(Decline::InvalidNesting)?;
-                }
-                "cm" => {
-                    if in_text {
-                        return Err(Decline::InvalidNesting);
-                    }
-                    let m = Matrix2D::from_operands(operands).ok_or(Decline::MalformedOperator)?;
-                    state.ctm = m.concat_onto(state.ctm)?;
-                }
-                "gs" => {
-                    let [Object::Name(gs_name)] = operands else {
-                        return Err(Decline::MalformedOperator);
-                    };
-                    let raw_gs = resources
-                        .ext_g_states
-                        .get(gs_name)
-                        .ok_or(Decline::MalformedExtGState)?;
-                    let (_, gs_dict) =
-                        resolve_dict(document, raw_gs).ok_or(Decline::MalformedExtGState)?;
-                    if let Ok(raw_font) = gs_dict.get(b"Font") {
-                        let (_, resolved_font_entry) = resolve_object(document, raw_font)
+                    "gs" => {
+                        let [Object::Name(gs_name)] = operands else {
+                            return Err(Decline::MalformedOperator);
+                        };
+                        let raw_gs = resources
+                            .ext_g_states
+                            .get(gs_name)
                             .ok_or(Decline::MalformedExtGState)?;
-                        if !matches!(resolved_font_entry, Object::Null) {
-                            let items = resolved_font_entry
-                                .as_array()
-                                .map_err(|_| Decline::MalformedExtGState)?;
-                            if items.len() != 2 {
-                                return Err(Decline::MalformedExtGState);
-                            }
-                            let size = resolve_number(document, &items[1])
+                        let (_, gs_dict) =
+                            resolve_dict(document, raw_gs).ok_or(Decline::MalformedExtGState)?;
+                        if let Ok(raw_font) = gs_dict.get(b"Font") {
+                            let (_, resolved_font_entry) = resolve_object(document, raw_font)
                                 .ok_or(Decline::MalformedExtGState)?;
-                            self.flush_chunk(&mut chunk)?;
-                            let resolved = self.fonts.resolve(self.pdf, &items[0])?;
-                            state.font_key = None;
-                            state.font = Some(resolved);
-                            state.font_size = size;
-                        }
-                    }
-                }
-                "BT" => {
-                    require_empty_operands(operands)?;
-                    if in_text {
-                        return Err(Decline::InvalidNesting);
-                    }
-                    in_text = true;
-                    state.text_matrix = Matrix2D::IDENTITY;
-                    state.text_line_matrix = Matrix2D::IDENTITY;
-                    text_marked_content_level = Some(marked_content_level);
-                    text_actual_text_level = Some(actual_text_stack.len());
-                }
-                "ET" => {
-                    require_empty_operands(operands)?;
-                    if !in_text {
-                        return Err(Decline::InvalidNesting);
-                    }
-                    if text_marked_content_level
-                        .take()
-                        .is_some_and(|level| marked_content_level != level)
-                    {
-                        return Err(Decline::InvalidNesting);
-                    }
-                    if text_actual_text_level
-                        .take()
-                        .is_some_and(|level| actual_text_stack.len() != level)
-                    {
-                        return Err(Decline::InvalidNesting);
-                    }
-                    in_text = false;
-                }
-                "Tf" => {
-                    let [Object::Name(font_name), size_obj] = operands else {
-                        return Err(Decline::MalformedOperator);
-                    };
-                    let size = object_to_finite_f64(size_obj).ok_or(Decline::MalformedOperator)?;
-                    if state.font.is_some()
-                        && state.font_key.as_deref() == Some(font_name.as_slice())
-                        && state.font_size == size
-                    {
-                        continue;
-                    }
-                    state.font_key = Some(font_name.clone());
-                    state.font_size = size;
-                    state.font = scoped_font_cache.get(font_name).cloned();
-                }
-                "Tc" => {
-                    state.char_spacing = single_number_operand(operands)?;
-                }
-                "Tw" => {
-                    state.word_spacing = single_number_operand(operands)?;
-                }
-                "Tz" => {
-                    state.text_h_scale = single_number_operand(operands)? / 100.0;
-                }
-                "TL" => {
-                    state.leading = single_number_operand(operands)?;
-                }
-                "Ts" => {
-                    state.text_rise = single_number_operand(operands)?;
-                }
-                "Tr" => {
-                    let mode_f = single_number_operand(operands)?;
-                    if mode_f.fract() != 0.0 || !(0.0..=7.0).contains(&mode_f) {
-                        return Err(Decline::MalformedOperator);
-                    }
-                    state.rendering_mode = mode_f as i64;
-                }
-                "Tm" => {
-                    require_in_text(in_text)?;
-                    let m = Matrix2D::from_operands(operands).ok_or(Decline::MalformedOperator)?;
-                    state.text_matrix = m;
-                    state.text_line_matrix = m;
-                    update_advance_scale(&state, &mut chunk);
-                }
-                "Td" | "TD" => {
-                    require_in_text(in_text)?;
-                    if operands.len() != 2 {
-                        return Err(Decline::MalformedOperator);
-                    }
-                    let tx =
-                        object_to_finite_f64(&operands[0]).ok_or(Decline::MalformedOperator)?;
-                    let ty =
-                        object_to_finite_f64(&operands[1]).ok_or(Decline::MalformedOperator)?;
-                    if op == "TD" {
-                        state.leading = -ty;
-                    }
-                    state.move_line(tx, ty)?;
-                }
-                "T*" => {
-                    require_in_text(in_text)?;
-                    require_empty_operands(operands)?;
-                    state.carriage_return()?;
-                }
-                "Tj" => {
-                    require_in_text(in_text)?;
-                    let [Object::String(bytes, _)] = operands else {
-                        return Err(Decline::MalformedOperator);
-                    };
-                    self.ensure_state_font(&mut state, resources, &mut scoped_font_cache)?;
-                    self.build_text_content_item(
-                        &mut state,
-                        &mut current_snapshot,
-                        &mut chunk,
-                        &mut two_last_chars,
-                        &mut two_last_chars_pos,
-                        active_actual_text_mut(&mut parent_actual_text, &mut actual_text_stack),
-                        bytes,
-                        0.0,
-                    )?;
-                }
-                "TJ" => {
-                    require_in_text(in_text)?;
-                    let [Object::Array(items)] = operands else {
-                        return Err(Decline::MalformedOperator);
-                    };
-                    if items.len() > self.limits.max_tj_array_len {
-                        return Err(Decline::BudgetExceeded);
-                    }
-                    self.ensure_state_font(&mut state, resources, &mut scoped_font_cache)?;
-                    let is_vertical = state
-                        .font
-                        .as_ref()
-                        .ok_or(Decline::ShowWithoutFont)?
-                        .is_vertical();
-                    let space_factor =
-                        (if is_vertical { 1.0 } else { -1.0 }) * state.font_size / 1000.0;
-                    let mut buf: Vec<u8> = Vec::new();
-                    for item in items {
-                        match item {
-                            Object::String(s, _) => buf.extend_from_slice(s),
-                            Object::Integer(_) | Object::Real(_) => {
-                                let num =
-                                    object_to_finite_f64(item).ok_or(Decline::MalformedOperator)?;
-                                if num != 0.0 {
-                                    let run = std::mem::take(&mut buf);
-                                    self.build_text_content_item(
-                                        &mut state,
-                                        &mut current_snapshot,
-                                        &mut chunk,
-                                        &mut two_last_chars,
-                                        &mut two_last_chars_pos,
-                                        active_actual_text_mut(
-                                            &mut parent_actual_text,
-                                            &mut actual_text_stack,
-                                        ),
-                                        &run,
-                                        num * space_factor,
-                                    )?;
+                            if !matches!(resolved_font_entry, Object::Null) {
+                                let items = resolved_font_entry
+                                    .as_array()
+                                    .map_err(|_| Decline::MalformedExtGState)?;
+                                if items.len() != 2 {
+                                    return Err(Decline::MalformedExtGState);
                                 }
+                                let size = resolve_number(document, &items[1])
+                                    .ok_or(Decline::MalformedExtGState)?;
+                                self.flush_chunk(&mut chunk)?;
+                                let resolved = self.fonts.resolve(self.pdf, &items[0])?;
+                                state.font_key = None;
+                                state.font = Some(resolved);
+                                state.font_size = size;
                             }
-                            _ => return Err(Decline::MalformedOperator),
                         }
                     }
-                    if !buf.is_empty() {
+                    "BT" => {
+                        require_empty_operands(operands)?;
+                        if in_text && !tolerant {
+                            return Err(Decline::InvalidNesting);
+                        }
+                        in_text = true;
+                        state.text_matrix = Matrix2D::IDENTITY;
+                        state.text_line_matrix = Matrix2D::IDENTITY;
+                        text_marked_content_level = Some(marked_content_level);
+                        text_actual_text_level = Some(actual_text_stack.len());
+                    }
+                    "ET" => {
+                        require_empty_operands(operands)?;
+                        if !in_text {
+                            return Err(Decline::InvalidNesting);
+                        }
+                        if text_marked_content_level
+                            .take()
+                            .is_some_and(|level| marked_content_level != level && !tolerant)
+                        {
+                            return Err(Decline::InvalidNesting);
+                        }
+                        if text_actual_text_level
+                            .take()
+                            .is_some_and(|level| actual_text_stack.len() != level && !tolerant)
+                        {
+                            return Err(Decline::InvalidNesting);
+                        }
+                        in_text = false;
+                    }
+                    "Tf" => {
+                        let [Object::Name(font_name), size_obj] = operands else {
+                            return Err(Decline::MalformedOperator);
+                        };
+                        let size =
+                            object_to_finite_f64(size_obj).ok_or(Decline::MalformedOperator)?;
+                        if state.font.is_some()
+                            && state.font_key.as_deref() == Some(font_name.as_slice())
+                            && state.font_size == size
+                        {
+                            return Ok(());
+                        }
+                        state.font_key = Some(font_name.clone());
+                        state.font_size = size;
+                        state.font = scoped_font_cache.get(font_name).cloned();
+                    }
+                    "Tc" => {
+                        state.char_spacing = single_number_operand(operands)?;
+                    }
+                    "Tw" => {
+                        state.word_spacing = single_number_operand(operands)?;
+                    }
+                    "Tz" => {
+                        state.text_h_scale = single_number_operand(operands)? / 100.0;
+                    }
+                    "TL" => {
+                        state.leading = single_number_operand(operands)?;
+                    }
+                    "Ts" => {
+                        state.text_rise = single_number_operand(operands)?;
+                    }
+                    "Tr" => {
+                        let mode_f = single_number_operand(operands)?;
+                        if mode_f.fract() != 0.0 || !(0.0..=7.0).contains(&mode_f) {
+                            return Err(Decline::MalformedOperator);
+                        }
+                        state.rendering_mode = mode_f as i64;
+                    }
+                    "Tm" => {
+                        require_in_text(in_text || tolerant)?;
+                        let m =
+                            Matrix2D::from_operands(operands).ok_or(Decline::MalformedOperator)?;
+                        state.text_matrix = m;
+                        state.text_line_matrix = m;
+                        update_advance_scale(&state, &mut chunk);
+                    }
+                    "Td" | "TD" => {
+                        require_in_text(in_text || tolerant)?;
+                        if operands.len() != 2 {
+                            return Err(Decline::MalformedOperator);
+                        }
+                        let tx =
+                            object_to_finite_f64(&operands[0]).ok_or(Decline::MalformedOperator)?;
+                        let ty =
+                            object_to_finite_f64(&operands[1]).ok_or(Decline::MalformedOperator)?;
+                        if op == "TD" {
+                            state.leading = -ty;
+                        }
+                        state.move_line(tx, ty)?;
+                    }
+                    "T*" => {
+                        require_in_text(in_text || tolerant)?;
+                        require_empty_operands(operands)?;
+                        state.carriage_return()?;
+                    }
+                    "Tj" => {
+                        require_in_text(in_text || tolerant)?;
+                        let [Object::String(bytes, _)] = operands else {
+                            return Err(Decline::MalformedOperator);
+                        };
+                        self.ensure_state_font(&mut state, resources, &mut scoped_font_cache)?;
                         self.build_text_content_item(
                             &mut state,
                             &mut current_snapshot,
@@ -703,253 +650,371 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                             &mut two_last_chars,
                             &mut two_last_chars_pos,
                             active_actual_text_mut(&mut parent_actual_text, &mut actual_text_stack),
-                            &buf,
+                            bytes,
                             0.0,
                         )?;
                     }
-                }
-                "'" => {
-                    require_in_text(in_text)?;
-                    let [Object::String(bytes, _)] = operands else {
-                        return Err(Decline::MalformedOperator);
-                    };
-                    self.ensure_state_font(&mut state, resources, &mut scoped_font_cache)?;
-                    state.carriage_return()?;
-                    self.build_text_content_item(
-                        &mut state,
-                        &mut current_snapshot,
-                        &mut chunk,
-                        &mut two_last_chars,
-                        &mut two_last_chars_pos,
-                        active_actual_text_mut(&mut parent_actual_text, &mut actual_text_stack),
-                        bytes,
-                        0.0,
-                    )?;
-                }
-                "\"" => {
-                    require_in_text(in_text)?;
-                    let [aw_obj, ac_obj, Object::String(bytes, _)] = operands else {
-                        return Err(Decline::MalformedOperator);
-                    };
-                    let aw = object_to_finite_f64(aw_obj).ok_or(Decline::MalformedOperator)?;
-                    let ac = object_to_finite_f64(ac_obj).ok_or(Decline::MalformedOperator)?;
-                    self.ensure_state_font(&mut state, resources, &mut scoped_font_cache)?;
-                    state.word_spacing = aw;
-                    state.char_spacing = ac;
-                    state.carriage_return()?;
-                    self.build_text_content_item(
-                        &mut state,
-                        &mut current_snapshot,
-                        &mut chunk,
-                        &mut two_last_chars,
-                        &mut two_last_chars_pos,
-                        active_actual_text_mut(&mut parent_actual_text, &mut actual_text_stack),
-                        bytes,
-                        0.0,
-                    )?;
-                }
-                "BMC" => {
-                    let [Object::Name(tag)] = operands else {
-                        return Err(Decline::MalformedOperator);
-                    };
-                    if marked_content_level >= self.limits.max_marked_content_depth
-                        || actual_text_stack.len() >= self.limits.max_marked_content_depth
-                    {
-                        return Err(Decline::BudgetExceeded);
-                    }
-                    let has_active_at =
-                        has_active_actual_text(&parent_actual_text, &actual_text_stack);
-                    if !self.options.apply_actual_text
-                        || self.options.include_marked_content
-                        || !has_active_at
-                    {
-                        self.flush_chunk(&mut chunk)?;
-                    }
-                    marked_content_level += 1;
-                    if self.options.include_marked_content {
-                        self.push_entry(PdfTextContentEntry::MarkedContent(PdfMarkedContent {
-                            kind: "beginMarkedContent",
-                            id: None,
-                            tag: Some(String::from_utf8_lossy(tag).into_owned()),
-                        }))?;
-                    }
-                    if self.options.apply_actual_text {
-                        actual_text_stack.push(None);
-                    }
-                }
-                "BDC" => {
-                    let [Object::Name(tag), props_arg] = operands else {
-                        return Err(Decline::MalformedOperator);
-                    };
-                    if marked_content_level >= self.limits.max_marked_content_depth
-                        || actual_text_stack.len() >= self.limits.max_marked_content_depth
-                    {
-                        return Err(Decline::BudgetExceeded);
-                    }
-                    let has_active_at =
-                        has_active_actual_text(&parent_actual_text, &actual_text_stack);
-                    let needs_mcid = self.options.include_marked_content;
-                    let needs_actual_text = self.options.apply_actual_text && !has_active_at;
-                    let props_dict = if needs_mcid || needs_actual_text {
-                        resolve_marked_content_props(document, resources, props_arg)?
-                    } else {
-                        None
-                    };
-                    if !self.options.apply_actual_text
-                        || self.options.include_marked_content
-                        || !has_active_at
-                    {
-                        self.flush_chunk(&mut chunk)?;
-                    }
-                    marked_content_level += 1;
-                    if self.options.include_marked_content {
-                        let mcid = props_dict
-                            .and_then(|d| d.get(b"MCID").ok())
-                            .and_then(|v| resolve_object(document, v))
-                            .and_then(|(_, o)| o.as_i64().ok());
-                        self.push_entry(PdfTextContentEntry::MarkedContent(PdfMarkedContent {
-                            kind: "beginMarkedContentProps",
-                            id: mcid.map(|m| format!("{}_mc{m}", self.page_id_prefix)),
-                            tag: Some(String::from_utf8_lossy(tag).into_owned()),
-                        }))?;
-                    }
-                    if self.options.apply_actual_text {
-                        if has_active_at {
-                            actual_text_stack.push(None);
-                        } else if let Some(raw_at) =
-                            props_dict.and_then(|d| d.get(b"ActualText").ok())
-                        {
-                            let (_, resolved_at) = resolve_object(document, raw_at)
-                                .ok_or(Decline::UnsupportedMarkedContent)?;
-                            match crate::types::pdf_string_to_text(resolved_at) {
-                                Some(text) => {
-                                    actual_text_stack.push(Some(ActualTextFrame {
-                                        text,
-                                        emitted: false,
-                                        saw_any_glyph: false,
-                                    }));
-                                }
-                                None => {
-                                    self.has_unsupported_actual_text = true;
-                                    actual_text_stack.push(None);
-                                }
-                            }
-                        } else {
-                            actual_text_stack.push(None);
+                    "TJ" => {
+                        require_in_text(in_text || tolerant)?;
+                        let [Object::Array(items)] = operands else {
+                            return Err(Decline::MalformedOperator);
+                        };
+                        if items.len() > self.limits.max_tj_array_len {
+                            return Err(Decline::BudgetExceeded);
                         }
-                    }
-                }
-                "EMC" => {
-                    require_empty_operands(operands)?;
-                    if marked_content_level == 0 {
-                        return Err(Decline::InvalidNesting);
-                    }
-                    if text_marked_content_level.is_some_and(|level| marked_content_level <= level)
-                    {
-                        return Err(Decline::InvalidNesting);
-                    }
-                    let closing = if self.options.apply_actual_text {
-                        actual_text_stack.pop().flatten()
-                    } else {
-                        None
-                    };
-                    if let Some(frame) = closing {
-                        self.close_actual_text_frame(frame, &mut chunk)?;
-                    } else if !self.options.apply_actual_text
-                        || self.options.include_marked_content
-                        || !has_active_actual_text(&parent_actual_text, &actual_text_stack)
-                    {
-                        self.flush_chunk(&mut chunk)?;
-                    }
-                    marked_content_level -= 1;
-                    if self.options.include_marked_content {
-                        self.push_entry(PdfTextContentEntry::MarkedContent(PdfMarkedContent {
-                            kind: "endMarkedContent",
-                            id: None,
-                            tag: None,
-                        }))?;
-                    }
-                }
-                "MP" => {
-                    if !matches!(operands, [Object::Name(_)]) {
-                        return Err(Decline::MalformedOperator);
-                    }
-                }
-                "DP" => {
-                    if !matches!(
-                        operands,
-                        [Object::Name(_), Object::Name(_) | Object::Dictionary(_)]
-                    ) {
-                        return Err(Decline::MalformedOperator);
-                    }
-                }
-                "Do" => {
-                    if in_text {
-                        return Err(Decline::InvalidNesting);
-                    }
-                    let [Object::Name(xobj_name)] = operands else {
-                        return Err(Decline::MalformedOperator);
-                    };
-                    self.flush_chunk(&mut chunk)?;
-                    let raw_xobj = resources
-                        .xobjects
-                        .get(xobj_name)
-                        .ok_or(Decline::UnsupportedXObject)?;
-                    let (xobj_id, xobj_stream) =
-                        resolve_stream(document, raw_xobj).ok_or(Decline::UnsupportedXObject)?;
-                    let subtype = xobj_stream
-                        .dict
-                        .get(b"Subtype")
-                        .ok()
-                        .and_then(|v| resolve_name(document, v))
-                        .ok_or(Decline::UnsupportedXObject)?;
-                    match subtype {
-                        b"Image" | b"PS" => {}
-                        b"Form" => {
-                            let active_scope = active_actual_text_mut(
-                                &mut parent_actual_text,
-                                &mut actual_text_stack,
-                            );
-                            self.walk_form_xobject(
-                                xobj_stream,
-                                xobj_id,
-                                &state,
-                                resources,
-                                active_scope,
+                        self.ensure_state_font(&mut state, resources, &mut scoped_font_cache)?;
+                        let is_vertical = state
+                            .font
+                            .as_ref()
+                            .ok_or(Decline::ShowWithoutFont)?
+                            .is_vertical();
+                        let space_factor =
+                            (if is_vertical { 1.0 } else { -1.0 }) * state.font_size / 1000.0;
+                        let mut buf: Vec<u8> = Vec::new();
+                        for item in items {
+                            match item {
+                                Object::String(s, _) => buf.extend_from_slice(s),
+                                Object::Integer(_) | Object::Real(_) => {
+                                    let num = object_to_finite_f64(item)
+                                        .ok_or(Decline::MalformedOperator)?;
+                                    if num != 0.0 {
+                                        let run = std::mem::take(&mut buf);
+                                        self.build_text_content_item(
+                                            &mut state,
+                                            &mut current_snapshot,
+                                            &mut chunk,
+                                            &mut two_last_chars,
+                                            &mut two_last_chars_pos,
+                                            active_actual_text_mut(
+                                                &mut parent_actual_text,
+                                                &mut actual_text_stack,
+                                            ),
+                                            &run,
+                                            num * space_factor,
+                                        )?;
+                                    }
+                                }
+                                _ => return Err(Decline::MalformedOperator),
+                            }
+                        }
+                        if !buf.is_empty() {
+                            self.build_text_content_item(
+                                &mut state,
+                                &mut current_snapshot,
+                                &mut chunk,
+                                &mut two_last_chars,
+                                &mut two_last_chars_pos,
+                                active_actual_text_mut(
+                                    &mut parent_actual_text,
+                                    &mut actual_text_stack,
+                                ),
+                                &buf,
+                                0.0,
                             )?;
                         }
-                        _ => return Err(Decline::UnsupportedXObject),
+                    }
+                    "'" => {
+                        require_in_text(in_text || tolerant)?;
+                        let [Object::String(bytes, _)] = operands else {
+                            return Err(Decline::MalformedOperator);
+                        };
+                        self.ensure_state_font(&mut state, resources, &mut scoped_font_cache)?;
+                        state.carriage_return()?;
+                        self.build_text_content_item(
+                            &mut state,
+                            &mut current_snapshot,
+                            &mut chunk,
+                            &mut two_last_chars,
+                            &mut two_last_chars_pos,
+                            active_actual_text_mut(&mut parent_actual_text, &mut actual_text_stack),
+                            bytes,
+                            0.0,
+                        )?;
+                    }
+                    "\"" => {
+                        require_in_text(in_text || tolerant)?;
+                        let [aw_obj, ac_obj, Object::String(bytes, _)] = operands else {
+                            return Err(Decline::MalformedOperator);
+                        };
+                        let aw = object_to_finite_f64(aw_obj).ok_or(Decline::MalformedOperator)?;
+                        let ac = object_to_finite_f64(ac_obj).ok_or(Decline::MalformedOperator)?;
+                        self.ensure_state_font(&mut state, resources, &mut scoped_font_cache)?;
+                        state.word_spacing = aw;
+                        state.char_spacing = ac;
+                        state.carriage_return()?;
+                        self.build_text_content_item(
+                            &mut state,
+                            &mut current_snapshot,
+                            &mut chunk,
+                            &mut two_last_chars,
+                            &mut two_last_chars_pos,
+                            active_actual_text_mut(&mut parent_actual_text, &mut actual_text_stack),
+                            bytes,
+                            0.0,
+                        )?;
+                    }
+                    "BMC" => {
+                        let [Object::Name(tag)] = operands else {
+                            return Err(Decline::MalformedOperator);
+                        };
+                        if marked_content_level >= self.limits.max_marked_content_depth
+                            || actual_text_stack.len() >= self.limits.max_marked_content_depth
+                        {
+                            return Err(Decline::BudgetExceeded);
+                        }
+                        let has_active_at =
+                            has_active_actual_text(&parent_actual_text, &actual_text_stack);
+                        if !self.options.apply_actual_text
+                            || self.options.include_marked_content
+                            || !has_active_at
+                        {
+                            self.flush_chunk(&mut chunk)?;
+                        }
+                        marked_content_level += 1;
+                        if self.options.include_marked_content {
+                            self.push_entry(PdfTextContentEntry::MarkedContent(
+                                PdfMarkedContent {
+                                    kind: "beginMarkedContent",
+                                    id: None,
+                                    tag: Some(String::from_utf8_lossy(tag).into_owned()),
+                                },
+                            ))?;
+                        }
+                        if self.options.apply_actual_text {
+                            actual_text_stack.push(None);
+                        }
+                    }
+                    "BDC" => {
+                        let [Object::Name(tag), props_arg] = operands else {
+                            return Err(Decline::MalformedOperator);
+                        };
+                        if marked_content_level >= self.limits.max_marked_content_depth
+                            || actual_text_stack.len() >= self.limits.max_marked_content_depth
+                        {
+                            return Err(Decline::BudgetExceeded);
+                        }
+                        let has_active_at =
+                            has_active_actual_text(&parent_actual_text, &actual_text_stack);
+                        let needs_mcid = self.options.include_marked_content;
+                        let needs_actual_text = self.options.apply_actual_text && !has_active_at;
+                        let props_dict = if needs_mcid || needs_actual_text {
+                            resolve_marked_content_props(document, resources, props_arg)?
+                        } else {
+                            None
+                        };
+                        if !self.options.apply_actual_text
+                            || self.options.include_marked_content
+                            || !has_active_at
+                        {
+                            self.flush_chunk(&mut chunk)?;
+                        }
+                        marked_content_level += 1;
+                        if self.options.include_marked_content {
+                            let mcid = props_dict
+                                .and_then(|d| d.get(b"MCID").ok())
+                                .and_then(|v| resolve_object(document, v))
+                                .and_then(|(_, o)| o.as_i64().ok());
+                            self.push_entry(PdfTextContentEntry::MarkedContent(
+                                PdfMarkedContent {
+                                    kind: "beginMarkedContentProps",
+                                    id: mcid.map(|m| format!("{}_mc{m}", self.page_id_prefix)),
+                                    tag: Some(String::from_utf8_lossy(tag).into_owned()),
+                                },
+                            ))?;
+                        }
+                        if self.options.apply_actual_text {
+                            if has_active_at {
+                                actual_text_stack.push(None);
+                            } else if let Some(raw_at) =
+                                props_dict.and_then(|d| d.get(b"ActualText").ok())
+                            {
+                                let (_, resolved_at) = resolve_object(document, raw_at)
+                                    .ok_or(Decline::UnsupportedMarkedContent)?;
+                                match crate::types::pdf_string_to_text(resolved_at) {
+                                    Some(text) => {
+                                        actual_text_stack.push(Some(ActualTextFrame {
+                                            text,
+                                            emitted: false,
+                                            saw_any_glyph: false,
+                                        }));
+                                    }
+                                    None => {
+                                        self.has_unsupported_actual_text = true;
+                                        actual_text_stack.push(None);
+                                    }
+                                }
+                            } else {
+                                actual_text_stack.push(None);
+                            }
+                        }
+                    }
+                    "EMC" => {
+                        require_empty_operands(operands)?;
+                        if marked_content_level == 0 {
+                            return Err(Decline::InvalidNesting);
+                        }
+                        if !tolerant
+                            && text_marked_content_level
+                                .is_some_and(|level| marked_content_level <= level)
+                        {
+                            return Err(Decline::InvalidNesting);
+                        }
+                        let closing = if self.options.apply_actual_text {
+                            actual_text_stack.pop().flatten()
+                        } else {
+                            None
+                        };
+                        if let Some(frame) = closing {
+                            self.close_actual_text_frame(frame, &mut chunk)?;
+                        } else if !self.options.apply_actual_text
+                            || self.options.include_marked_content
+                            || !has_active_actual_text(&parent_actual_text, &actual_text_stack)
+                        {
+                            self.flush_chunk(&mut chunk)?;
+                        }
+                        marked_content_level -= 1;
+                        if self.options.include_marked_content {
+                            self.push_entry(PdfTextContentEntry::MarkedContent(
+                                PdfMarkedContent {
+                                    kind: "endMarkedContent",
+                                    id: None,
+                                    tag: None,
+                                },
+                            ))?;
+                        }
+                    }
+                    "MP" => {
+                        if !matches!(operands, [Object::Name(_)]) {
+                            return Err(Decline::MalformedOperator);
+                        }
+                    }
+                    "DP" => {
+                        if !matches!(
+                            operands,
+                            [Object::Name(_), Object::Name(_) | Object::Dictionary(_)]
+                        ) {
+                            return Err(Decline::MalformedOperator);
+                        }
+                    }
+                    "Do" => {
+                        if in_text && !tolerant {
+                            return Err(Decline::InvalidNesting);
+                        }
+                        let [Object::Name(xobj_name)] = operands else {
+                            return Err(Decline::MalformedOperator);
+                        };
+                        self.flush_chunk(&mut chunk)?;
+                        let raw_xobj = resources
+                            .xobjects
+                            .get(xobj_name)
+                            .ok_or(Decline::UnsupportedXObject)?;
+                        let (xobj_id, xobj_stream) = resolve_stream(document, raw_xobj)
+                            .ok_or(Decline::UnsupportedXObject)?;
+                        let subtype = xobj_stream
+                            .dict
+                            .get(b"Subtype")
+                            .ok()
+                            .and_then(|v| resolve_name(document, v))
+                            .ok_or(Decline::UnsupportedXObject)?;
+                        match subtype {
+                            b"Image" | b"PS" => {}
+                            b"Form" => {
+                                let active_scope = active_actual_text_mut(
+                                    &mut parent_actual_text,
+                                    &mut actual_text_stack,
+                                );
+                                self.walk_form_xobject(
+                                    xobj_stream,
+                                    xobj_id,
+                                    &state,
+                                    resources,
+                                    active_scope,
+                                )?;
+                            }
+                            _ => return Err(Decline::UnsupportedXObject),
+                        }
+                    }
+                    "BX" => {
+                        require_empty_operands(operands)?;
+                        if compat_depth >= self.limits.max_compat_depth {
+                            return Err(Decline::BudgetExceeded);
+                        }
+                        compat_depth += 1;
+                    }
+                    "EX" => {
+                        require_empty_operands(operands)?;
+                        if compat_depth == 0 {
+                            return Err(Decline::InvalidNesting);
+                        }
+                        compat_depth -= 1;
+                    }
+                    // Known non-text PDF graphics/path/color/inline-image operators.
+                    "w" | "J" | "j" | "M" | "d" | "ri" | "i" | "m" | "l" | "c" | "v" | "y"
+                    | "h" | "re" | "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n"
+                    | "W" | "W*" | "CS" | "cs" | "SC" | "SCN" | "sc" | "scn" | "G" | "g" | "RG"
+                    | "rg" | "K" | "k" | "sh" | "BI" => {}
+                    _ if compat_depth > 0 => {}
+                    _ => return Err(Decline::MalformedOperator),
+                }
+                Ok(())
+            })();
+            match outcome {
+                // Other viewers ignore an operator that closes what is not open.
+                Err(Decline::InvalidNesting) if tolerant => {}
+                Err(Decline::MalformedOperator | Decline::ShowWithoutFont) if tolerant => {
+                    self.has_uncounted_text = true;
+                    self.note_gap(&mut chunk, &mut two_last_chars, &mut two_last_chars_pos)?;
+                    // The text after a lost font operator is in an unknown font.
+                    if op == "Tf"
+                        || matches!(
+                            operands,
+                            [Object::Name(_), Object::Integer(_) | Object::Real(_)]
+                        )
+                    {
+                        state.font_key = None;
+                        state.font = None;
+                    }
+                    if matches!(op, "Tj" | "TJ" | "'" | "\"") {
+                        // How far the lost text went is unknown, but it began
+                        // here. Half an em stands for its first character.
+                        let (matrix, down) = if matches!(op, "'" | "\"") {
+                            (state.text_line_matrix, -state.leading)
+                        } else {
+                            (state.text_matrix, 0.0)
+                        };
+                        let middle = 0.25 * state.font_size;
+                        let (x, y) = match &state.font {
+                            Some(font) if font.is_vertical() => (0.0, down - middle),
+                            _ => (middle * state.text_h_scale, down),
+                        };
+                        self.note_lost_text(&state, matrix, x, y)?;
                     }
                 }
-                "BX" => {
-                    require_empty_operands(operands)?;
-                    if compat_depth >= self.limits.max_compat_depth {
-                        return Err(Decline::BudgetExceeded);
-                    }
-                    compat_depth += 1;
-                }
-                "EX" => {
-                    require_empty_operands(operands)?;
-                    if compat_depth == 0 {
-                        return Err(Decline::InvalidNesting);
-                    }
-                    compat_depth -= 1;
-                }
-                // Known non-text PDF graphics/path/color/inline-image operators.
-                "w" | "J" | "j" | "M" | "d" | "ri" | "i" | "m" | "l" | "c" | "v" | "y" | "h"
-                | "re" | "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" | "W"
-                | "W*" | "CS" | "cs" | "SC" | "SCN" | "sc" | "scn" | "G" | "g" | "RG" | "rg"
-                | "K" | "k" | "sh" | "BI" => {}
-                _ if compat_depth > 0 => {}
-                _ => return Err(Decline::MalformedOperator),
+                outcome => outcome?,
             }
         }
 
-        if in_text || !stack.is_empty() || marked_content_level != 0 || compat_depth != 0 {
+        if !tolerant
+            && (in_text || !stack.is_empty() || marked_content_level != 0 || compat_depth != 0)
+        {
             return Err(Decline::InvalidNesting);
         }
 
+        while let Some(frame) = actual_text_stack.pop() {
+            if let Some(frame) = frame {
+                self.close_actual_text_frame(frame, &mut chunk)?;
+            }
+        }
         self.flush_chunk(&mut chunk)?;
+        if self.options.include_marked_content {
+            for _ in 0..marked_content_level {
+                self.push_entry(PdfTextContentEntry::MarkedContent(PdfMarkedContent {
+                    kind: "endMarkedContent",
+                    id: None,
+                    tag: None,
+                }))?;
+            }
+        }
         Ok(())
     }
 
@@ -1017,7 +1082,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             .checked_sub(bytes.len())
             .ok_or(Decline::BudgetExceeded)?;
 
-        let operations = parse_content_strict(&mut bytes)?;
+        let operations = parse_content(&mut bytes, self.options)?;
 
         let mut child_state = parent_state.clone();
         child_state.ctm = form_matrix.concat_onto(parent_state.ctm)?;
@@ -1036,6 +1101,25 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             self.form_path.pop();
         }
         result
+    }
+
+    /// Tells the links that text is missing at a point of the text space.
+    // One copy: the web modules are close to their size limit.
+    #[inline(never)]
+    fn note_lost_text(
+        &mut self,
+        state: &TextState,
+        text_matrix: Matrix2D,
+        x: f64,
+        y: f64,
+    ) -> Result<(), Decline> {
+        let Some(intersector) = self.intersector.as_deref_mut() else {
+            return Ok(());
+        };
+        let at = text_matrix
+            .translate_local(x, y + state.text_rise)?
+            .concat_onto(state.ctm)?;
+        intersector.add_unmapped_glyph(at.e, at.f)
     }
 
     fn ensure_state_font(
@@ -1120,7 +1204,11 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         let scale = font.advance_scale(state.font_size)?;
 
         if let Some(at_frame) = active_actual_text {
-            let glyphs = font.measure_codes_for_actual_text(raw_bytes, &mut self.glyphs_left)?;
+            let glyphs = font.measure_codes_for_actual_text(
+                raw_bytes,
+                &mut self.glyphs_left,
+                self.options.omit_unmapped_text,
+            )?;
             let count = glyphs.len();
             for (i, (code, glyph_width)) in glyphs.into_iter().enumerate() {
                 at_frame.saw_any_glyph = true;
@@ -1256,12 +1344,14 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 }
                 if category.is_whitespace || omitted {
                     if omitted {
-                        self.has_unmapped_text = true;
-                        self.flush_chunk(chunk)?;
-                        reset_last_chars(two_last_chars, two_last_chars_pos);
-                        if self.text_end == TextEnd::Word {
-                            self.text_end = TextEnd::Omission;
-                        }
+                        self.unmapped_glyphs += 1;
+                        let (x, y) = if vertical {
+                            (0.0, 0.5 * scaled_dim)
+                        } else {
+                            (0.5 * scaled_dim * state.text_h_scale, 0.0)
+                        };
+                        self.note_lost_text(state, state.text_matrix, x, y)?;
+                        self.note_gap(chunk, two_last_chars, two_last_chars_pos)?;
                     } else {
                         if self.options.include_char_metrics
                             && !vertical
@@ -1426,9 +1516,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             chunk.total_height = 0.0;
             chunk.vertical = true;
         }
-        let scale_line_x = state.text_line_matrix.a.hypot(state.text_line_matrix.b);
-        let scale_ctm_x = state.ctm.a.hypot(state.ctm.b);
-        chunk.text_advance_scale = scale_ctm_x * scale_line_x;
+        chunk.text_advance_scale = advance_scale(state, chunk.vertical);
         let fs = state.font_size;
         chunk.tracking_space_min = fs * TRACKING_SPACE_FACTOR;
         chunk.not_a_space = fs * NOT_A_SPACE_FACTOR;
@@ -1459,7 +1547,9 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         let (min_x, max_x) = (vx0.min(vx1), vx0.max(vx1));
         let (min_y, max_y) = (vy0.min(vy1), vy0.max(vy1));
         if is_vertical {
-            if pos_x < min_x || pos_x > max_x || pos_y + glyph_width < min_y || pos_y > max_y {
+            // The advance points down, so page units matter here.
+            let end = pos_y + glyph_width * advance_scale(state, true);
+            if pos_x < min_x || pos_x > max_x || end < min_y || pos_y > max_y {
                 return Ok(false);
             }
         } else if pos_x + glyph_width < min_x || pos_x > max_x || pos_y < min_y || pos_y > max_y {
@@ -1856,6 +1946,24 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         self.push_entry(PdfTextContentEntry::Item(item))
     }
 
+    /// Text may be missing here, so the words around this place stay apart.
+    // One copy: the web modules are close to their size limit.
+    #[inline(never)]
+    fn note_gap(
+        &mut self,
+        chunk: &mut PendingChunk,
+        two_last_chars: &mut [char; 2],
+        two_last_chars_pos: &mut usize,
+    ) -> Result<(), Decline> {
+        self.has_unmapped_text = true;
+        self.flush_chunk(chunk)?;
+        reset_last_chars(two_last_chars, two_last_chars_pos);
+        if self.text_end == TextEnd::Word {
+            self.text_end = TextEnd::Omission;
+        }
+        Ok(())
+    }
+
     fn close_actual_text_frame(
         &mut self,
         frame: ActualTextFrame,
@@ -1869,13 +1977,24 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
     }
 }
 
+/// Page units per text unit along the writing direction.
+fn advance_scale(state: &TextState, vertical: bool) -> f64 {
+    let (ctm, line) = (state.ctm, state.text_line_matrix);
+    let (x, y) = if vertical {
+        (line.c, line.d)
+    } else {
+        (line.a, line.b)
+    };
+    // Turned text can stand on a page that is scaled in one direction only.
+    // Then the product of the two lengths is not the length of the product.
+    (x * ctm.a + y * ctm.c).hypot(x * ctm.b + y * ctm.d)
+}
+
 fn update_advance_scale(state: &TextState, chunk: &mut PendingChunk) {
     if !chunk.initialized {
         return;
     }
-    let scale_line_x = state.text_line_matrix.a.hypot(state.text_line_matrix.b);
-    let scale_ctm_x = state.ctm.a.hypot(state.ctm.b);
-    let scale_factor = scale_ctm_x * scale_line_x;
+    let scale_factor = advance_scale(state, chunk.vertical);
     if scale_factor == chunk.text_advance_scale {
         return;
     }

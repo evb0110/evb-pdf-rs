@@ -15,7 +15,7 @@ use crate::pdf_source::{
 use crate::pdf_writer::BoundedPdfWriter;
 use crate::types::{
     domain_error, page_tree_node_kind, parse_json_sidecar_bytes, pdf_string_to_text,
-    PageTreeNodeKind, PdfObjectSource, Result, PAGE_TREE_DEPTH_LIMIT,
+    viewer_page_tree_depth_limit, PageTreeNodeKind, PdfObjectSource, Result,
 };
 use crate::viewer_text::{read_page_text_with_cache, TextOptions, MAX_OUTPUT_JSON_BYTES};
 use evb_pdf_wasm_support::NativeErrorCode;
@@ -449,7 +449,7 @@ impl<S: ByteSource + ?Sized> TargetedLoader<'_, '_, S> {
         let mut index = 0_u64;
         let mut seen = HashSet::from([id]);
         let mut leaf = true;
-        for _ in 0..PAGE_TREE_DEPTH_LIMIT {
+        for _ in 0..viewer_page_tree_depth_limit(count) {
             let Ok(parent) = node.get(b"Parent").and_then(Object::as_reference) else {
                 return Ok(None);
             };

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use lopdf::{content::Operation, Dictionary, Document, Object, ObjectId, Stream};
 
-use super::{Decline, MAX_REF_DEPTH, MAX_RESOURCE_ENTRIES};
+use super::{Decline, TextOptions, MAX_REF_DEPTH, MAX_RESOURCE_ENTRIES};
 use crate::font_metrics::decode_stream_strict;
 use crate::pdf_source::{ByteSource, SourcePdf};
 
@@ -102,14 +102,22 @@ pub(super) fn read_and_decode_stream<S: ByteSource>(
     decode_stream_strict(&pdf.document, &loaded, decoded_limit).ok_or(Decline::StreamReadOrBudget)
 }
 
-/// Strictly reads a complete PDF content stream through EOF, one operation at
-/// a time.
-pub(super) fn parse_content_strict(
-    bytes: &mut Vec<u8>,
-) -> Result<impl Iterator<Item = Result<Operation, Decline>> + '_, Decline> {
-    Ok(crate::content_parse::complete_content_operations(bytes)
-        .map_err(|_| Decline::IncompleteContentStream)?
-        .map(|operation| operation.map_err(|_| Decline::IncompleteContentStream)))
+/// Reads a PDF content stream one operation at a time: complete through EOF,
+/// or the readable parts of it where `options` ask for them.
+pub(super) fn parse_content<'a>(
+    bytes: &'a mut Vec<u8>,
+    options: &TextOptions,
+) -> Result<Box<dyn Iterator<Item = Result<Operation, Decline>> + 'a>, Decline> {
+    let refuse = |_| Decline::IncompleteContentStream;
+    Ok(if options.keeps_readable_text() {
+        let operations =
+            crate::content_parse::readable_content_operations(bytes).map_err(refuse)?;
+        Box::new(operations.map(move |operation| operation.map_err(refuse)))
+    } else {
+        let operations =
+            crate::content_parse::complete_content_operations(bytes).map_err(refuse)?;
+        Box::new(operations.map(move |operation| operation.map_err(refuse)))
+    })
 }
 
 /// 2D affine transform in PDF row-vector convention `[a b c d e f]`.

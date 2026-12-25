@@ -1,13 +1,14 @@
 //! The slice's image cache must never change pixels: every case here renders
 //! through the slice and through stock hayro 0.10.0 and compares them.
 
+use evb_pdf_wasm_support::NativeErrorCode;
 use hayro::hayro_interpret::{InterpreterSettings, RenderContent};
 use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::Affine;
 use hayro::vello_cpu::peniko::ImageAlphaType;
-use hayro::vello_cpu::{Pixmap, RenderContext, RenderSettings as VelloRenderSettings, Resources};
+use hayro::vello_cpu::{RenderContext, RenderSettings as VelloRenderSettings, Resources};
 
-use super::{rasterizer_settings, SinglePageSlice, TileBackground, TileSession};
+use super::{SinglePageSlice, TileBackground, TileSession};
 
 /// The tile renderer before it owned image decoding: stock hayro with a fresh cache.
 fn stock_render(pdf: &[u8], w: u16, h: u16, bg: TileBackground, matrix: [f64; 6]) -> Vec<u8> {
@@ -39,10 +40,9 @@ fn stock_render(pdf: &[u8], w: u16, h: u16, bg: TileBackground, matrix: [f64; 6]
         &mut ctx,
         Affine::new(matrix),
     );
-    ctx.flush();
-    let mut pixmap = Pixmap::new(w, h);
-    ctx.render_with(&mut pixmap, &mut Resources::new(), rasterizer_settings(bg));
-    pixmap.take_rgba8(match bg {
+    let mut pixmap = None;
+    super::paint(&mut ctx, &mut pixmap, bg, &mut Resources::new());
+    pixmap.unwrap().take_rgba8(match bg {
         TileBackground::Transparent => ImageAlphaType::Alpha,
         TileBackground::OpaqueWhite => ImageAlphaType::AlphaPremultiplied,
     })
@@ -154,7 +154,7 @@ fn assert_tiles_match_stock(
                 -f64::from(x),
                 media.1 * zoom - f64::from(y),
             ];
-            let ours = slice.render_tile(w, h, bg, matrix).unwrap();
+            let (ours, _) = slice.render_tile(w, h, bg, matrix).unwrap().shown();
             let stock = stock_render(pdf, w as u16, h as u16, bg, matrix);
             assert!(
                 ours == stock,
@@ -275,7 +275,10 @@ fn jpx_soft_mask_is_decoded_at_each_draw_size() {
     let mut slice = SinglePageSlice::open(pdf.clone()).unwrap();
     let matrix = [1.0, 0.0, 0.0, -1.0, 0.0, 128.0];
     let bg = TileBackground::OpaqueWhite;
-    let ours = slice.render_tile(144, 128, bg, matrix).unwrap();
+    let ours = slice
+        .render_tile(144, 128, bg, matrix)
+        .and_then(crate::Rendered::complete)
+        .unwrap();
     assert!(ours == stock_render(&pdf, 144, 128, bg, matrix));
 }
 
@@ -318,6 +321,7 @@ fn draw_dependent_decodes_are_not_reused() {
     for _ in 0..2 {
         let ours = slice
             .render_tile(160, 40, TileBackground::OpaqueWhite, matrix)
+            .and_then(crate::Rendered::complete)
             .unwrap();
         assert!(ours == stock_render(&pdf, 160, 40, TileBackground::OpaqueWhite, matrix));
     }
@@ -335,6 +339,7 @@ fn draw_dependent_decodes_are_not_reused() {
     for _ in 0..2 {
         let ours = slice
             .render_tile(160, 40, TileBackground::OpaqueWhite, matrix)
+            .and_then(crate::Rendered::complete)
             .unwrap();
         assert!(ours == stock_render(&pdf, 160, 40, TileBackground::OpaqueWhite, matrix));
     }
@@ -439,7 +444,10 @@ fn tile_region_path_differs_from_stock_only_by_sample_rounding() {
                     }
                     let (w, h) = (tile_w.min(full_w - x), tile_h.min(full_h - y));
                     let matrix = Affine::translate((-f64::from(x), -f64::from(y))) * full;
-                    let ours = slice.render_tile(w, h, bg, matrix.as_coeffs()).unwrap();
+                    let ours = slice
+                        .render_tile(w, h, bg, matrix.as_coeffs())
+                        .and_then(crate::Rendered::complete)
+                        .unwrap();
                     let stock = stock_render(&bytes, w as u16, h as u16, bg, matrix.as_coeffs());
                     if ours == stock {
                         continue;
@@ -572,6 +580,7 @@ fn decoded_retention_respects_tight_budget_and_releases_on_close() {
     let fit_matrix = [1.0, 0.0, 0.0, -1.0, 0.0, 160.0];
     let ours_fit = fit_slice
         .render_tile(120, 160, TileBackground::OpaqueWhite, fit_matrix)
+        .and_then(crate::Rendered::complete)
         .unwrap();
     let stock_fit = stock_render(&pdf, 120, 160, TileBackground::OpaqueWhite, fit_matrix);
     assert_eq!(ours_fit, stock_fit);
@@ -625,6 +634,7 @@ fn jpx_nearby_scales_share_single_decoded_entry_and_match_stock() {
         let matrix = [zoom, 0.0, 0.0, -zoom, 0.0, 128.0 * zoom];
         let ours = slice
             .render_tile(w, w, TileBackground::OpaqueWhite, matrix)
+            .and_then(crate::Rendered::complete)
             .unwrap();
         let stock = stock_render(
             &pdf,
@@ -743,6 +753,7 @@ fn direct_blit_matches_stock_for_margined_rot90_stencil_overwritten_ocr_and_roi(
     ] {
         let ours = rot_slice
             .render_tile(200, 200, TileBackground::OpaqueWhite, matrix)
+            .and_then(crate::Rendered::complete)
             .unwrap();
         let stock = stock_render(&ocr_pdf, 200, 200, TileBackground::OpaqueWhite, matrix);
         assert_eq!(ours, stock, "rot90 matrix {matrix:?} diverged from stock");
@@ -781,6 +792,7 @@ fn direct_blit_matches_stock_for_margined_rot90_stencil_overwritten_ocr_and_roi(
     let m = [z2, 0.0, 0.0, -z2, -cx, 842.0 * z2 - cy];
     let ours = large_slice
         .render_tile(1024, 1024, TileBackground::OpaqueWhite, m)
+        .and_then(crate::Rendered::complete)
         .unwrap();
     let stock = stock_render(&large_pdf, 1024, 1024, TileBackground::OpaqueWhite, m);
     assert_eq!(
@@ -832,6 +844,7 @@ fn compact_luma_cache_rotation_reuse_and_cover_image_fallbacks() {
         let m = [0.0, 1.0, 1.0, 0.0, -tx, -ty];
         let ours = slice
             .render_tile(101, 81, TileBackground::OpaqueWhite, m)
+            .and_then(crate::Rendered::complete)
             .unwrap();
         let stock = stock_render(&pdf, 101, 81, TileBackground::OpaqueWhite, m);
         assert_eq!(ours, stock, "compact Luma rot90 ({tx},{ty}) diverged");
@@ -869,6 +882,7 @@ fn compact_luma_cache_rotation_reuse_and_cover_image_fallbacks() {
     assert_eq!(
         cover_slice
             .render_tile(200, 160, TileBackground::OpaqueWhite, rot_m)
+            .and_then(crate::Rendered::complete)
             .unwrap(),
         stock_render(&cover_ocr_pdf, 200, 160, TileBackground::OpaqueWhite, rot_m)
     );
@@ -945,8 +959,14 @@ fn desktop_cache_retains_a_300_dpi_rgb_plane_across_tiles() {
         for x in [0.0, -256.0] {
             let matrix = [1.0, 0.0, 0.0, -1.0, x, height as f64];
             let bg = TileBackground::OpaqueWhite;
-            let expected = standard.render_tile(256, 128, bg, matrix).unwrap();
-            let pixels = desktop.render_tile(256, 128, bg, matrix).unwrap();
+            let expected = standard
+                .render_tile(256, 128, bg, matrix)
+                .and_then(crate::Rendered::complete)
+                .unwrap();
+            let pixels = desktop
+                .render_tile(256, 128, bg, matrix)
+                .and_then(crate::Rendered::complete)
+                .unwrap();
             assert_eq!(pixels, expected);
             assert_eq!(&pixels[..4], &[91, 91, 91, 255]);
             assert_eq!(standard.image_cache_stats(), (0, 0, 0));
@@ -997,8 +1017,13 @@ fn a_held_oversized_picture_draws_the_same_tiles_and_is_freed_on_request() {
             tile[5] -= y;
             let bg = TileBackground::OpaqueWhite;
             assert_eq!(
-                held.render_tile(64, 64, bg, tile).unwrap(),
-                plain.render_tile(64, 64, bg, tile).unwrap()
+                held.render_tile(64, 64, bg, tile)
+                    .and_then(crate::Rendered::complete)
+                    .unwrap(),
+                plain
+                    .render_tile(64, 64, bg, tile)
+                    .and_then(crate::Rendered::complete)
+                    .unwrap()
             );
             assert_eq!(plain.retained_bytes(), kept);
             assert_eq!(held.retained_bytes(), kept + gray.len());
@@ -1016,42 +1041,74 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
         "../tests/fixtures/large-red-blue.jpg.zlib"
     ))
     .unwrap();
-    let pdf = |height, extra| {
+    let picture = |height, colors: &str, extra: &str| {
         page_pdf(
-            vec![stream(
-                &format!(
-                    "/Type /XObject /Subtype /Image /Width 10000 /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode {extra}"
+            vec![
+                stream(
+                    &format!(
+                        "/Type /XObject /Subtype /Image /Width 10000 /Height {height} /ColorSpace {colors} /BitsPerComponent 8 {extra}"
+                    ),
+                    &jpeg,
                 ),
-                &jpeg,
-            )],
+                stream("/N 3", b"no profile"),
+            ],
             (1000.0, 1600.0),
             "/XObject << /Im 1 0 R >>",
             "q 1000 0 0 1600 0 0 cm /Im Do Q",
         )
     };
-    let mut slice = SinglePageSlice::open(pdf(16000, "")).unwrap();
-    let fit = slice
-        .render_tile(
-            100,
-            160,
-            TileBackground::OpaqueWhite,
-            [0.1, 0.0, 0.0, -0.1, 0.0, 160.0],
-        )
-        .unwrap();
+    let pdf =
+        |height, extra: &str| picture(height, "/DeviceRGB", &format!("/Filter /DCTDecode {extra}"));
+    let fit = |pdf| {
+        SinglePageSlice::open(pdf)
+            .unwrap()
+            .render_tile(
+                100,
+                160,
+                TileBackground::OpaqueWhite,
+                [0.1, 0.0, 0.0, -0.1, 0.0, 160.0],
+            )
+            .and_then(crate::Rendered::complete)
+            .unwrap()
+    };
+    let whole = fit(pdf(16000, ""));
     let red = |pixel: &[u8]| pixel[0] > 185 && pixel[2] < 35 && pixel[3] == 255;
     let blue = |pixel: &[u8]| pixel[0] < 30 && pixel[2] > 195 && pixel[3] == 255;
-    assert!(red(&fit[(40 * 100 + 50) * 4..][..4]));
-    assert!(blue(&fit[(120 * 100 + 50) * 4..][..4]));
+    assert!(red(&whole[(40 * 100 + 50) * 4..][..4]));
+    assert!(blue(&whole[(120 * 100 + 50) * 4..][..4]));
 
-    let zoom = slice
+    let zoom = SinglePageSlice::open(pdf(16000, ""))
+        .unwrap()
         .render_tile(
             32,
             32,
             TileBackground::OpaqueWhite,
             [10.0, 0.0, 0.0, -10.0, -5000.0, 7900.0],
         )
+        .and_then(crate::Rendered::complete)
         .unwrap();
     assert!(zoom.chunks_exact(4).all(blue));
+
+    // Colours behind an unusable profile are those of the JPEG. Calibrated
+    // ones match a small picture that takes the ordinary path.
+    let filters = "/Filter [/DCTDecode] /DecodeParms [<< /ColorTransform 1 >>]";
+    assert!(fit(picture(16000, "[/ICCBased 2 0 R]", filters)) == whole);
+    let calibrated = "[/CalRGB << /WhitePoint [.9505 1 1.089] /Gamma [1 1 1] >>]";
+    let shown = fit(picture(16000, calibrated, filters));
+    assert!(shown != whole);
+    for y in [40, 120] {
+        let at = (y * 100 + 50) * 4;
+        let sample = page_pdf(
+            vec![stream(
+                &format!("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace {calibrated} /BitsPerComponent 8"),
+                &whole[at..at + 3],
+            )],
+            (1000.0, 1600.0),
+            "/XObject << /Im 1 0 R >>",
+            "q 1000 0 0 1600 0 0 cm /Im Do Q",
+        );
+        assert_eq!(shown[at..at + 4], fit(sample)[at..at + 4]);
+    }
 
     let exceeded = SinglePageSlice::open(pdf(16001, "")).unwrap_err();
     assert!(exceeded.message.contains("10000x16001 (160010000 px)"));
@@ -1059,4 +1116,126 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
     assert!(SinglePageSlice::open(pdf(15999, "")).is_err());
     let masked = SinglePageSlice::open(pdf(16000, "/Mask [0 0 0 0 0 0]")).unwrap_err();
     assert!(masked.message.contains("64000000 px ceiling"));
+}
+
+/// The tile lies beside a picture of 160 megapixels, so nothing but the
+/// question whether the picture is cut reads its data.
+#[test]
+fn a_request_can_be_cancelled_while_a_large_jpeg_is_judged() {
+    let jpeg = miniz_oxide::inflate::decompress_to_vec_zlib(include_bytes!(
+        "../tests/fixtures/large-red-blue.jpg.zlib"
+    ))
+    .unwrap();
+    // Allowed budget checks before the request is cancelled.
+    let left = std::rc::Rc::new(std::cell::Cell::new(usize::MAX));
+    let open = |jpeg: &[u8]| {
+        let pdf = page_pdf(
+            vec![stream(
+                "/Type /XObject /Subtype /Image /Width 10000 /Height 16000 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+                jpeg,
+            )],
+            (1000.0, 1600.0),
+            "/XObject << /Im 1 0 R >>",
+            "q 500 0 0 1600 0 0 cm /Im Do Q",
+        );
+        let left = left.clone();
+        let budget = super::ImageBudget::new(128 << 20, move || {
+            left.set(left.get().saturating_sub(1));
+            left.get() == 0
+        });
+        SinglePageSlice::open_with_image_budget(pdf, budget).unwrap()
+    };
+    let render = |page: &mut SinglePageSlice| {
+        let matrix = [1.0, 0.0, 0.0, -1.0, -600.0, 1600.0];
+        page.render_tile(32, 32, TileBackground::OpaqueWhite, matrix)
+    };
+    // Without its end marker the picture has to be decoded.
+    for (len, cut) in [(jpeg.len() - 2, false), (jpeg.len() / 2, true)] {
+        let mut page = open(&jpeg[..len]);
+        left.set(10);
+        let error = render(&mut page).expect_err("cancelled");
+        assert_eq!(error.code, NativeErrorCode::Timeout);
+        // The next request does not take that for a verdict.
+        left.set(usize::MAX);
+        assert_eq!(render(&mut page).unwrap().shown().1, cut);
+    }
+}
+
+/// Long crossing strokes, a clip, opacity and a group, far beyond one scene.
+fn drawing(strokes: usize, group: bool) -> Vec<u8> {
+    let mut content = String::from("q 5 5 180 170 re W n .3 w /GS gs\n");
+    if group {
+        content.push_str("/G gs /F Do ");
+    }
+    let mut lines = String::new();
+    for i in 0..strokes {
+        let (x, y) = ((i * 37) % 200, (i * 91) % 200);
+        lines.push_str(&format!(
+            "{} {} .5 RG {x} 0 m {} 200 l S 0 {y} m 200 {} l S\n",
+            (i % 10) as f32 / 10.,
+            (i % 7) as f32 / 7.,
+            200 - x,
+            200 - y
+        ));
+    }
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency >> /Resources << /ExtGState << /GS << /CA .5 >> >> >>",
+        lines.as_bytes(),
+    );
+    if !group {
+        content.push_str(&lines);
+    }
+    content.push_str(" Q 1 0 0 rg 150 150 40 40 re f");
+    page_pdf(
+        vec![form],
+        (200., 200.),
+        "/XObject << /F 1 0 R >> /ExtGState << /GS << /CA .5 >> /G << /ca .5 >> >>",
+        &content,
+    )
+}
+
+#[test]
+fn a_drawing_painted_in_many_scenes_matches_one_scene() {
+    for bg in [TileBackground::OpaqueWhite, TileBackground::Transparent] {
+        for group in [false, true] {
+            let pdf = drawing(60, group);
+            let mut slice = SinglePageSlice::open(pdf.clone()).unwrap();
+            for zoom in [1., 2.3] {
+                assert_tiles_match_stock(&mut slice, &pdf, (200., 200.), zoom, (2, 2), bg);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blend_after_an_early_part_still_sees_all_of_the_backdrop() {
+    let mut content = String::new();
+    for i in 0..60 {
+        content.push_str(&format!(
+            ".2 .{} .9 RG 3 w {} 0 m 0 {} l S\n",
+            i % 10,
+            i * 7,
+            i * 5
+        ));
+    }
+    content.push_str("/M gs .9 .8 .1 rg 20 20 150 150 re f");
+    let pdf = page_pdf(
+        vec![],
+        (200., 200.),
+        "/ExtGState << /M << /BM /Multiply >> >>",
+        &content,
+    );
+    // The first tile of a page finds the blend. One of 200 pixels is too small
+    // to be drawn in halves.
+    for zoom in [1., 1.5] {
+        let mut slice = SinglePageSlice::open(pdf.clone()).unwrap();
+        assert_tiles_match_stock(
+            &mut slice,
+            &pdf,
+            (200., 200.),
+            zoom,
+            (1, 1),
+            TileBackground::OpaqueWhite,
+        );
+    }
 }

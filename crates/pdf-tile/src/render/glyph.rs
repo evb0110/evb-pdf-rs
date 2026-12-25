@@ -365,6 +365,7 @@ impl Renderer<'_> {
                         };
                         if cached.path.elements().is_empty()
                             || rect_misses_target(transform, cached.cbox, target)
+                            || !self.charge_area(transform.transform_rect_bbox(cached.cbox))
                         {
                             continue;
                         }
@@ -390,6 +391,7 @@ impl Renderer<'_> {
 
                     if !cached.path.elements().is_empty()
                         && !rect_misses_target(transform, cached.cbox, target)
+                        && self.charge_area(transform.transform_rect_bbox(cached.cbox))
                     {
                         if !use_cache {
                             self.ctx.set_transform(transform);
@@ -415,7 +417,9 @@ impl Renderer<'_> {
                 let outlines = self.transformed_fill_outlines(glyph_run, props.transform);
                 let clip_path = self.begin_fill_run(props, Self::outline_bbox(&outlines));
                 for outline in &outlines {
-                    self.ctx.fill_path(outline);
+                    if self.charge_path(outline, props.transform, None) {
+                        self.ctx.fill_path(outline);
+                    }
                 }
                 self.finish_run(clip_path);
             }
@@ -438,7 +442,9 @@ impl Renderer<'_> {
 
                     let outline = self.cached_outline(outline, outline.identifier().glyph_key());
                     let outline = glyph.transform() * outline.path.clone();
-                    self.ctx.stroke_path(&outline);
+                    if self.charge_path(&outline, props.transform, Some(self.ctx.stroke())) {
+                        self.ctx.stroke_path(&outline);
+                    }
                 }
                 self.finish_run(clip_path);
             }
@@ -447,7 +453,9 @@ impl Renderer<'_> {
                 let clip_path =
                     self.begin_stroke_run(props, stroke_props, Self::outline_bbox(&outlines));
                 for outline in &outlines {
-                    self.ctx.stroke_path(outline);
+                    if self.charge_path(outline, props.transform, Some(self.ctx.stroke())) {
+                        self.ctx.stroke_path(outline);
+                    }
                 }
                 self.finish_run(clip_path);
             }

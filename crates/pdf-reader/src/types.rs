@@ -78,152 +78,103 @@ pub fn validate_marker_rect(rect: MarkerRect) -> Result<()> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PageTreeWalkMode {
+enum PageTreeWalkMode {
     Strict,
     Enumerate,
 }
 
 /// Single bounded page-tree walk shared by `PageTreeResolver::validated`
 /// (`Strict`) and `PageTreeResolver::for_each_page_id_with_count` (`Enumerate`).
-pub fn walk_page_tree<F>(
+/// Each leaf page gets its root-to-parent `/Kids` ancestor chain, so
+/// inheritable attributes resolve in one pass without consulting `/Parent`.
+/// It is a loop, so `depth_limit` may exceed what the call stack would hold.
+fn walk_page_tree<F>(
     document: &impl PdfObjectSource,
     root_pages_id: ObjectId,
     mode: PageTreeWalkMode,
-    mut visit: F,
-) -> Result<u64>
-where
-    F: FnMut(ObjectId) -> Result<()>,
-{
-    walk_page_tree_with_ancestors(document, root_pages_id, mode, |page_id, _| visit(page_id))
-}
-
-/// Same bounded page-tree walk as `walk_page_tree`, passing each leaf page its
-/// root-to-parent `/Kids` ancestor chain so inheritable attributes resolve in
-/// one pass without consulting `/Parent`.
-pub fn walk_page_tree_with_ancestors<F>(
-    document: &impl PdfObjectSource,
-    root_pages_id: ObjectId,
-    mode: PageTreeWalkMode,
+    depth_limit: usize,
     mut visit: F,
 ) -> Result<u64>
 where
     F: FnMut(ObjectId, &[ObjectId]) -> Result<()>,
 {
-    let mut in_path = HashSet::new();
+    struct Branch<'a> {
+        kids: &'a [Object],
+        next_kid: usize,
+        declared: Option<u64>,
+        pages: u64,
+    }
+
     let mut visited = HashSet::new();
+    // The open branches, root first, and their ids.
+    let mut branches: Vec<Branch> = Vec::new();
     let mut ancestors = Vec::new();
-    walk_page_tree_node(
-        document,
-        root_pages_id,
-        mode,
-        &mut in_path,
-        &mut visited,
-        &mut ancestors,
-        0,
-        &mut visit,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_page_tree_node<F>(
-    document: &impl PdfObjectSource,
-    node_id: ObjectId,
-    mode: PageTreeWalkMode,
-    in_path: &mut HashSet<ObjectId>,
-    visited: &mut HashSet<ObjectId>,
-    ancestors: &mut Vec<ObjectId>,
-    depth: usize,
-    visit: &mut F,
-) -> Result<u64>
-where
-    F: FnMut(ObjectId, &[ObjectId]) -> Result<()>,
-{
-    if depth >= PAGE_TREE_DEPTH_LIMIT {
-        return Err("PDF page tree exceeded the structural depth limit".into());
-    }
-    if !in_path.insert(node_id) {
-        return Err("PDF page tree contains a reference cycle".into());
-    }
-    if !visited.insert(node_id) {
-        in_path.remove(&node_id);
-        return Err("PDF page tree shares a node across multiple branches".into());
-    }
-
-    let dictionary = page_tree_dictionary(document, node_id)?;
-    let result = match page_tree_node_kind(dictionary)? {
-        PageTreeNodeKind::Page => {
-            visit(node_id, ancestors)?;
-            Ok(1)
+    let mut node_id = root_pages_id;
+    loop {
+        if branches.len() >= depth_limit {
+            return Err("PDF page tree exceeded the structural depth limit".into());
         }
-        PageTreeNodeKind::Pages => {
-            let kids = page_tree_kids(document, dictionary)?;
-            let strict_declared = match mode {
-                PageTreeWalkMode::Strict => Some(page_tree_count(document, dictionary)?),
-                PageTreeWalkMode::Enumerate => None,
-            };
-            let flat_candidate = strict_declared
-                .is_some_and(|declared| declared == u64::try_from(kids.len()).unwrap_or(u64::MAX));
-            ancestors.push(node_id);
-            let mut actual_count = 0_u64;
-            let mut kids_result = Ok(());
-            for (kid_index, kid) in kids.iter().enumerate() {
-                let kid_id = match page_tree_child_id(kid) {
-                    Ok(kid_id) => kid_id,
-                    Err(error) => {
-                        kids_result = Err(error);
-                        break;
-                    }
-                };
-                let running_before = actual_count;
-                let kid_count = match walk_page_tree_node(
-                    document,
-                    kid_id,
-                    mode,
-                    in_path,
-                    visited,
-                    ancestors,
-                    depth + 1,
-                    visit,
-                ) {
-                    Ok(kid_count) => kid_count,
-                    Err(error) => {
-                        kids_result = Err(error);
-                        break;
-                    }
-                };
-                if flat_candidate && kid_count == 1 && running_before != kid_index as u64 {
-                    kids_result = Err(format!(
-                        "its counts place another page at {}",
-                        running_before + 1
-                    )
-                    .into());
-                    break;
-                }
-                match actual_count.checked_add(kid_count) {
-                    Some(next) => actual_count = next,
-                    None => {
-                        kids_result = Err("PDF page tree page count overflow".into());
-                        break;
-                    }
-                }
+        if !visited.insert(node_id) {
+            return Err(if ancestors.contains(&node_id) {
+                "PDF page tree contains a reference cycle".into()
+            } else {
+                "PDF page tree shares a node across multiple branches".into()
+            });
+        }
+        let dictionary = page_tree_dictionary(document, node_id)?;
+        let mut finished = match page_tree_node_kind(dictionary)? {
+            PageTreeNodeKind::Page => {
+                visit(node_id, &ancestors)?;
+                Some(1)
             }
-            ancestors.pop();
-            kids_result.and_then(|()| {
-                if let Some(declared_count) = strict_declared {
-                    if actual_count != declared_count {
-                        return Err(format!(
-                            "PDF page tree node {} {} R declared {declared_count} pages but contains {actual_count}",
-                            node_id.0, node_id.1
-                        )
-                        .into());
-                    }
+            PageTreeNodeKind::Pages => {
+                branches.push(Branch {
+                    kids: page_tree_kids(document, dictionary)?,
+                    next_kid: 0,
+                    declared: match mode {
+                        PageTreeWalkMode::Strict => Some(page_tree_count(document, dictionary)?),
+                        PageTreeWalkMode::Enumerate => None,
+                    },
+                    pages: 0,
+                });
+                ancestors.push(node_id);
+                None
+            }
+        };
+        node_id = loop {
+            let Some(branch) = branches.last_mut() else {
+                return Ok(finished.unwrap_or(0));
+            };
+            if let Some(kid_pages) = finished {
+                let is_flat = branch.declared == u64::try_from(branch.kids.len()).ok();
+                if is_flat && kid_pages == 1 && branch.pages + 1 != branch.next_kid as u64 {
+                    return Err(
+                        format!("its counts place another page at {}", branch.pages + 1).into(),
+                    );
                 }
-                Ok(actual_count)
-            })
-        }
-    };
-    in_path.remove(&node_id);
-    result
+                branch.pages = branch
+                    .pages
+                    .checked_add(kid_pages)
+                    .ok_or("PDF page tree page count overflow")?;
+            }
+            if let Some(kid) = branch.kids.get(branch.next_kid) {
+                branch.next_kid += 1;
+                break page_tree_child_id(kid)?;
+            }
+            let pages = branch.pages;
+            let declared = branch.declared;
+            branches.pop();
+            let branch_id = ancestors.pop().unwrap_or(root_pages_id);
+            if let Some(declared) = declared.filter(|declared| *declared != pages) {
+                return Err(format!(
+                    "PDF page tree node {} {} R declared {declared} pages but contains {pages}",
+                    branch_id.0, branch_id.1
+                )
+                .into());
+            }
+            finished = Some(pages);
+        };
+    }
 }
 
 pub trait RawStreamSource {
@@ -282,6 +233,13 @@ impl PdfRect {
 pub const PDF_REFERENCE_LIMIT: usize = 128;
 pub const PAGE_TREE_DEPTH_LIMIT: usize = 256;
 
+/// Some producers chain every page below the one before it, so the tree is as
+/// deep as the document is long: one level for each page, and the last page
+/// itself. Only branches without pages of their own could go deeper.
+pub fn viewer_page_tree_depth_limit(page_count: u32) -> usize {
+    PAGE_TREE_DEPTH_LIMIT.max((page_count as usize).saturating_add(1))
+}
+
 #[cfg(not(target_family = "wasm"))]
 thread_local! {
     static PAGE_TREE_NODE_READ_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -310,6 +268,7 @@ pub fn page_tree_damaged(error: Box<dyn Error>) -> Box<dyn Error> {
 pub struct PageTreeResolver {
     root_pages_id: ObjectId,
     page_count: u32,
+    depth_limit: usize,
     validated_pages: Option<Vec<ObjectId>>,
     child_prefixes: std::cell::RefCell<HashMap<ObjectId, PageTreePrefixCache>>,
 }
@@ -323,6 +282,20 @@ struct PageTreePrefixCache {
     /// True when `declared_count != kids.len()` so direct indexing never applies
     /// and cached prefix lookups can bypass reading the node dictionary again.
     skip_direct_index: bool,
+}
+
+impl PageTreePrefixCache {
+    /// The scanned child that holds the page, and the page's index in it.
+    fn child_at(&self, target_page_index: u64) -> Option<(ObjectId, u64)> {
+        let position = self
+            .entries
+            .partition_point(|&(end, _)| end <= target_page_index);
+        let &(_, kid_id) = self.entries.get(position)?;
+        let skipped = position
+            .checked_sub(1)
+            .map_or(0, |previous| self.entries[previous].0);
+        Some((kid_id, target_page_index - skipped))
+    }
 }
 
 impl PageTreeResolver {
@@ -342,8 +315,19 @@ impl PageTreeResolver {
         Ok(Self {
             root_pages_id,
             page_count,
+            depth_limit: PAGE_TREE_DEPTH_LIMIT,
             validated_pages: None,
             child_prefixes: std::cell::RefCell::new(HashMap::new()),
+        })
+    }
+
+    /// The resolver for showing a page. It also reads a tree as deep as
+    /// [`viewer_page_tree_depth_limit`] allows; edits and signatures do not.
+    pub fn for_viewer(document: &impl PdfObjectSource) -> Result<Self> {
+        let tree = Self::new(document)?;
+        Ok(Self {
+            depth_limit: viewer_page_tree_depth_limit(tree.page_count),
+            ..tree
         })
     }
 
@@ -359,7 +343,8 @@ impl PageTreeResolver {
             document,
             tree.root_pages_id,
             PageTreeWalkMode::Strict,
-            |id| {
+            PAGE_TREE_DEPTH_LIMIT,
+            |id, _| {
                 pages.push(id);
                 Ok(())
             },
@@ -401,13 +386,11 @@ impl PageTreeResolver {
                 .copied()
                 .ok_or_else(|| page_range_error(page_number, self.page_count));
         }
-        let mut seen = HashSet::new();
         resolve_page_tree_id(
             document,
             self.root_pages_id,
             u64::from(page_number - 1),
-            &mut seen,
-            0,
+            self.depth_limit,
             &self.child_prefixes,
             None,
         )
@@ -428,14 +411,12 @@ impl PageTreeResolver {
                 .ok_or_else(|| page_range_error(page_number, self.page_count))?;
             return Ok((page_id, None));
         }
-        let mut seen = HashSet::new();
         let mut ancestors = Vec::new();
         let page_id = resolve_page_tree_id(
             document,
             self.root_pages_id,
             u64::from(page_number - 1),
-            &mut seen,
-            0,
+            self.depth_limit,
             &self.child_prefixes,
             Some(&mut ancestors),
         )?;
@@ -484,10 +465,11 @@ impl PageTreeResolver {
     where
         F: FnMut(ObjectId, &[ObjectId]) -> Result<()>,
     {
-        let count = walk_page_tree_with_ancestors(
+        let count = walk_page_tree(
             document,
             self.root_pages_id,
             PageTreeWalkMode::Enumerate,
+            self.depth_limit,
             visit,
         )?;
         if count != u64::from(self.page_count) {
@@ -564,174 +546,124 @@ fn page_range_error(page_number: u32, page_count: u32) -> Box<dyn Error> {
     format!("Page {page_number} is outside the document page range 1-{page_count}").into()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Follows the page tree down to one page in a loop, so a deep tree costs no
+/// call stack. `seen` stops cycles and `depth_limit` bounds the way down.
 fn resolve_page_tree_id(
     document: &impl PdfObjectSource,
-    node_id: ObjectId,
-    target_page_index: u64,
-    seen: &mut HashSet<ObjectId>,
-    depth: usize,
+    mut node_id: ObjectId,
+    mut target_page_index: u64,
+    depth_limit: usize,
     child_prefixes: &std::cell::RefCell<HashMap<ObjectId, PageTreePrefixCache>>,
     mut ancestors: Option<&mut Vec<ObjectId>>,
 ) -> Result<ObjectId> {
-    if depth >= PAGE_TREE_DEPTH_LIMIT {
-        return Err("PDF page tree exceeded the structural depth limit".into());
+    let mut seen = HashSet::new();
+    for _ in 0..depth_limit {
+        if !seen.insert(node_id) {
+            return Err("PDF page tree contains a reference cycle".into());
+        }
+        let child = match page_tree_step(document, node_id, target_page_index, child_prefixes)? {
+            PageTreeStep::Page(page_id) => {
+                if page_id != node_id {
+                    if let Some(chain) = ancestors {
+                        chain.push(node_id);
+                    }
+                }
+                return Ok(page_id);
+            }
+            PageTreeStep::Child(child) => child,
+        };
+        if let Some(chain) = ancestors.as_deref_mut() {
+            chain.push(node_id);
+        }
+        (node_id, target_page_index) = child;
     }
-    if !seen.insert(node_id) {
-        return Err("PDF page tree contains a reference cycle".into());
-    }
+    Err("PDF page tree exceeded the structural depth limit".into())
+}
 
+enum PageTreeStep {
+    /// The requested page: the node itself or one of its direct children.
+    Page(ObjectId),
+    /// The child that holds the requested page, and the page's index in it.
+    Child((ObjectId, u64)),
+}
+
+fn page_tree_step(
+    document: &impl PdfObjectSource,
+    node_id: ObjectId,
+    target_page_index: u64,
+    child_prefixes: &std::cell::RefCell<HashMap<ObjectId, PageTreePrefixCache>>,
+) -> Result<PageTreeStep> {
     let cached_hit = {
         let prefixes = child_prefixes.borrow();
         prefixes
             .get(&node_id)
             .filter(|cache| cache.skip_direct_index)
-            .and_then(|cache| {
-                let pos = cache
-                    .entries
-                    .partition_point(|&(end, _)| end <= target_page_index);
-                cache.entries.get(pos).map(|&(_, kid_id)| {
-                    let skipped = if pos == 0 {
-                        0
-                    } else {
-                        cache.entries[pos - 1].0
-                    };
-                    (kid_id, target_page_index - skipped)
-                })
-            })
+            .and_then(|cache| cache.child_at(target_page_index))
     };
-    if let Some((kid_id, sub_index)) = cached_hit {
-        if let Some(chain) = ancestors.as_deref_mut() {
-            chain.push(node_id);
-        }
-        let result = resolve_page_tree_id(
-            document,
-            kid_id,
-            sub_index,
-            seen,
-            depth + 1,
-            child_prefixes,
-            ancestors,
-        );
-        seen.remove(&node_id);
-        return result;
+    if let Some(child) = cached_hit {
+        return Ok(PageTreeStep::Child(child));
     }
 
     let dictionary = page_tree_dictionary(document, node_id)?;
-    let result = match page_tree_node_kind(dictionary)? {
-        PageTreeNodeKind::Page => {
-            if target_page_index == 0 {
-                Ok(node_id)
-            } else {
-                Err("PDF page tree did not contain the requested page".into())
+    if page_tree_node_kind(dictionary)? == PageTreeNodeKind::Page {
+        return if target_page_index == 0 {
+            Ok(PageTreeStep::Page(node_id))
+        } else {
+            Err("PDF page tree did not contain the requested page".into())
+        };
+    }
+    let kids = page_tree_kids(document, dictionary)?;
+    let declared_count = page_tree_count(document, dictionary)?;
+    let count_matches_kids = declared_count == u64::try_from(kids.len()).unwrap_or(u64::MAX);
+    // A /Kids array whose length equals /Count has one page per child
+    // in a well-formed tree. Check direct indexing before consulting
+    // the prefix cache so ordinal resolution never depends on which
+    // pages were queried earlier; a non-unit child falls through to
+    // the count-aware prefix walk below.
+    if count_matches_kids {
+        let kid = usize::try_from(target_page_index)
+            .ok()
+            .and_then(|kid_index| kids.get(kid_index));
+        if let Some(kid) = kid {
+            let kid_id = page_tree_child_id(kid)?;
+            let kid_dictionary = page_tree_dictionary(document, kid_id)?;
+            match page_tree_node_kind(kid_dictionary)? {
+                PageTreeNodeKind::Page => return Ok(PageTreeStep::Page(kid_id)),
+                PageTreeNodeKind::Pages if page_tree_count(document, kid_dictionary)? == 1 => {
+                    return Ok(PageTreeStep::Child((kid_id, 0)));
+                }
+                PageTreeNodeKind::Pages => {}
             }
         }
-        PageTreeNodeKind::Pages => {
-            let kids = page_tree_kids(document, dictionary)?;
-            let declared_count = page_tree_count(document, dictionary)?;
-            let count_matches_kids =
-                declared_count == u64::try_from(kids.len()).unwrap_or(u64::MAX);
-            // A /Kids array whose length equals /Count has one page per child
-            // in a well-formed tree. Check direct indexing before consulting
-            // the prefix cache so ordinal resolution never depends on which
-            // pages were queried earlier; a non-unit child falls through to
-            // the count-aware prefix walk below.
-            if count_matches_kids {
-                if let Ok(kid_index) = usize::try_from(target_page_index) {
-                    if let Some(kid) = kids.get(kid_index) {
-                        let kid_id = page_tree_child_id(kid)?;
-                        let kid_dictionary = page_tree_dictionary(document, kid_id)?;
-                        match page_tree_node_kind(kid_dictionary)? {
-                            PageTreeNodeKind::Page => {
-                                if let Some(chain) = ancestors.as_deref_mut() {
-                                    chain.push(node_id);
-                                }
-                                seen.remove(&node_id);
-                                return Ok(kid_id);
-                            }
-                            PageTreeNodeKind::Pages
-                                if page_tree_count(document, kid_dictionary)? == 1 =>
-                            {
-                                if let Some(chain) = ancestors.as_deref_mut() {
-                                    chain.push(node_id);
-                                }
-                                let result = resolve_page_tree_id(
-                                    document,
-                                    kid_id,
-                                    0,
-                                    seen,
-                                    depth + 1,
-                                    child_prefixes,
-                                    ancestors,
-                                );
-                                seen.remove(&node_id);
-                                return result;
-                            }
-                            PageTreeNodeKind::Pages => {}
-                        }
-                    }
-                }
-            }
-            let target_child = {
-                let mut prefixes = child_prefixes.borrow_mut();
-                let cache = prefixes.entry(node_id).or_default();
-                cache.skip_direct_index = !count_matches_kids;
-                let pos = cache
-                    .entries
-                    .partition_point(|&(end, _)| end <= target_page_index);
-                if let Some(&(_, kid_id)) = cache.entries.get(pos) {
-                    let skipped = if pos == 0 {
-                        0
-                    } else {
-                        cache.entries[pos - 1].0
-                    };
-                    Some((kid_id, target_page_index - skipped))
-                } else {
-                    let mut skipped_pages = cache.entries.last().map_or(0, |&(end, _)| end);
-                    let mut found = None;
-                    while cache.next_kid < kids.len() {
-                        let kid = &kids[cache.next_kid];
-                        let kid_id = page_tree_child_id(kid)?;
-                        let kid_dictionary = page_tree_dictionary(document, kid_id)?;
-                        let kid_count = match page_tree_node_kind(kid_dictionary)? {
-                            PageTreeNodeKind::Page => 1,
-                            PageTreeNodeKind::Pages => page_tree_count(document, kid_dictionary)?,
-                        };
-                        let end = skipped_pages
-                            .checked_add(kid_count)
-                            .ok_or("PDF page tree page count overflow")?;
-                        cache.entries.push((end, kid_id));
-                        cache.next_kid += 1;
-                        if target_page_index < end {
-                            found = Some((kid_id, target_page_index - skipped_pages));
-                            break;
-                        }
-                        skipped_pages = end;
-                    }
-                    found
-                }
-            };
-            match target_child {
-                Some((kid_id, sub_index)) => {
-                    if let Some(chain) = ancestors.as_deref_mut() {
-                        chain.push(node_id);
-                    }
-                    resolve_page_tree_id(
-                        document,
-                        kid_id,
-                        sub_index,
-                        seen,
-                        depth + 1,
-                        child_prefixes,
-                        ancestors,
-                    )
-                }
-                None => Err("PDF page tree did not contain the requested page".into()),
-            }
+    }
+    let mut prefixes = child_prefixes.borrow_mut();
+    let cache = prefixes.entry(node_id).or_default();
+    cache.skip_direct_index = !count_matches_kids;
+    if let Some(child) = cache.child_at(target_page_index) {
+        return Ok(PageTreeStep::Child(child));
+    }
+    let mut skipped_pages = cache.entries.last().map_or(0, |&(end, _)| end);
+    while cache.next_kid < kids.len() {
+        let kid_id = page_tree_child_id(&kids[cache.next_kid])?;
+        let kid_dictionary = page_tree_dictionary(document, kid_id)?;
+        let kid_count = match page_tree_node_kind(kid_dictionary)? {
+            PageTreeNodeKind::Page => 1,
+            PageTreeNodeKind::Pages => page_tree_count(document, kid_dictionary)?,
+        };
+        let end = skipped_pages
+            .checked_add(kid_count)
+            .ok_or("PDF page tree page count overflow")?;
+        cache.entries.push((end, kid_id));
+        cache.next_kid += 1;
+        if target_page_index < end {
+            return Ok(PageTreeStep::Child((
+                kid_id,
+                target_page_index - skipped_pages,
+            )));
         }
-    };
-    seen.remove(&node_id);
-    result
+        skipped_pages = end;
+    }
+    Err("PDF page tree did not contain the requested page".into())
 }
 
 pub fn parse_pdf_version_tuple(raw: &str) -> Option<(u32, u32)> {

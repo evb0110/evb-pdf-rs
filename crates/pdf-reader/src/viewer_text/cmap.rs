@@ -163,6 +163,9 @@ pub(super) struct ToUnicodeCMap {
     /// Pre-resolved O(1) lookup table for 1-byte codes `0..=255`, eliminating
     /// SipHash + range binary search on every character of simple/ASCII fonts.
     fast_bytes: Option<Box<[FastByteEntry; 256]>>,
+    /// True when the table stays within `MAX_CMAP_RANGES` only because its
+    /// one-code ranges count as single mappings. Strict readers refuse it.
+    pub(super) exceeds_strict_ranges: bool,
 }
 
 impl ToUnicodeCMap {
@@ -172,6 +175,7 @@ impl ToUnicodeCMap {
             ranges: Vec::new(),
             identity_fallback: false,
             fast_bytes: None,
+            exceeds_strict_ranges: false,
         }
     }
 
@@ -181,6 +185,7 @@ impl ToUnicodeCMap {
             ranges: Vec::new(),
             identity_fallback: true,
             fast_bytes: None,
+            exceeds_strict_ranges: false,
         }
     }
 
@@ -834,6 +839,7 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
     let mut seq: u32 = 0;
     let mut entry_count: usize = 0;
     let mut range_count: usize = 0;
+    let mut one_code_ranges = 0usize;
     let mut saw_cmap_structure = false;
     let mut identity_fallback = false;
     let mut prev_name: Option<&[u8]> = None;
@@ -961,6 +967,18 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                     let lo_u32 = cmap_code_from_bytes(lo_bytes.as_slice())?;
                     let hi_u32 = cmap_code_from_bytes(hi_bytes.as_slice())?;
                     match lexer.next_token()? {
+                        // Some producers write every mapping as a range of one
+                        // code. Those are single mappings and count as such.
+                        Some(CMapToken::Bytes(dst_bytes)) if lo_u32 == hi_u32 => {
+                            entry_count += 1;
+                            one_code_ranges += 1;
+                            if entry_count > max_entries {
+                                return Err(Decline::BudgetExceeded);
+                            }
+                            seq = seq.saturating_add(1);
+                            let text = decode_cmap_dst_string(dst_bytes.as_slice());
+                            singles.insert(lo_u32, (seq, text));
+                        }
                         Some(CMapToken::Bytes(dst_bytes)) => {
                             entry_count += 1;
                             range_count += 1;
@@ -1098,5 +1116,6 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
         ranges,
         identity_fallback,
         fast_bytes,
+        exceeds_strict_ranges: range_count + one_code_ranges > max_ranges,
     })
 }

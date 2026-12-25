@@ -18,6 +18,8 @@ pub enum NativeErrorCode {
     TooLarge,
     #[error("corrupt-xref")]
     CorruptXref,
+    #[error("damaged-image")]
+    DamagedImage,
     #[error("unsupported-filter")]
     UnsupportedFilter,
     #[error("no-pages")]

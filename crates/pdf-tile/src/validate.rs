@@ -31,6 +31,11 @@ pub(crate) fn too_large(message: impl Into<String>) -> NativeError {
     NativeError::new(NativeErrorCode::TooLarge, message)
 }
 
+/// Picture data with nothing readable in it.
+pub(crate) fn damaged(message: impl Into<String>) -> NativeError {
+    NativeError::new(NativeErrorCode::DamagedImage, message)
+}
+
 pub(crate) fn validate_dimensions(width: u32, height: u32) -> Result<(u16, u16), NativeError> {
     if width == 0 || height == 0 || width > MAX_TILE_WIDTH || height > MAX_TILE_HEIGHT {
         return Err(invalid_request(format!(
@@ -86,10 +91,15 @@ struct ResourceBudget {
     image_decoded_limit: usize,
     large_scan: Option<ObjectIdentifier>,
     sets_transfer_functions: bool,
-    /// Reused SIMD raw-deflate decompressor and scratch buffer across all Flate
-    /// streams validated for one page.
-    inflater: Option<Inflate>,
-    inflate_scratch: Vec<u8>,
+    inflater: Inflater,
+}
+
+/// SIMD raw-deflate decompressor and scratch buffer, reused across the Flate
+/// streams of one page.
+#[derive(Default)]
+pub(crate) struct Inflater {
+    inflate: Option<Inflate>,
+    scratch: Vec<u8>,
 }
 
 impl ResourceBudget {
@@ -117,8 +127,7 @@ impl ResourceBudget {
             max_image_pixels: 0,
             sets_transfer_functions: false,
             large_scan: None,
-            inflater: None,
-            inflate_scratch: Vec::new(),
+            inflater: Inflater::default(),
         }
     }
 
@@ -543,6 +552,9 @@ fn scan_xobject_stream(
                 && budget.bands.admit_jpeg(stream)?
             {
                 budget.large_scan = dict.obj_id();
+                if let Some(cs) = dict.get::<Object<'_>>(b"ColorSpace") {
+                    scan_color_space_object(&cs, depth + 1, budget)?;
+                }
                 return Ok(());
             }
             let legacy =
@@ -576,27 +588,41 @@ fn scan_xobject_stream(
             let pixels = check_image_dict(dict, depth)?;
             budget.max_image_pixels = budget.max_image_pixels.max(pixels);
             budget.image_pixels = budget.image_pixels.saturating_add(pixels);
+            // The renderer takes the rows that a damaged scan still has, and
+            // drops surplus ones. Bound the stream by the largest scan allowed,
+            // not by its declared rows.
+            let remaining = budget.image_decoded_limit - budget.total_image_decoded_bytes;
             let limit = legacy
-                .filter(|len| *len <= budget.image_decoded_limit - budget.total_image_decoded_bytes)
-                .unwrap_or(MAX_IMAGE_DECODED_BYTES);
+                .filter(|len| *len <= remaining)
+                .map_or(MAX_IMAGE_DECODED_BYTES, |_| {
+                    remaining.min(MAX_FLATE_SCAN_SAMPLES as usize + usize::from(u16::MAX))
+                });
             let decoded_len = validate_stream_decompression(stream, limit, true, budget)?;
             if decoded_len > MAX_IMAGE_DECODED_BYTES {
-                if decoded_len != limit {
-                    return Err(too_large(
-                        "Flate scan does not match its declared row dimensions",
-                    ));
-                }
                 budget.large_scan = Some(
                     dict.obj_id()
                         .ok_or_else(|| too_large("Large scan has no object identity"))?,
                 );
             }
+            if misses_rows(
+                dict,
+                |space| color_channels(space, page_colors),
+                decoded_len,
+            )? {
+                budget.bands.mark_partial(dict);
+            }
             budget.charge_image_decoded(decoded_len)?;
             if let Some(smask) = dict.get::<Stream<'_>>(b"SMask") {
                 scan_xobject_stream(&smask, depth + 1, None, false, budget)?;
+                if budget.bands.is_partial(smask.dict()) {
+                    budget.bands.mark_partial(dict);
+                }
             }
             if let Some(mask) = dict.get::<Stream<'_>>(b"Mask") {
                 scan_xobject_stream(&mask, depth + 1, None, false, budget)?;
+                if budget.bands.is_partial(mask.dict()) {
+                    budget.bands.mark_partial(dict);
+                }
             }
             if let Some(cs) = dict.get::<Object<'_>>(b"ColorSpace") {
                 scan_color_space_object(&cs, depth + 1, budget)?;
@@ -858,7 +884,112 @@ fn scan_non_image_stream(
     budget.charge_decoded(decoded_len)
 }
 
-fn image_dimensions(dict: &Dict<'_>) -> (u32, u32) {
+/// Set by the reader on the tiles of a scan that it had to cut short.
+const PARTIAL_SCAN: &[u8] = b"EVBPartial";
+
+/// Whether an image stream of `decoded` bytes ends before the picture's last
+/// row. Only the length of plain samples tells. A codec such as JPEG finds
+/// its own end, and a color space nobody knows has no row length.
+pub(crate) fn misses_rows(
+    dict: &Dict<'_>,
+    channels: impl FnOnce(&Object<'_>) -> Option<u32>,
+    decoded: usize,
+) -> Result<bool, NativeError> {
+    if dict.get::<bool>(PARTIAL_SCAN) == Some(true) {
+        return Ok(true);
+    }
+    let filters = parse_stream_filters(dict)?;
+    if !filters.last().is_none_or(|(filter, _)| {
+        matches!(
+            filter,
+            StreamFilter::Flate
+                | StreamFilter::Lzw
+                | StreamFilter::RunLength
+                | StreamFilter::AsciiHex
+                | StreamFilter::Ascii85
+        )
+    }) {
+        return Ok(false);
+    }
+    let (width, height) = image_dimensions(dict);
+    let get = |long: &[u8], short: &[u8]| {
+        dict.get::<Object<'_>>(long)
+            .or_else(|| dict.get::<Object<'_>>(short))
+    };
+    let stencil = matches!(get(b"ImageMask", b"IM"), Some(Object::Boolean(true)));
+    let bits = if stencil {
+        1
+    } else {
+        dict.get::<u32>(b"BitsPerComponent")
+            .or_else(|| dict.get::<u32>(b"BPC"))
+            .unwrap_or(8)
+    };
+    let channels = match get(b"ColorSpace", b"CS") {
+        _ if stencil => Some(1),
+        None => Some(1),
+        Some(space) => channels(&space),
+    };
+    let Some(channels) = channels else {
+        return Ok(false);
+    };
+    let row_bytes = |width: u32, channels: u32, bits: u32| {
+        u64::from(width)
+            .saturating_mul(u64::from(channels))
+            .saturating_mul(u64::from(bits))
+            .div_ceil(8)
+    };
+    let row = row_bytes(width, channels, bits);
+    let mut samples = decoded as u64;
+    let expander = filters
+        .iter()
+        .find(|(filter, _)| matches!(filter, StreamFilter::Flate | StreamFilter::Lzw));
+    if let Some((_, params)) = expander {
+        let param = |key: &[u8], default| params.get::<u32>(key).unwrap_or(default);
+        if param(b"Predictor", 1) >= 10 {
+            let line = row_bytes(
+                param(b"Columns", 1),
+                param(b"Colors", 1),
+                param(b"BitsPerComponent", 8),
+            )
+            .saturating_add(1);
+            samples -= samples.div_ceil(line);
+        }
+    }
+    Ok(samples < row.saturating_mul(u64::from(height)))
+}
+
+fn color_channels(space: &Object<'_>, colors: Option<&Dict<'_>>) -> Option<u32> {
+    let array = match space {
+        Object::Name(name) => match name.as_ref() {
+            b"DeviceGray" | b"G" | b"CalGray" => return Some(1),
+            b"DeviceRGB" | b"RGB" | b"CalRGB" => return Some(3),
+            b"DeviceCMYK" | b"CMYK" => return Some(4),
+            other => &colors?.get::<Array<'_>>(other)?,
+        },
+        Object::Array(array) => array,
+        _ => return None,
+    };
+    let mut items = array.iter::<Object<'_>>();
+    let Some(Object::Name(kind)) = items.next() else {
+        return None;
+    };
+    match kind.as_ref() {
+        b"DeviceGray" | b"G" | b"CalGray" | b"Indexed" | b"I" | b"Separation" => Some(1),
+        b"DeviceRGB" | b"RGB" | b"CalRGB" | b"Lab" => Some(3),
+        b"DeviceCMYK" | b"CMYK" => Some(4),
+        b"ICCBased" => match items.next() {
+            Some(Object::Stream(profile)) => profile.dict().get::<u32>(b"N"),
+            _ => None,
+        },
+        b"DeviceN" => match items.next() {
+            Some(Object::Array(names)) => u32::try_from(names.iter::<Object<'_>>().count()).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(crate) fn image_dimensions(dict: &Dict<'_>) -> (u32, u32) {
     let width = dict
         .get::<u32>(b"Width")
         .or_else(|| dict.get::<u32>(b"W"))
@@ -1053,7 +1184,7 @@ pub(crate) fn flate_predictor(dict: &Dict<'_>, w: u32, ch: u32, bits: u32) -> Op
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StreamFilter {
+pub(crate) enum StreamFilter {
     AsciiHex,
     Ascii85,
     Lzw,
@@ -1086,7 +1217,9 @@ impl StreamFilter {
 
 // Use the same parameter pairing as hayro: a single name takes a dictionary,
 // while each filter array slot takes the dictionary at that exact index.
-fn parse_stream_filters<'a>(dict: &Dict<'a>) -> Result<Vec<(StreamFilter, Dict<'a>)>, NativeError> {
+pub(crate) fn parse_stream_filters<'a>(
+    dict: &Dict<'a>,
+) -> Result<Vec<(StreamFilter, Dict<'a>)>, NativeError> {
     let mut filters = Vec::new();
     if let Some(name) = dict
         .get::<Name<'_>>(b"F")
@@ -1172,7 +1305,7 @@ fn validate_stream_decompression(
                 data = Cow::Owned(decode_ascii85(&data, max_decoded_bytes)?);
             }
             StreamFilter::Flate => {
-                return measure_flate_bounded(&data, max_decoded_bytes, budget);
+                return inflate(&data, max_decoded_bytes, &mut budget.inflater, &mut |_| ());
             }
             StreamFilter::RunLength => {
                 return measure_run_length_bounded(&data, max_decoded_bytes);
@@ -1253,25 +1386,24 @@ fn zlib_body(data: &[u8]) -> Option<&[u8]> {
     }
 }
 
-fn measure_flate_bounded(
+/// Inflates at most `max_bytes`, in parts, and returns how many there were.
+pub(crate) fn inflate(
     data: &[u8],
     max_bytes: usize,
-    budget: &mut ResourceBudget,
+    inflater: &mut Inflater,
+    each: &mut dyn FnMut(&[u8]),
 ) -> Result<usize, NativeError> {
     let mut input = zlib_body(data).unwrap_or(data);
-    let inflater = match budget.inflater.as_mut() {
+    let Inflater { inflate, scratch } = inflater;
+    let inflater = match inflate {
         Some(inflater) => {
             inflater.reset(false);
             inflater
         }
-        None => budget.inflater.insert(Inflate::new(false, 15)),
+        None => inflate.insert(Inflate::new(false, 15)),
     };
-    if budget.inflate_scratch.len() < INFLATE_SCRATCH_BYTES {
-        budget.inflate_scratch.resize(INFLATE_SCRATCH_BYTES, 0);
-    }
-    let scratch = &mut budget.inflate_scratch[..INFLATE_SCRATCH_BYTES];
+    scratch.resize(INFLATE_SCRATCH_BYTES, 0);
     let mut total_out = 0usize;
-    let mut done = false;
 
     loop {
         let before_in = inflater.total_in();
@@ -1285,13 +1417,11 @@ fn measure_flate_bounded(
                 "FlateDecode stream exceeds the {max_bytes}-byte decompression ceiling"
             )));
         }
+        each(&scratch[..produced]);
         input = input.get(consumed..).unwrap_or_default();
 
         match res {
-            Ok(Status::StreamEnd) => {
-                done = true;
-                break;
-            }
+            Ok(Status::StreamEnd) => break,
             Ok(Status::Ok) => {
                 if consumed == 0 && produced == 0 {
                     break;
@@ -1306,14 +1436,13 @@ fn measure_flate_bounded(
         }
     }
 
-    if total_out > MAX_IMAGE_DECODED_BYTES && !done {
-        return Err(too_large("Incomplete high-resolution Flate scan"));
-    }
-
     Ok(total_out)
 }
 
-fn measure_run_length_bounded(data: &[u8], max_bytes: usize) -> Result<usize, NativeError> {
+pub(crate) fn measure_run_length_bounded(
+    data: &[u8],
+    max_bytes: usize,
+) -> Result<usize, NativeError> {
     let mut idx = 0usize;
     let mut total_out = 0usize;
 
@@ -1346,7 +1475,7 @@ fn measure_run_length_bounded(data: &[u8], max_bytes: usize) -> Result<usize, Na
     Ok(total_out)
 }
 
-fn measure_lzw_bounded(
+pub(crate) fn measure_lzw_bounded(
     data: &[u8],
     early_change: bool,
     max_bytes: usize,
@@ -1429,7 +1558,7 @@ fn measure_lzw_bounded(
     Ok(total_out)
 }
 
-fn decode_ascii_hex(data: &[u8]) -> Vec<u8> {
+pub(crate) fn decode_ascii_hex(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() / 2 + 1);
     let mut high: Option<u8> = None;
     for &byte in data {
@@ -1454,7 +1583,7 @@ fn decode_ascii_hex(data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn decode_ascii85(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, NativeError> {
+pub(crate) fn decode_ascii85(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, NativeError> {
     let mut out = Vec::with_capacity(data.len().min(max_bytes));
     let mut tuple = [0u32; 5];
     let mut count = 0usize;

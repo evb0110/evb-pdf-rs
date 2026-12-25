@@ -25,7 +25,9 @@ impl Renderer<'_> {
         );
 
         let image = Image {
-            image: ImageSource::Pixmap(Arc::new(self.render_tiling(t, &x, &y))),
+            image: ImageSource::Pixmap(Arc::new(
+                self.global.load.child(|| self.render_tiling(t, &x, &y)),
+            )),
             sampler: ImageSampler {
                 x_extend: x.extend,
                 y_extend: y.extend,
