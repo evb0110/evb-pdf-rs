@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 
 use hayro_interpret::hayro_syntax::object::{Dict, Object, Stream};
+use hayro_interpret::Stop;
 use zune_jpeg::zune_core::{bytestream::ZCursor, options::DecoderOptions};
 use zune_jpeg::JpegDecoder;
 
@@ -136,7 +137,7 @@ pub(crate) fn is_cut(
             StreamFilter::RunLength => {
                 return measure_run_length_bounded(&data, limit).is_ok_and(plain);
             }
-            StreamFilter::CcittFax => return fax_is_cut(&data, dict, params),
+            StreamFilter::CcittFax => return fax_is_cut(&data, dict, params, &budget.stop),
             StreamFilter::Dct => {
                 let (width, height) = image_dimensions(dict);
                 return jpeg_is_cut(&data, width, height, budget);
@@ -176,7 +177,19 @@ impl hayro_ccitt::Decoder for FaxRows<'_> {
     }
 }
 
-fn fax_is_cut(data: &[u8], dict: &Dict<'_>, params: &Dict<'_>) -> bool {
+/// The browser build cannot be told to stop.
+pub(crate) fn fax_cancel(stop: &Stop) -> Option<hayro_ccitt::CancelHandle> {
+    #[cfg(target_family = "wasm")]
+    let handle = (stop, None).1;
+    #[cfg(not(target_family = "wasm"))]
+    let handle = {
+        let stop = stop.clone();
+        Some(hayro_ccitt::CancelHandle::new(move || stop.wanted()))
+    };
+    handle
+}
+
+fn fax_is_cut(data: &[u8], dict: &Dict<'_>, params: &Dict<'_>, stop: &Stop) -> bool {
     use hayro_ccitt::{DecodeSettings, EncodingMode};
     let flag = |key: &[u8], default| params.get::<bool>(key).unwrap_or(default);
     let (_, rows) = image_dimensions(dict);
@@ -192,7 +205,7 @@ fn fax_is_cut(data: &[u8], dict: &Dict<'_>, params: &Dict<'_>) -> bool {
             1.. => EncodingMode::Group3_2D,
         },
         strict: false,
-        cancel: None,
+        cancel: fax_cancel(stop),
     };
     fax_rows_are_missing(data, &settings)
 }
@@ -392,6 +405,7 @@ fn jpeg_is_cut(data: &[u8], width: u32, height: u32, budget: &ImageBudget) -> bo
         .set_max_height(usize::from(u16::MAX))
         .set_strict_mode(true);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data.as_slice()), options);
+    jpeg::stop_with(&mut decoder, &budget.stop);
     // A few rows at a time: a large picture does not fit in memory as a whole.
     let mut rows = decoder.scanline_output();
     let height = u16_at(&data, frame + 5).unwrap_or(0);

@@ -5,6 +5,7 @@ use std::sync::MutexGuard;
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
 use hayro_interpret::hayro_syntax::page::{Page, Resources};
+use hayro_interpret::Stop;
 use kurbo::Affine;
 use zlib_rs::{Inflate, InflateFlush, Status};
 
@@ -102,11 +103,23 @@ pub(crate) struct Inflater {
     scratch: Vec<u8>,
     /// Whether the last stream was read to an end that its writer put there.
     ended: bool,
+    /// Ends the reading early, see [`crate::bands::cancelled`].
+    stop: Stop,
+}
+
+impl Inflater {
+    pub(crate) fn new(stop: Stop) -> Self {
+        Self {
+            stop,
+            ..Self::default()
+        }
+    }
 }
 
 impl ResourceBudget {
     fn new(images: crate::ImageBudget) -> Self {
         let content_limit = images.content_bytes.max(MAX_CONTENT_STREAM_BYTES);
+        let stop = images.stop.clone();
         let (object_limit, image_decoded_limit) = if content_limit > MAX_CONTENT_STREAM_BYTES {
             (MAX_HOST_RESOURCE_OBJECTS, MAX_HOST_IMAGE_DECODED_BYTES)
         } else {
@@ -129,7 +142,7 @@ impl ResourceBudget {
             max_image_pixels: 0,
             sets_transfer_functions: false,
             large_scan: None,
-            inflater: Inflater::default(),
+            inflater: Inflater::new(stop),
         }
     }
 
@@ -143,6 +156,7 @@ impl ResourceBudget {
     }
 
     fn visit_node(&mut self) -> Result<(), NativeError> {
+        self.bands.budget.check()?;
         self.visited_nodes = self.visited_nodes.saturating_add(1);
         if self.visited_nodes > self.object_limit {
             return Err(too_large(format!(
@@ -246,7 +260,11 @@ pub(crate) fn validate_page_resources(
     let measured = match measure_page_contents(&streams, MAX_CONTENT_STREAM_BYTES, &mut budget) {
         Err(error) if error.code == NativeErrorCode::TooLarge => {
             large_page_turn = budget.bands.budget.large_page_turn();
-            match crate::drawing::Drawing::compile(page.resources(), &streams) {
+            match crate::drawing::Drawing::compile(
+                page.resources(),
+                &streams,
+                &budget.bands.budget.stop,
+            ) {
                 Some(drawing) => Ok((drawing.program.len(), Some(drawing))),
                 None if budget.content_limit > MAX_CONTENT_STREAM_BYTES => {
                     let limit = budget.content_limit;
@@ -1429,6 +1447,7 @@ pub(crate) fn inflate(
         inflate,
         scratch,
         ended,
+        stop,
     } = inflater;
     // Some writers flush the compressor and never close it.
     *ended = data.is_empty() || data.trim_ascii_end().ends_with(&[0, 0, 0xff, 0xff]);
@@ -1443,6 +1462,9 @@ pub(crate) fn inflate(
     let mut total_out = 0usize;
 
     loop {
+        if stop.wanted() {
+            return Err(crate::bands::cancelled());
+        }
         let before_in = inflater.total_in();
         let before_out = inflater.total_out();
         let res = inflater.decompress(input, scratch, InflateFlush::NoFlush);

@@ -9,6 +9,7 @@
 //! falls back to `hayro_jbig2::Page::decode` bit-for-bit.
 
 use super::ccitt_fast::try_decode_group4_packed;
+use hayro_interpret::Stop;
 
 const PAGE_INFORMATION: u8 = 48;
 const END_OF_PAGE: u8 = 49;
@@ -658,6 +659,7 @@ pub(crate) fn try_decode_jbig2_generic_packed(
     width: u32,
     height: u32,
     xor_mask: u8,
+    stop: &Stop,
 ) -> Option<Vec<u8>> {
     let (page_header, page_data, remaining) = read_segment(raw)?;
     if page_header.segment_type != PAGE_INFORMATION
@@ -715,6 +717,7 @@ pub(crate) fn try_decode_jbig2_generic_packed(
             height,
             false,
             xor_mask,
+            stop,
         );
     }
 
@@ -762,6 +765,9 @@ pub(crate) fn try_decode_jbig2_generic_packed(
     let zero_row = vec![0u8; stride];
 
     for row_y in 0..height as usize {
+        if stop.wanted() {
+            return None;
+        }
         if typical_prediction {
             ltp ^= coder.decode_u16(contexts, TPGD_CONTEXT) != 0;
         }

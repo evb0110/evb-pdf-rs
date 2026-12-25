@@ -6,7 +6,7 @@ use crate::color::ColorSpace;
 use crate::context::Context;
 use crate::device::Device;
 use crate::interpret::state::ActiveTransferFunction;
-use crate::{BlendMode, CacheKey, Image, ImageDrawProps, RasterImage, StencilImage};
+use crate::{BlendMode, CacheKey, Image, ImageDrawProps, RasterImage, StencilImage, Stop};
 use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::{Name, Object, Stream};
 use kurbo::Affine;
@@ -22,6 +22,8 @@ pub(crate) struct ImageXObject<'a> {
     pub(crate) stream: Stream<'a>,
     pub(crate) transfer_function: Option<ActiveTransferFunction>,
     pub(crate) warning_sink: WarningSinkFn,
+    /// EVB: ends the decoding early.
+    pub(crate) stop: Stop,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,8 +61,13 @@ impl<'a> ImageXObject<'a> {
         stream: &Stream<'a>,
         warning_sink: &WarningSinkFn,
         cache: &Cache,
+        stop: &Stop,
     ) -> Option<Self> {
-        Self::new_inner(stream, |_| None, warning_sink, cache, ImageKind::Mask, None)
+        let mask = Self::new_inner(stream, |_| None, warning_sink, cache, ImageKind::Mask, None)?;
+        Some(Self {
+            stop: stop.clone(),
+            ..mask
+        })
     }
 
     fn new_inner(
@@ -122,6 +129,7 @@ impl<'a> ImageXObject<'a> {
             interpolate,
             stream: stream.clone(),
             kind,
+            stop: Stop::default(),
         })
     }
 
@@ -172,13 +180,17 @@ impl<'a> ImageXObject<'a> {
         // The transparency group already applies the fill alpha.
         context.fill_paint_mut().alpha = 1.0;
 
+        let image_xobject = Self {
+            stop: context.settings.stop.clone(),
+            ..self.clone()
+        };
         let image = if self.kind.is_mask() {
             Image::Stencil(StencilImage {
                 paint: context.get_paint(false),
-                image_xobject: self.clone(),
+                image_xobject,
             })
         } else {
-            Image::Raster(RasterImage(self.clone()))
+            Image::Raster(RasterImage(image_xobject))
         };
 
         device.draw_image(

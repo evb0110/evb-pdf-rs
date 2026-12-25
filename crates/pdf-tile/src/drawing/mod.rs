@@ -12,6 +12,7 @@ mod syntax;
 
 use hayro_interpret::hayro_syntax::object::{Dict, Name, Object, Stream};
 use hayro_interpret::hayro_syntax::page::Resources;
+use hayro_interpret::Stop;
 use kurbo::Rect;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -140,10 +141,15 @@ struct Compiler<'a> {
     input: usize,
     strokes: usize,
     dash_steps: usize,
+    stop: Stop,
 }
 
 impl Drawing {
-    pub(crate) fn compile(res: &Resources<'_>, streams: &[Stream<'_>]) -> Option<Self> {
+    pub(crate) fn compile(
+        res: &Resources<'_>,
+        streams: &[Stream<'_>],
+        stop: &Stop,
+    ) -> Option<Self> {
         if res.color_spaces.contains_key(b"DefaultRGB")
             || res.color_spaces.contains_key(b"DefaultGray")
         {
@@ -184,7 +190,7 @@ impl Drawing {
             cores @ 3.. => (cores - 2).min(4),
             _ => 0,
         };
-        read(&fill_only_states, &inputs, parsers)
+        read(&fill_only_states, &inputs, parsers, stop)
     }
 }
 
@@ -194,9 +200,11 @@ fn read(
     fill_only_states: &HashSet<Name<'_>>,
     inputs: &[scan::Input<'_>],
     parsers: usize,
+    stop: &Stop,
 ) -> Option<Drawing> {
     let compiler = || Compiler {
         fill_only_states: fill_only_states.clone(),
+        stop: stop.clone(),
         ..Compiler::default()
     };
     if parsers > 0 {
@@ -265,7 +273,7 @@ fn input<'a>(stream: &Stream<'a>) -> Option<(Cow<'a, [u8]>, bool)> {
 impl Compiler<'_> {
     fn feed(&mut self, pending: &mut Vec<u8>, block: &[u8]) -> Option<()> {
         self.input += block.len();
-        if self.input > MAX_INPUT {
+        if self.input > MAX_INPUT || self.stop.wanted() {
             return None;
         }
         pending.extend_from_slice(block);

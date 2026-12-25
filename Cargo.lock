@@ -466,6 +466,8 @@ dependencies = [
  "bitflags",
  "hayro-cmap",
  "hayro-font",
+ "hayro-jbig2",
+ "hayro-jpeg2000",
  "hayro-postscript",
  "hayro-syntax",
  "kurbo",
@@ -474,6 +476,7 @@ dependencies = [
  "siphasher",
  "skrifa 0.50.0",
  "smallvec",
+ "zune-jpeg 0.5.15+evb",
 ]
 
 [[package]]

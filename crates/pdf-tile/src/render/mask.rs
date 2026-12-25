@@ -38,6 +38,7 @@ impl Renderer<'_> {
     ) {
         let settings = *self.ctx.render_settings();
         let global = self.global;
+        self.note_group();
         self.ctx.push_layer(
             None,
             Some(convert_blend_mode(blend_mode)),
@@ -96,9 +97,7 @@ fn draw_soft_mask(
     }
 
     let mut pix = Pixmap::new(width, height);
-    renderer.ctx.flush();
-    let mut resources = vello_cpu::Resources::default();
-    renderer.ctx.render(&mut pix, &mut resources);
+    renderer.paint_child(&mut pix);
 
     let mut rendered_mask = match mask.mask_type() {
         MaskType::Luminosity => Mask::new_luminance(&pix),

@@ -24,8 +24,9 @@ use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use vello_cpu::color::palette::css::TRANSPARENT;
 use vello_cpu::peniko::{Compose, Fill, Mix};
-use vello_cpu::{peniko, Mask, RenderContext};
+use vello_cpu::{peniko, Mask, Pixmap, RenderContext, Resources, TargetInit};
 
 mod ccitt_fast;
 mod clip;
@@ -102,6 +103,23 @@ impl<'r> Renderer<'r> {
             soft_mask_cache: FxHashMap::default(),
             in_type3_glyph: false,
         }
+    }
+
+    /// EVB: whether nobody wants the tile any more, so its pixels do not matter.
+    fn stopped(&self) -> bool {
+        self.global.bands.budget.stop.wanted()
+    }
+
+    /// EVB: paints this whole scene, which belongs to another one.
+    fn paint_child(&mut self, pixmap: &mut Pixmap) {
+        crate::paint_bands(
+            self.ctx,
+            pixmap,
+            TargetInit::Clear(TRANSPARENT),
+            &mut Resources::default(),
+            self.global.load.bands(),
+            &self.global.bands.budget.stop,
+        );
     }
 
     fn misses_target(&self, bbox: Rect) -> bool {
@@ -206,7 +224,7 @@ impl<'a> RenderCache<'a> {
     /// Create a new render cache.
     // EVB: whether the page sets transfer functions decides if images may be cached.
     pub(crate) fn new(page_sets_transfer_functions: bool, bands: crate::bands::Bands) -> Self {
-        let image_cache = ImageCache::new(page_sets_transfer_functions, bands.budget.cache_bytes);
+        let image_cache = ImageCache::new(page_sets_transfer_functions, &bands.budget);
         Self {
             bands: Rc::new(bands),
             interpreter_cache: InterpreterCache::new(),
@@ -266,7 +284,7 @@ pub(crate) fn render_into<'a>(
     transform: Affine,
     // EVB: compact content and retained line runs for large drawings.
     drawing: Option<&crate::drawing::Drawing>,
-) -> bool {
+) -> (bool, u16) {
     let target = Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64);
     let mut state = Context::new(
         transform,
@@ -302,6 +320,7 @@ pub(crate) fn render_into<'a>(
             transform,
             device.ctx.width(),
             device.ctx.height(),
+            &interpreter_settings.stop,
         );
         hayro_interpret::interpret_with_continuation(
             hayro_interpret::hayro_syntax::content::TypedIter::new(&[]),
@@ -332,7 +351,7 @@ pub(crate) fn render_into<'a>(
     if clip_crop_box {
         device.pop_clip();
     }
-    complete && !global.load.overflowed()
+    (complete && !global.load.overflowed(), global.load.bands())
 }
 
 pub(crate) fn derive_settings(settings: &vello_cpu::RenderSettings) -> vello_cpu::RenderSettings {

@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+mod codec;
 mod image;
 mod mask;
 
@@ -45,11 +47,18 @@ fn decode_context<'a>(
         height: obj.height(),
     };
 
-    let decoded = obj
-        .stream
-        .decoded_image(&decode_params)
-        .map_err(|_| (obj.warning_sink)(InterpreterWarning::ImageDecodeFailure))
-        .ok()?;
+    // EVB: `hayro-syntax` cannot stop in the middle of a JPEG or JPEG 2000 picture.
+    #[cfg(not(target_family = "wasm"))]
+    let decoded = codec::decode(&obj.stream, &decode_params, &obj.stop);
+    #[cfg(target_family = "wasm")]
+    let decoded = obj.stream.decoded_image(&decode_params).ok();
+    let Some(decoded) = decoded else {
+        (obj.warning_sink)(InterpreterWarning::ImageDecodeFailure);
+        return None;
+    };
+    if obj.stop.wanted() {
+        return None;
+    }
 
     let (mut scale_x, mut scale_y) = (1.0, 1.0);
 
