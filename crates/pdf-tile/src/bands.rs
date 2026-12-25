@@ -106,6 +106,12 @@ impl ImageBudget {
         }
     }
 
+    /// Whether pictures are for a file that is written, where nobody sees what
+    /// they lack. The web modules have no jobs, and no bytes to spare for them.
+    pub(crate) const fn is_job(&self) -> bool {
+        !cfg!(target_family = "wasm") && self.job
+    }
+
     /// Waits for a job's turn to have a page beyond the default limits open.
     pub(crate) fn large_page_turn(&self) -> Option<MutexGuard<'static, ()>> {
         self.job
@@ -417,10 +423,13 @@ impl Bands {
     }
 
     /// For another thread that draws strips of the same page.
-    pub fn with_partial(partial: HashMap<ObjectIdentifier, bool>) -> Self {
+    pub fn with_partial(partial: HashMap<ObjectIdentifier, bool>, job: bool) -> Self {
         Self {
             partial: RefCell::new(partial),
-            ..Self::new(ImageBudget::default())
+            ..Self::new(ImageBudget {
+                job,
+                ..ImageBudget::default()
+            })
         }
     }
 

@@ -2961,26 +2961,81 @@ fn a_job_with_its_own_decoder_gets_the_same_verdict() {
     }
 }
 
+fn jpeg_is_whole(jpeg: &[u8], (width, height): (u32, u32)) -> bool {
+    let image = scan_image(
+        &format!("/Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode"),
+        jpeg,
+    );
+    let page = scan_pdf(&[&image], &[SCAN_DRAW], "/XObject << /Scan 1 0 R >>");
+    let accepted = job_accepts(page);
+    let data = CodecData::Jpeg {
+        data: jpeg,
+        width,
+        height,
+    };
+    assert_eq!(!data.is_cut(), accepted);
+    accepted
+}
+
+#[test]
+fn an_end_marker_does_not_make_a_cut_jpeg_whole() {
+    let (base, progressive) = (codec_data("base.jpg"), codec_data("prog.jpg"));
+    let small = (43, 49);
+    // The cuts lie inside of scans and between them. The last scan of the
+    // progressive picture begins at 4233, and only adds precision.
+    let cases: [(&str, &[u8], (u32, u32), &[usize]); 6] = [
+        ("base", &base, (128, 128), &[900, 2000, 3700, 6000, 7180]),
+        (
+            "progressive",
+            &progressive,
+            (128, 128),
+            &[
+                487, 900, 1346, 1379, 1426, 2000, 2744, 3400, 4069, 4153, 4233,
+            ],
+        ),
+        (
+            "interleaved",
+            include_bytes!("fixtures/red-blue-interleaved.jpg"),
+            small,
+            &[320, 347, 370],
+        ),
+        (
+            "planar",
+            include_bytes!("fixtures/red-blue-planar.jpg"),
+            small,
+            &[262, 285, 360, 372, 447],
+        ),
+        (
+            "mixed, with restarts",
+            include_bytes!("fixtures/red-blue-mixed.jpg"),
+            small,
+            &[350, 397, 480],
+        ),
+        (
+            "restarts",
+            include_bytes!("fixtures/red-blue-restart.jpg"),
+            small,
+            &[300, 357, 440, 461, 545],
+        ),
+    ];
+    for (name, jpeg, size, cuts) in cases {
+        assert!(jpeg_is_whole(jpeg, size), "{name}");
+        // Bytes that do not belong there cost nothing.
+        let header = 4 + usize::from(jpeg[5]);
+        let odd = [&jpeg[..header], &[0x11; 8], &jpeg[header..]].concat();
+        assert!(jpeg_is_whole(&odd, size), "{name}: odd header");
+        for &cut in cuts {
+            let closed = [&jpeg[..cut], &[0xff, 0xd9]].concat();
+            assert!(!jpeg_is_whole(&closed, size), "{name}: {cut}");
+        }
+    }
+}
+
 #[test]
 fn a_jpeg_that_lost_whole_scans_is_cut() {
     // The first scan holds one or two of the three components. The decoder is
     // content when the data ends behind it, and draws false colors.
-    let whole = |jpeg: &[u8]| {
-        let (width, height) = (43, 49);
-        let image = scan_image(
-            &format!("/Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode"),
-            jpeg,
-        );
-        let page = scan_pdf(&[&image], &[SCAN_DRAW], "/XObject << /Scan 1 0 R >>");
-        let accepted = job_accepts(page);
-        let data = CodecData::Jpeg {
-            data: jpeg,
-            width,
-            height,
-        };
-        assert_eq!(!data.is_cut(), accepted);
-        accepted
-    };
+    let whole = |jpeg: &[u8]| jpeg_is_whole(jpeg, (43, 49));
     for jpeg in [
         include_bytes!("fixtures/red-blue-planar.jpg").as_slice(),
         include_bytes!("fixtures/red-blue-mixed.jpg").as_slice(),

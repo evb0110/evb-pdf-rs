@@ -59,7 +59,7 @@ impl CodecData<'_> {
                 data,
                 width,
                 height,
-            } => jpeg_is_cut(data, width, height, &ImageBudget::default()),
+            } => jpeg_is_cut(data, width, height, &ImageBudget::for_job()),
             Self::Jpx(data) => jpx_is_cut(data),
         }
     }
@@ -250,6 +250,52 @@ fn jpeg_headers(data: &[u8]) -> Option<JpegHeaders> {
     }
 }
 
+/// Whether scans are missing in front of the end marker: a component without
+/// any, or, in a progressive picture, one whose last bits never came.
+fn jpeg_lacks_scans(data: &[u8], frame: usize, scan: usize) -> Option<bool> {
+    let progressive = is_progressive(data, frame);
+    let count = usize::from(*data.get(frame + 9)?);
+    let components = data.get(frame + 10..frame + 10 + 3 * count)?;
+    // How many low bits of each coefficient are still to come. A coefficient
+    // that has no scan is zero, but the first one, the color, has to come.
+    let mut open = vec![[0u8; 64]; count];
+    for bits in &mut open {
+        bits[0] = 1;
+    }
+    let mut at = scan;
+    loop {
+        at += data.get(at..)?.iter().position(|byte| *byte == 0xff)?;
+        match data.get(at + 1)? {
+            0xff => at += 1,
+            0x00 | 0x01 | 0xd0..=0xd8 => at += 2,
+            0xd9 => return Some(open.iter().flatten().any(|bits| *bits > 0)),
+            0xda => {
+                let end = at + 5 + 2 * usize::from(*data.get(at + 4)?);
+                let [first, last, precision] = *data.get(end..)?.first_chunk::<3>()?;
+                let (coefficients, bits) = if progressive {
+                    let last = usize::from(last.min(63));
+                    (usize::from(first).min(last)..=last, precision & 15)
+                } else {
+                    (0..=0, 0)
+                };
+                for chosen in data[at + 5..end].chunks_exact(2) {
+                    for (component, open) in components.chunks_exact(3).zip(&mut open) {
+                        if component[0] == chosen[0] {
+                            open[coefficients.clone()].fill(bits);
+                        }
+                    }
+                }
+                at += 2 + u16_at(data, at + 2)?;
+            }
+            _ => at += 2 + u16_at(data, at + 2)?,
+        }
+    }
+}
+
+fn is_progressive(data: &[u8], frame: usize) -> bool {
+    data.get(frame + 1).is_some_and(|marker| marker & 3 == 2)
+}
+
 fn jpeg_is_cut(data: &[u8], width: u32, height: u32, budget: &ImageBudget) -> bool {
     // Without a scan nothing can be drawn, which the interpreter reports.
     let Some(JpegHeaders {
@@ -261,22 +307,36 @@ fn jpeg_is_cut(data: &[u8], width: u32, height: u32, budget: &ImageBudget) -> bo
         return false;
     };
     // Compressed data cannot contain this pair. A preview ahead of it can.
-    if data[scan..]
+    let has_end = data[scan..]
         .windows(2)
         .rev()
-        .any(|pair| pair == [0xff, 0xd9])
-    {
-        return false;
-    }
-    // The decoder takes any marker for the end of a part, so with more than
-    // one part it cannot tell that the last ones are missing.
-    if has_inner_markers {
+        .any(|pair| pair == [0xff, 0xd9]);
+    if has_end {
+        // Someone can have closed a cut picture. To know that all rows are
+        // there takes a second pass over the data. A screen does not wait for
+        // it, since its reader sees the gap. A file that is written must.
+        if !budget.is_job() {
+            return false;
+        }
+        if jpeg_lacks_scans(data, frame, scan).unwrap_or(true) {
+            return true;
+        }
+        // The decoder does not tell where a progressive scan ran out of data.
+        // Since a later scan is then missing too, only the last one can hide it.
+        if is_progressive(data, frame) {
+            return false;
+        }
+    } else if has_inner_markers {
+        // The decoder takes any marker for the end of a part, so with more than
+        // one part it cannot tell that the last ones are missing.
         return true;
     }
     // Only the end marker may be missing. With it in place, the decoder knows
     // whether it had all the data it needed.
     let mut data = data.to_vec();
-    data.extend_from_slice(&[0xff, 0xd9]);
+    if !has_end {
+        data.extend_from_slice(&[0xff, 0xd9]);
+    }
     // The interpreter corrects a frame larger than the dictionary says.
     if let (Some(rows), Some(columns)) = (u16_at(&data, frame + 5), u16_at(&data, frame + 7)) {
         if rows as u64 * columns as u64 > u64::from(width) * u64::from(height) {
@@ -292,7 +352,18 @@ fn jpeg_is_cut(data: &[u8], width: u32, height: u32, budget: &ImageBudget) -> bo
     // A few rows at a time: a large picture does not fit in memory as a whole.
     let mut rows = decoder.scanline_output();
     let height = u16_at(&data, frame + 5).unwrap_or(0);
-    jpeg::skip_to(&mut rows, height, budget).is_err()
+    jpeg::skip_to(&mut rows, height, budget).is_err_and(|error| {
+        // A strict decoder also refuses whole pictures that break other rules.
+        !has_end
+            || [
+                "Premature marker",
+                "No more bytes left",
+                "Exhausted data",
+                "Missing JPEG rows",
+            ]
+            .iter()
+            .any(|cause| error.message.contains(cause))
+    })
 }
 
 /// Whether the last segment announces more data than there is.
