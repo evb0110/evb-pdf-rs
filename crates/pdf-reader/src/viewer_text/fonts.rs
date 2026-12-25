@@ -741,21 +741,21 @@ impl ResolvedFont {
                 *glyphs_left = glyphs_left
                     .checked_sub(count)
                     .ok_or(Decline::BudgetExceeded)?;
+                let width = |b: u8| match widths.width(u16::from(b)) {
+                    Err(_) if omit_unmapped => Ok(widths.width_or_missing(u16::from(b))),
+                    width => width.map_err(|_| Decline::UnsupportedFontMetrics),
+                };
                 // Pre-validate all widths match `measure_glyphs` error precedence
                 // before emitting any glyphs.
                 for &b in bytes {
-                    let w = widths
-                        .width(u16::from(b))
-                        .map_err(|_| Decline::UnsupportedFontMetrics)?;
+                    let w = width(b)?;
                     if !w.is_finite() {
                         return Err(Decline::UnsupportedFontMetrics);
                     }
                 }
                 for (i, &b) in bytes.iter().enumerate() {
                     let code = u32::from(b);
-                    let advance = widths
-                        .width(u16::from(b))
-                        .map_err(|_| Decline::UnsupportedFontMetrics)?;
+                    let advance = width(b)?;
                     let (text, from_encoding) =
                         self.decode_code_text(code, u16::from(b), omit_unmapped)?;
                     visit(i + 1 == count, code, advance, text, from_encoding)?;
@@ -843,9 +843,10 @@ impl ResolvedFont {
         &self,
         bytes: &[u8],
         glyphs_left: &mut usize,
+        omit_unmapped: bool,
     ) -> Result<Vec<(u32, f64)>, Decline> {
         Ok(self
-            .measure_glyphs(bytes, glyphs_left)?
+            .measure_glyphs(bytes, glyphs_left, omit_unmapped)?
             .into_iter()
             .map(|(code, _cid, advance)| (code, advance))
             .collect())
@@ -855,6 +856,7 @@ impl ResolvedFont {
         &self,
         bytes: &[u8],
         glyphs_left: &mut usize,
+        omit_unmapped: bool,
     ) -> Result<Vec<(u32, u16, f64)>, Decline> {
         match &self.metrics {
             ResolvedFontMetrics::Standard(metrics) => {
@@ -866,9 +868,12 @@ impl ResolvedFont {
                     .ok_or(Decline::BudgetExceeded)?;
                 let mut out = Vec::with_capacity(glyphs.len());
                 for (code, _) in glyphs {
-                    let width = metrics
-                        .width(code)
-                        .map_err(|_| Decline::UnsupportedFontMetrics)?;
+                    let width = match (metrics, metrics.width(code)) {
+                        (FontMetrics::Simple(widths), Err(_)) if omit_unmapped => {
+                            widths.width_or_missing(code)
+                        }
+                        (_, width) => width.map_err(|_| Decline::UnsupportedFontMetrics)?,
+                    };
                     out.push((u32::from(code), code, width));
                 }
                 Ok(out)

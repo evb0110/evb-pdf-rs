@@ -961,6 +961,17 @@ pub(super) fn parse_to_unicode_cmap_with_limits(
                     let lo_u32 = cmap_code_from_bytes(lo_bytes.as_slice())?;
                     let hi_u32 = cmap_code_from_bytes(hi_bytes.as_slice())?;
                     match lexer.next_token()? {
+                        // Some producers write every mapping as a range of one
+                        // code. Those are single mappings and count as such.
+                        Some(CMapToken::Bytes(dst_bytes)) if lo_u32 == hi_u32 => {
+                            entry_count += 1;
+                            if entry_count > max_entries {
+                                return Err(Decline::BudgetExceeded);
+                            }
+                            seq = seq.saturating_add(1);
+                            let text = decode_cmap_dst_string(dst_bytes.as_slice());
+                            singles.insert(lo_u32, (seq, text));
+                        }
                         Some(CMapToken::Bytes(dst_bytes)) => {
                             entry_count += 1;
                             range_count += 1;

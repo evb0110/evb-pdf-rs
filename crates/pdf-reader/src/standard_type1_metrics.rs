@@ -39,6 +39,11 @@ impl SimpleFontWidths {
                 format!("overlay-text font has no width for character code {code}").into()
             })
     }
+
+    /// [`Self::width`], with the missing width for a glyph without an advance.
+    pub(crate) fn width_or_missing(&self, code: u16) -> f64 {
+        self.width(code).unwrap_or(self.missing_width)
+    }
 }
 
 // ISO 32000-1 §7.3.9 treats a null dictionary value as an absent entry.
@@ -57,10 +62,19 @@ pub fn parse_simple_font_widths(
     document: &Document,
     font: &Dictionary,
 ) -> Result<SimpleFontWidths> {
+    let missing_width = font
+        .get(b"FontDescriptor")
+        .ok()
+        .and_then(|value| resolved_dictionary(document, value))
+        .and_then(|descriptor| dictionary_number(document, descriptor, b"MissingWidth"))
+        .unwrap_or(0.0);
     let widths = optional_font_entry(document, font, b"Widths");
     if matches!(widths, Ok(None)) {
         if let Some(widths) = standard_font_widths(document, font)? {
-            return Ok(widths);
+            return Ok(SimpleFontWidths {
+                missing_width,
+                ..widths
+            });
         }
     }
     let first_char = font
@@ -86,12 +100,6 @@ pub fn parse_simple_font_widths(
     if widths.is_empty() {
         return Err("overlay-text simple font has an empty Widths array".into());
     }
-    let missing_width = font
-        .get(b"FontDescriptor")
-        .ok()
-        .and_then(|value| resolved_dictionary(document, value))
-        .and_then(|descriptor| dictionary_number(document, descriptor, b"MissingWidth"))
-        .unwrap_or(0.0);
     Ok(SimpleFontWidths {
         first_char,
         widths,

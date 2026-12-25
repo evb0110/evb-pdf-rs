@@ -226,7 +226,14 @@ pub fn collect_catalog_page_indices(
     if page_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let resolver = PageTreeResolver::new(document)?;
+    page_indices(document, &PageTreeResolver::new(document)?, page_ids)
+}
+
+fn page_indices(
+    document: &impl PdfObjectSource,
+    resolver: &PageTreeResolver,
+    page_ids: &HashSet<ObjectId>,
+) -> Result<HashMap<ObjectId, u32>> {
     let mut output = HashMap::with_capacity(page_ids.len());
     let mut page_index = 0_u32;
     resolver.for_each_page_id_with_count(document, |page_id| {
@@ -243,7 +250,8 @@ pub fn collect_catalog_page_indices(
 
 /// Reads the outline. A name stays an entry's target only within its own
 /// document; a combine resolves it, because the combined output does not carry
-/// the source's name tree.
+/// the source's name tree. This only shows the outline, so it reads every page
+/// tree the viewer reads.
 pub fn read_pdf_outline(
     document: &impl PdfObjectSource,
     keep_names: bool,
@@ -264,7 +272,15 @@ pub fn read_pdf_outline(
         &mut None,
         &mut page_ids,
     )?;
-    let page_indices = collect_catalog_page_indices(document, &page_ids)?;
+    let page_indices = if page_ids.is_empty() {
+        HashMap::new()
+    } else {
+        page_indices(
+            document,
+            &PageTreeResolver::for_viewer(document)?,
+            &page_ids,
+        )?
+    };
     Ok(bookmarks
         .into_iter()
         .map(|bookmark| finalize_bookmark(bookmark, &page_indices, keep_names))

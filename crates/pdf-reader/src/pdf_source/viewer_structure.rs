@@ -62,7 +62,7 @@ pub fn read_structure<B: ByteSource + ?Sized>(
     let mut target = TargetedLoader::sharing_object_streams(&reader, index, object_streams);
     let (sparse_page_id, _ancestors) = target.load_viewer_page_branch(page_number)?;
 
-    let resolver = PageTreeResolver::new(&target.document)?;
+    let resolver = PageTreeResolver::for_viewer(&target.document)?;
     check_page_count_ceiling(resolver.page_count() as usize)?;
     let verified_page_id = resolver.page_id(&target.document, page_number)?;
     if verified_page_id != sparse_page_id {

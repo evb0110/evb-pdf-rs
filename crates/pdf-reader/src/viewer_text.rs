@@ -37,7 +37,7 @@ pub(crate) use fonts::SharedTextFontCache;
 use interpreter::{extract_text, ExtractionContext};
 use intersector::LinkTextIntersector;
 pub use intersector::{LinkTextTarget, MAX_LINK_TARGETS};
-use pdf_helpers::{parse_content_strict, read_and_decode_stream, resolve_object, LoadedResources};
+use pdf_helpers::{parse_content, read_and_decode_stream, resolve_object, LoadedResources};
 
 /// Maximum serialized JSON payload emitted by [`read_page_text`] (1 MiB).
 pub const MAX_OUTPUT_JSON_BYTES: usize = 1024 * 1024;
@@ -115,11 +115,23 @@ pub struct TextOptions {
     /// When `true`, reliably measurable glyphs without a Unicode mapping are
     /// omitted instead of declining the whole page, while setting
     /// `hasUnmappedText: true` on the returned `PdfTextContent`.
+    ///
+    /// The page is then read for showing it: damaged content streams give the
+    /// text around the damage, as in other viewers, with `hasUnmappedText`
+    /// where text may be missing. Callers that must know the whole page, such
+    /// as the check of written text boxes, leave it `false`.
     pub omit_unmapped_text: bool,
     /// When `true`, attaches compact per-font `charWidths` (in 1/1000 em) on
     /// `styles` and per-item `spaceWidth` (in PDF units) on `items` so the DOM
     /// text layer can align every character with rendered PDF glyphs.
     pub include_char_metrics: bool,
+}
+
+impl TextOptions {
+    /// Whether a damaged page gives its readable text instead of none.
+    fn keeps_readable_text(&self) -> bool {
+        self.omit_unmapped_text
+    }
 }
 
 /// Hard execution ceilings for one page extraction.
@@ -420,8 +432,11 @@ fn extract_page_content_inner<S: ByteSource>(
     }
 
     let (mut bytes, mut alternate) = page_content_parts(parts);
-    let mut primary = parse_content_strict(&mut bytes)?;
-    let mut alternate = alternate.as_mut().map(parse_content_strict).transpose()?;
+    let mut primary = parse_content(&mut bytes, options)?;
+    let mut alternate = alternate
+        .as_mut()
+        .map(|bytes| parse_content(bytes, options))
+        .transpose()?;
     // Compare both readings of ambiguous boundaries in lockstep, including
     // EOF. No text is returned until the entire logical page has succeeded.
     let operations = std::iter::from_fn(move || {
