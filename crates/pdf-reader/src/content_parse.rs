@@ -819,8 +819,13 @@ struct ScanOutcome {
 
 /// A scan that invokes another program (e.g. a pattern or soft mask)
 /// must retain the whole resource dictionary. The caller also verifies
-/// that every Do target is an image and rules out Type 3 fonts.
-pub fn collect_direct_image_names(bytes: &[u8], names: &mut HashSet<Vec<u8>>) -> Option<usize> {
+/// that every Do target is an image and rules out Type 3 fonts, and allows
+/// `gs` only if it has checked every graphics state the program can name.
+pub fn collect_direct_image_names(
+    bytes: &[u8],
+    allow_states: bool,
+    names: &mut HashSet<Vec<u8>>,
+) -> Option<usize> {
     let mut draws = 0;
     let (content, inline) = parse_complete_content_with_inline_images(bytes).ok()?;
     if !inline.is_empty() {
@@ -838,6 +843,7 @@ pub fn collect_direct_image_names(bytes: &[u8], names: &mut HashSet<Vec<u8>>) ->
                     return None;
                 }
             }
+            b"gs" if allow_states => {}
             b"BX" | b"EX" | b"gs" | b"sh" | b"d0" | b"d1" | b"SCN" | b"scn" => return None,
             b"CS" | b"cs"
                 if op

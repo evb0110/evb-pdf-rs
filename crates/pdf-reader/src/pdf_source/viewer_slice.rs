@@ -305,10 +305,11 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
             &forbidden_ids,
             &mut partial,
         )?;
-        // A single-annotation slice has no page content and edits may
-        // introduce new references. Selected appearances that inherit page
-        // resources are scanned with the page content.
-        if !streams.is_empty() && !options.has_edits() {
+        // A single-annotation slice has no page content. An edit removes
+        // annotations or adds an appearance from a document of its own, which
+        // names none of the page's pictures. Selected appearances that inherit
+        // page resources are scanned with the page content.
+        if !streams.is_empty() {
             if let Some(resources) = scan_image_resources(
                 &mut target,
                 &page_dict,
@@ -924,7 +925,26 @@ fn scan_image_resources<S: ByteSource + ?Sized>(
             return None;
         }
     }
-    for key in [b"Pattern".as_slice(), b"ExtGState", b"Shading"] {
+    if let Ok(states) = resources.get(b"ExtGState") {
+        let states = resolve(states)?;
+        let states = states.as_dict().ok()?;
+        if states.len() > 256 {
+            return None;
+        }
+        for (_, state) in states {
+            let state = resolve(state)?;
+            let state = state.as_dict().ok()?;
+            // A font or a soft mask can lead to pictures of its own.
+            let masks = match state.get(b"SMask") {
+                Ok(mask) => !matches!(resolve(mask)?, Object::Name(name) if name == b"None"),
+                Err(_) => false,
+            };
+            if masks || state.has(b"Font") {
+                return None;
+            }
+        }
+    }
+    for key in [b"Pattern".as_slice(), b"Shading"] {
         if let Ok(value) = resources.get(key) {
             if !resolve(value)?.as_dict().ok()?.is_empty() {
                 return None;
@@ -1078,8 +1098,10 @@ fn painted_image_names<S: ByteSource + ?Sized>(
     let page_streams = streams
         .iter()
         .enumerate()
-        .map(|(i, id)| (id, i + 1 == streams.len()));
-    for (id, ends_stream) in page_streams.chain(appearances.iter().map(|id| (id, true))) {
+        .map(|(i, id)| (id, i + 1 == streams.len(), true));
+    // The states of the page are checked, those an appearance brings are not.
+    let appearances = appearances.iter().map(|id| (id, true, false));
+    for (id, ends_stream, allow_states) in page_streams.chain(appearances) {
         let (offset, length) = *target.loader.streams.get(id)?;
         let length = usize::try_from(length).ok()?;
         raw_left = raw_left.checked_sub(length)?;
@@ -1117,7 +1139,7 @@ fn painted_image_names<S: ByteSource + ?Sized>(
         if ends_stream {
             bytes.push(b'\n');
         }
-        crate::content_parse::collect_direct_image_names(&bytes, &mut names)?;
+        crate::content_parse::collect_direct_image_names(&bytes, allow_states, &mut names)?;
     }
     Some(names)
 }
