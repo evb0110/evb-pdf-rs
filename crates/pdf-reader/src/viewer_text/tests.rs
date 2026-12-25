@@ -7261,3 +7261,29 @@ fn omitted_glyphs_are_counted_only_on_request() {
     let counted = open_and_read_json(&bytes, page_id, &options);
     assert_eq!(counted["unmappedGlyphs"], 3);
 }
+
+#[test]
+fn a_known_number_of_omitted_glyphs_differs_from_an_unknown_one() {
+    let counting = TextOptions {
+        count_unmapped_glyphs: true,
+        ..readable()
+    };
+    let cases: [(&[u8], u64, bool); 5] = [
+        (b"BT /F1 10 Tf 72 700 Td <0041> Tj ET", 0, false),
+        (b"BT /F1 10 Tf 72 700 Td <00410099> Tj ET", 1, false),
+        (b"BT /F1 10 Tf 72 700 Td <0041> Tj 12 Tj ET", 0, true),
+        (b"BT /F1 10 Tf 72 700 Td <00410099> Tj 12 Tj ET", 1, true),
+        (b"BT /F1 10 Tf 72 700 Td <0041> Tj BOGUS ET", 0, true),
+    ];
+    for (content, count, uncounted) in cases {
+        let mut doc = Document::with_version("1.7");
+        let font = add_partial_type0(&mut doc, &[], None, Some(PARTIAL_AB_CMAP));
+        let (bytes, page_id) = build_single_page_with_font(font, content, &mut doc);
+        let counted = open_and_read_json(&bytes, page_id, &counting);
+        let name = String::from_utf8_lossy(content);
+        assert_eq!(counted["unmappedGlyphs"], count, "{name}");
+        assert_eq!(counted["hasUncountedText"] == true, uncounted, "{name}");
+        let shown = open_and_read_json(&bytes, page_id, &readable());
+        assert!(shown.get("hasUncountedText").is_none(), "{name}");
+    }
+}

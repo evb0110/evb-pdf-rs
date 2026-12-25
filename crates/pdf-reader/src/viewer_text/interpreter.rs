@@ -272,6 +272,7 @@ struct TextExtractor<'a, 'b, S: ByteSource> {
     has_unsupported_actual_text: bool,
     has_unmapped_text: bool,
     unmapped_glyphs: usize,
+    has_uncounted_text: bool,
     text_end: TextEnd,
     pending_boundary_eol: bool,
     intersector: Option<&'b mut LinkTextIntersector>,
@@ -304,6 +305,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             has_unsupported_actual_text: false,
             has_unmapped_text: false,
             unmapped_glyphs: 0,
+            has_uncounted_text: false,
             text_end: TextEnd::LineStart,
             pending_boundary_eol: false,
             intersector,
@@ -344,6 +346,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 .options
                 .count_unmapped_glyphs
                 .then_some(self.unmapped_glyphs),
+            has_uncounted_text: self.options.count_unmapped_glyphs && self.has_uncounted_text,
         })
     }
 
@@ -959,6 +962,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 // Other viewers ignore an operator that closes what is not open.
                 Err(Decline::InvalidNesting) if tolerant => {}
                 Err(Decline::MalformedOperator | Decline::ShowWithoutFont) if tolerant => {
+                    self.has_uncounted_text = true;
                     self.note_gap(&mut chunk, &mut two_last_chars, &mut two_last_chars_pos)?;
                     // The text after a lost font operator is in an unknown font.
                     if op == "Tf"
