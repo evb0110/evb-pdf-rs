@@ -12,6 +12,8 @@ use hayro_syntax::xref::XRef;
 use kurbo::{Affine, Rect};
 use std::ops::Deref;
 
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod system;
 mod type3;
 
 pub(crate) use hayro_font::{CharCode, Font, FontCache, FontGlyph, UNITS_PER_EM};

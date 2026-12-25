@@ -1,9 +1,13 @@
 use crate::cache::{Cache, CacheKey};
 use crate::color::{Color, ColorSpace};
 use crate::convert::convert_transform;
+#[cfg(not(target_family = "wasm"))]
+use crate::font::system::{SystemFont, Wanted};
 use crate::font::{
-    CharCode, Font, FontCache, GlyphId, OutlineGlyph, PositionedGlyph, StandardFont,
+    CharCode, Font, FontCache, FontGlyph, GlyphId, OutlineGlyph, PositionedGlyph, StandardFont,
 };
+#[cfg(not(target_family = "wasm"))]
+use crate::interpret::FontResolverFn;
 use crate::interpret::stack::StateStack;
 use crate::interpret::state::{
     ClipType, CompositingState, PaintData, PaintState, State, TextState, TextStateFont,
@@ -24,6 +28,8 @@ use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_family = "wasm"))]
+use std::{cell::RefCell, rc::Rc};
 
 pub(crate) const MAX_NESTED_INTERPRETATION_DEPTH: u32 = 50;
 
@@ -33,6 +39,9 @@ pub(crate) const MAX_NESTED_INTERPRETATION_DEPTH: u32 = 50;
 pub(crate) struct FontCodeTable {
     single_byte: Box<[Option<CachedCodeInfo>; 256]>,
     multi_byte: FxHashMap<(u32, u8), CachedCodeInfo>,
+    /// The system font that draws the font's text, if the bundled fonts cannot.
+    #[cfg(not(target_family = "wasm"))]
+    system: Option<SystemFont>,
 }
 
 #[derive(Clone, Debug)]
@@ -51,35 +60,46 @@ impl FontCodeTable {
         Self {
             single_byte: Box::new(core::array::from_fn(|_| None)),
             multi_byte: FxHashMap::default(),
+            #[cfg(not(target_family = "wasm"))]
+            system: None,
         }
     }
 
     #[inline]
     pub(crate) fn get_or_compute(&mut self, font: &Font<'_>, code: CharCode) -> &CachedCodeInfo {
+        let glyph = |font: &Font<'_>| {
+            let glyph = font.map_code(code);
+            #[cfg(not(target_family = "wasm"))]
+            // The encoding may use a glyph name that only its Unicode text explains.
+            if glyph == GlyphId::NOTDEF
+                && let Some(system) = &self.system
+                && let FontGlyph::Outline(outline) = font.glyph(glyph, code)
+                && let Some(glyph) = outline.as_unicode().and_then(|text| system.glyph(&text))
+            {
+                return glyph;
+            }
+            glyph
+        };
         if code.len == 1 {
             let slot = &mut self.single_byte[code.value as usize];
-            if slot.is_none() {
-                *slot = Some(Self::compute(font, code));
-            }
-            slot.as_ref().expect("populated above")
+            slot.get_or_insert_with(|| Self::compute(font, code, glyph(font)))
         } else {
             self.multi_byte
                 .entry((code.value, code.len))
-                .or_insert_with(|| Self::compute(font, code))
+                .or_insert_with(|| Self::compute(font, code, glyph(font)))
         }
     }
 
-    fn compute(font: &Font<'_>, code: CharCode) -> CachedCodeInfo {
+    fn compute(font: &Font<'_>, code: CharCode, glyph_id: GlyphId) -> CachedCodeInfo {
         let advance = font.code_advance(code);
         let origin_displacement = font.origin_displacement(code);
-        let glyph_id = font.map_code(code);
         let glyph_stretch = font.glyph_stretch(glyph_id, code);
         let outline = match font.glyph(glyph_id, code) {
-            crate::font::FontGlyph::Outline(outline) => {
+            FontGlyph::Outline(outline) => {
                 let key = outline.identifier().glyph_key();
                 Some((outline, key))
             }
-            crate::font::FontGlyph::Type3(_) => None,
+            FontGlyph::Type3(_) => None,
         };
         CachedCodeInfo {
             advance,
@@ -100,6 +120,9 @@ pub struct InterpreterCache<'a> {
     pub(crate) object_cache: Cache,
     pub(crate) font_code_cache: Arc<Mutex<FxHashMap<u128, Arc<Mutex<FontCodeTable>>>>>,
     pub(crate) fallback_code_table: Arc<Mutex<FontCodeTable>>,
+    /// The fonts of `font_cache` that a system font replaces, `None` for the others.
+    #[cfg(not(target_family = "wasm"))]
+    system_fonts: Rc<RefCell<FxHashMap<u128, Option<Font<'a>>>>>,
 }
 
 impl<'a> Default for InterpreterCache<'a> {
@@ -116,7 +139,46 @@ impl<'a> InterpreterCache<'a> {
             object_cache: Cache::new(),
             font_code_cache: Arc::new(Mutex::new(FxHashMap::default())),
             fallback_code_table: Arc::new(Mutex::new(FontCodeTable::new())),
+            #[cfg(not(target_family = "wasm"))]
+            system_fonts: Rc::default(),
         }
+    }
+
+    /// `font` of `dict` made anew with a system font, if it needs characters that the bundled
+    /// fonts lack and an installed font has them.
+    #[cfg(not(target_family = "wasm"))]
+    fn system_font(
+        &self,
+        dict: &Dict<'a>,
+        font: &Font<'a>,
+        settings: &InterpreterSettings,
+    ) -> Option<Font<'a>> {
+        let key = dict.cache_key();
+        if let Some(font) = self.system_fonts.borrow().get(&key) {
+            return font.clone();
+        }
+
+        let made = Wanted::new(dict, font).and_then(|wanted| {
+            let found = Arc::new(Mutex::new(None));
+            let resolver: FontResolverFn = {
+                let found = found.clone();
+                Arc::new(move |query| {
+                    let font = wanted.find(query)?;
+                    let data = font.data();
+                    *found.lock().ok()? = Some(font);
+                    Some(data)
+                })
+            };
+            // A cache of its own: the shared one keeps one program for each query, but fonts
+            // of one style can need different system fonts.
+            let font = FontCache::new().font(dict, &resolver, &settings.cmap_resolver)?;
+            let system = found.lock().ok()?.take()?;
+            self.code_table_for(key).lock().ok()?.system = Some(system);
+            Some(font)
+        });
+        self.system_fonts.borrow_mut().insert(key, made.clone());
+
+        made
     }
 
     pub(crate) fn code_table_for(&self, key: u128) -> Arc<Mutex<FontCodeTable>> {
@@ -476,6 +538,13 @@ impl<'a> Context<'a> {
             &self.settings.font_resolver,
             &self.settings.cmap_resolver,
         );
+
+        #[cfg(not(target_family = "wasm"))]
+        let resolved = resolved.map(|font| {
+            self.interpreter_cache
+                .system_font(font_dict, &font, &self.settings)
+                .unwrap_or(font)
+        });
 
         if let Some(resolved) = resolved {
             let table = self.interpreter_cache.code_table_for(font_dict.cache_key());
