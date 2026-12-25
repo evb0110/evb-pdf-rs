@@ -173,6 +173,7 @@ fn text_options_deserializes_camel_case_defaults_and_rejects_unknown_fields() {
             apply_actual_text: false,
             include_annotation_text: false,
             omit_unmapped_text: false,
+            count_unmapped_glyphs: false,
             include_char_metrics: false,
         }
     );
@@ -6272,7 +6273,8 @@ fn mixed_fonts_expose_only_verified_text_and_keep_strict_readers_unchanged() {
         rect: r,
         quads: vec![],
     };
-    assert!(extract_link_captions(&pdf, pid, &[tgt]).is_none());
+    let captions = extract_link_captions(&pdf, pid, &[tgt]).unwrap();
+    assert_eq!(captions[0].as_ref().unwrap().text, "ABC");
     for id in [(25, 0), (26, 0), (27, 0), (28, 0)] {
         if let Some(o) = pdf.document.objects.get(&id) {
             assert!(o.as_stream().is_ok_and(|s| s.content.is_empty()));
@@ -7132,4 +7134,62 @@ fn a_to_unicode_table_of_many_one_code_ranges_is_read() {
             assert_eq!(read(&readable()).as_deref(), Some("A"));
         }
     }
+}
+
+#[test]
+fn unreadable_text_on_a_page_costs_only_its_own_link_the_caption() {
+    let captions = |bytes: &[u8], page_id, count: usize| {
+        let targets: Vec<_> = (0..count)
+            .map(|row| 700.0 - 20.0 * row as f64)
+            .map(|y| LinkTextTarget {
+                rect: [70.0, y - 5.0, 300.0, y + 10.0],
+                quads: vec![],
+            })
+            .collect();
+        let pdf = SourcePdf::open_plaintext(bytes, bytes.len() as u64).unwrap();
+        extract_link_captions(&pdf, page_id, &targets)
+            .expect("no captions at all")
+            .into_iter()
+            .map(|caption| caption.map(|caption| (caption.text, caption.clipped)))
+            .collect::<Vec<_>>()
+    };
+    let caption = |text: &str, clipped| Some((text.to_owned(), clipped));
+
+    // A character without Unicode, and a font that tells nothing about it.
+    for map in [Some(PARTIAL_AB_CMAP), None] {
+        let mut doc = Document::with_version("1.7");
+        let readable = add_partial_type0(&mut doc, &[], None, Some(PARTIAL_AB_CMAP));
+        let other = add_partial_type0(&mut doc, &[], None, map);
+        let content = b"BT /F1 10 Tf 72 700 Td <00410042> Tj 0 -20 Td <0041> Tj \
+            /F2 10 Tf <0099> Tj /F1 10 Tf <0042> Tj /F2 10 Tf 0 -20 Td <00990099> Tj ET";
+        let resources = dictionary! { "Font" => dictionary! { "F1" => readable, "F2" => other } };
+        let (bytes, page_id) = build_text_page(&mut doc, resources, content, &[]);
+        assert_eq!(
+            captions(&bytes, page_id, 3),
+            [caption("AB", false), caption("A B", true), None]
+        );
+    }
+
+    let content = b"BT /F1 12 Tf 72 700 Td (One) Tj BOGUS 0 -20 Td (Two) Tj ET";
+    let (bytes, page_id) = single_page_helv_pdf(content);
+    assert_eq!(
+        captions(&bytes, page_id, 2),
+        [caption("One", false), caption("Two", false)]
+    );
+}
+
+#[test]
+fn omitted_glyphs_are_counted_only_on_request() {
+    let mut doc = Document::with_version("1.7");
+    let font = add_partial_type0(&mut doc, &[], None, Some(PARTIAL_AB_CMAP));
+    let content = b"BT /F1 10 Tf 72 700 Td <00410099009900420098> Tj ET";
+    let (bytes, page_id) = build_single_page_with_font(font, content, &mut doc);
+    let shown = open_and_read_json(&bytes, page_id, &readable());
+    assert!(shown.get("unmappedGlyphs").is_none());
+    let options = TextOptions {
+        count_unmapped_glyphs: true,
+        ..readable()
+    };
+    let counted = open_and_read_json(&bytes, page_id, &options);
+    assert_eq!(counted["unmappedGlyphs"], 3);
 }

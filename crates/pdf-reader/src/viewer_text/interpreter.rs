@@ -271,6 +271,7 @@ struct TextExtractor<'a, 'b, S: ByteSource> {
     font_char_widths: HashMap<String, BTreeMap<String, Option<u16>>>,
     has_unsupported_actual_text: bool,
     has_unmapped_text: bool,
+    unmapped_glyphs: usize,
     text_end: TextEnd,
     pending_boundary_eol: bool,
     intersector: Option<&'b mut LinkTextIntersector>,
@@ -302,6 +303,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             font_char_widths: HashMap::new(),
             has_unsupported_actual_text: false,
             has_unmapped_text: false,
+            unmapped_glyphs: 0,
             text_end: TextEnd::LineStart,
             pending_boundary_eol: false,
             intersector,
@@ -338,6 +340,10 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             lang: self.lang.take(),
             has_unsupported_actual_text: self.has_unsupported_actual_text,
             has_unmapped_text: self.has_unmapped_text,
+            unmapped_glyphs: self
+                .options
+                .count_unmapped_glyphs
+                .then_some(self.unmapped_glyphs),
         })
     }
 
@@ -1301,6 +1307,20 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 if category.is_whitespace || omitted {
                     if omitted {
                         self.has_unmapped_text = true;
+                        self.unmapped_glyphs += 1;
+                        if let Some(intersector) = self.intersector.as_deref_mut() {
+                            let mut middle = state.clone();
+                            if vertical {
+                                middle.translate_text_matrix(0.0, 0.5 * scaled_dim)?;
+                            } else {
+                                middle.translate_text_matrix(
+                                    0.5 * scaled_dim * state.text_h_scale,
+                                    0.0,
+                                )?;
+                            }
+                            let at = middle.current_text_transform()?;
+                            intersector.add_unmapped_glyph(at.e, at.f)?;
+                        }
                         self.flush_chunk(chunk)?;
                         reset_last_chars(two_last_chars, two_last_chars_pos);
                         if self.text_end == TextEnd::Word {

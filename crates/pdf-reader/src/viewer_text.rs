@@ -121,6 +121,11 @@ pub struct TextOptions {
     /// where text may be missing. Callers that must know the whole page, such
     /// as the check of written text boxes, leave it `false`.
     pub omit_unmapped_text: bool,
+    /// When `true`, adds `unmappedGlyphs`, how many glyphs were omitted, so
+    /// that OCR can tell a page with a few unreadable characters from one
+    /// whose text is mostly unreadable. Off by default: the answer for showing
+    /// a page has a fixed set of fields.
+    pub count_unmapped_glyphs: bool,
     /// When `true`, attaches compact per-font `charWidths` (in 1/1000 em) on
     /// `styles` and per-item `spaceWidth` (in PDF units) on `items` so the DOM
     /// text layer can align every character with rendered PDF glyphs.
@@ -227,6 +232,8 @@ struct PdfTextContent {
     has_unsupported_actual_text: bool,
     #[serde(skip_serializing_if = "is_false")]
     has_unmapped_text: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unmapped_glyphs: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -301,9 +308,10 @@ pub fn read_page_text<S: ByteSource>(
 /// `page_id` by reusing the page text interpreter with `TextBox::View`
 /// (`CropBox ∩ MediaBox`) clipping and no annotation appearance evaluation.
 ///
-/// Returns `Ok(None)` when the page's text/fonts are unsupported, malformed,
-/// incomplete, or over budget so callers can preserve non-fatal annotation
-/// extraction with no captions.
+/// Text that cannot be read costs only its own link the whole caption: the
+/// caption keeps the readable part and is marked `clipped`. Returns `None` when
+/// the page cannot be read at all or is over budget, so callers can preserve
+/// non-fatal annotation extraction with no captions.
 pub fn extract_link_captions<S: ByteSource>(
     pdf: &SourcePdf<S>,
     page_id: ObjectId,
@@ -322,7 +330,8 @@ pub fn extract_link_captions<S: ByteSource>(
         text_box: TextBox::View,
         apply_actual_text: false,
         include_annotation_text: false,
-        omit_unmapped_text: false,
+        omit_unmapped_text: true,
+        count_unmapped_glyphs: false,
         include_char_metrics: false,
     };
     extract_page_content_inner(
@@ -428,6 +437,7 @@ fn extract_page_content_inner<S: ByteSource>(
             lang,
             has_unsupported_actual_text: false,
             has_unmapped_text: false,
+            unmapped_glyphs: options.count_unmapped_glyphs.then_some(0),
         });
     }
 
