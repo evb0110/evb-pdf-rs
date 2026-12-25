@@ -9,10 +9,11 @@ use crate::context::CachedCodeInfo;
 use crate::{InterpreterSettings, InterpreterWarning, WarningSinkFn};
 use hayro_cmap::{BfString, CidFamily};
 use hayro_syntax::object::dict::keys::{
-    BASE_FONT, CIDSYSTEMINFO, DESCENDANT_FONTS, FLAGS, FONT_DESC, FONT_FILE, FONT_FILE2,
-    FONT_FILE3, FONT_WEIGHT, ITALIC_ANGLE, ORDERING, REGISTRY, SUBTYPE, TYPE0, TYPE3,
+    BASE_FONT, CIDSYSTEMINFO, DESCENDANT_FONTS, DIFFERENCES, ENCODING, FLAGS, FONT_DESC, FONT_FILE,
+    FONT_FILE2, FONT_FILE3, FONT_WEIGHT, ITALIC_ANGLE, ORDERING, REGISTRY, SUBTYPE, TYPE0, TYPE1,
+    TYPE3,
 };
-use hayro_syntax::object::{Array, Dict, Name, String as PdfString};
+use hayro_syntax::object::{Array, Dict, Name, Object, String as PdfString};
 use kurbo::BezPath;
 use skrifa::raw::TableProvider;
 use skrifa::raw::tables::gsub::{SingleSubst, SubstitutionSubtables};
@@ -240,6 +241,10 @@ pub(crate) struct SystemText {
     composite: bool,
     /// Whether the built-in font in use is one for pictures.
     pictures: bool,
+    /// Whether that font has all glyphs of the PDF font, because it takes its place.
+    complete: bool,
+    /// Codes that a simple font says it has no glyph for.
+    unused: Vec<u32>,
 }
 
 impl std::fmt::Debug for SystemText {
@@ -279,6 +284,7 @@ impl SystemText {
         let lower = String::from_utf8_lossy(&name).to_ascii_lowercase();
         let named = |words: &[&str]| words.iter().any(|word| lower.contains(word));
         let flags = descriptor.get::<u32>(FLAGS).unwrap_or(0);
+        let pictures = named(&["symbol", "dingbats"]);
         Some(Self {
             fonts,
             warning_sink: settings.warning_sink.clone(),
@@ -297,8 +303,14 @@ impl SystemText {
                 fixed_pitch: flags & FIXED_PITCH != 0,
                 name,
             },
+            unused: if composite {
+                Vec::new()
+            } else {
+                unused_codes(dict)
+            },
             composite,
-            pictures: named(&["symbol", "dingbats"]),
+            pictures,
+            complete: pictures && subtype.deref() == TYPE1,
         })
     }
 
@@ -312,6 +324,12 @@ impl SystemText {
         let built_in = !self.composite && info.glyph_id != GlyphId::NOTDEF;
         let text = glyph.as_unicode();
         if !self.composite && (built_in || code.value < 0x20) {
+            return;
+        }
+        // Nothing is lost where there never was a glyph. Symbol and
+        // ZapfDingbats have all their glyphs built in.
+        if !self.composite && text.is_none() && (self.complete || self.unused.contains(&code.value))
+        {
             return;
         }
         let text = text.and_then(single_character);
@@ -345,7 +363,12 @@ impl SystemText {
         }
     }
 
-    fn shape(&self, text: Text, vertical: bool) -> Option<(SystemShape, f64)> {
+    fn shape(&self, mut text: Text, vertical: bool) -> Option<(SystemShape, f64)> {
+        // A soft hyphen that a PDF paints is a hyphen. Printer drivers name it so,
+        // because fonts have one glyph for both.
+        if text.character == '\u{AD}' {
+            text.character = '-';
+        }
         let font = (self.fonts)(&SystemFontQuery {
             character: text.character,
             ..self.query.clone()
@@ -367,6 +390,27 @@ impl SystemText {
 struct Text {
     character: char,
     selector: Option<char>,
+}
+
+fn unused_codes(font: &Dict<'_>) -> Vec<u32> {
+    let differences = font
+        .get::<Dict<'_>>(ENCODING)
+        .and_then(|encoding| encoding.get::<Array<'_>>(DIFFERENCES));
+    let mut unused = Vec::new();
+    let mut code = 0_u32;
+    for entry in differences.iter().flat_map(Array::iter::<Object<'_>>) {
+        match entry {
+            Object::Number(number) => code = u32::try_from(number.as_i64()).unwrap_or(u32::MAX),
+            Object::Name(name) => {
+                if name.deref() == b".notdef" && code < 256 {
+                    unused.push(code);
+                }
+                code = code.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    unused
 }
 
 fn collection(font: &Dict<'_>) -> Option<CjkCollection> {
@@ -432,7 +476,7 @@ fn single_character(text: BfString) -> Option<Text> {
 fn is_blank(c: char) -> bool {
     c.is_whitespace()
         || c.is_control()
-        || matches!(c, '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}' | '\u{3164}' | '\u{FEFF}')
+        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}' | '\u{3164}' | '\u{FEFF}')
 }
 
 /// Characters that a composite font finds in each built-in text font. It misses

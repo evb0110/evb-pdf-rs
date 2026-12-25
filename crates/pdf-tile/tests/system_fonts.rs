@@ -2,8 +2,9 @@
 //!
 //! `fixtures/boxes.ttf` draws every character as one box: U+65E5 at 100..900 by
 //! 0..800, U+3001 at 100..300 by 0..200 and, in vertical text, at 600..800 by
-//! 600..800, U+0411 at 100..500 by 0..700, and `A` at 200..300 by 0..700. It has
-//! U+30FC without a shape for vertical text.
+//! 600..800, U+0411 at 100..500 by 0..700, `A` at 200..300 by 0..700, and the hyphen at
+//! 100..300 by 300..400. It has U+30FC without a shape for vertical text, and no
+//! soft hyphen.
 
 use evb_pdf_tile::{
     set_system_fonts, CjkCollection, SinglePageSlice, SystemFont, SystemFontQuery, TileBackground,
@@ -188,6 +189,23 @@ fn glyph_names_tell_the_character() {
 }
 
 #[test]
+fn a_code_without_a_glyph_is_no_lost_text() {
+    let lacks = |font: &str, code: &str| {
+        let content = format!("BT /F 20 Tf 20 60 Td <{code}> Tj ET");
+        draw(page(font, &[], &content)).lacks_text
+    };
+    // Producers name the codes that they do not use, often the space too.
+    let unused = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica\
+                  /Encoding<</Differences[32/.notdef 128/.notdef/uni042F]>>>>";
+    assert!(!lacks(unused, "412041") && !lacks(unused, "80"));
+    assert!(lacks(unused, "81"));
+    assert!(!lacks("<</Type/Font/Subtype/Type1/BaseFont/Symbol>>", "80"));
+    // The codes of a TrueType Symbol are not all known.
+    let symbol = "<</Type/Font/Subtype/TrueType/BaseFont/Symbol/Encoding/WinAnsiEncoding>>";
+    assert!(lacks(symbol, "81"));
+}
+
+#[test]
 fn hidden_text_asks_for_nothing() {
     let font = collection_font("HiddenTest", "90ms-RKSJ-H", "");
     let drawn = draw(page(&font, &[], "BT 3 Tr /F 50 Tf 20 60 Td <967B> Tj ET"));
@@ -231,6 +249,10 @@ fn a_glyph_number_is_never_taken_for_a_character() {
         assert_eq!(drawn.ink, None, "{to_unicode}");
         assert!(drawn.lacks_text, "{to_unicode}");
     }
+    // The hyphen of a printer driver, which names it a soft hyphen.
+    let hyphen = show("00AD", "0024");
+    assert_eq!(hyphen.ink, Some([25, 75, 35, 80]));
+    assert!(!hyphen.lacks_text);
     let space = show("0020", "0024");
     assert!(space.ink.is_none() && !space.lacks_text);
 }
