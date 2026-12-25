@@ -6615,8 +6615,8 @@ fn actual_text_can_cover_unmapped_glyphs_but_cannot_bypass_limits() {
         let flag = env["content"].get("hasUnmappedText");
         assert_eq!(flag, unm.then_some(&json!(true)));
     }
-    // Missing metrics or a damaged font still invalidate the page. A string
-    // whose codes do not come out even loses only itself.
+    // Missing metrics, a damaged font or a string whose codes do not come out
+    // even lose only the text in that font.
     let s_sim: &[u8] = b"BT /FOK 12 Tf 72 700 Td <0041> Tj /FBAD 12 Tf (x) Tj ET";
     let s_cid: &[u8] = b"BT /FOK 12 Tf 72 700 Td <0041> Tj /FBAD 12 Tf <0001> Tj ET";
     let s_odd: &[u8] = b"BT /FOK 12 Tf 72 700 Td <0041> Tj /FBAD 12 Tf <0001FF> Tj ET";
@@ -6643,12 +6643,8 @@ fn actual_text_can_cover_unmapped_glyphs_but_cannot_bypass_limits() {
         let (bytes, _) = build_text_page(&mut d, res, stream, &[]);
         assert_eq!(op54_text(&bytes, json!({})), unsup, "{lbl}");
         let read = op54_text(&bytes, optin.clone());
-        if lbl == "odd_bytes" {
-            assert_eq!(joined_text(&read["content"]), "A");
-            assert_eq!(read["content"]["hasUnmappedText"], true);
-        } else {
-            assert_eq!(read, unsup, "{lbl}");
-        }
+        assert_eq!(joined_text(&read["content"]), "A", "{lbl}");
+        assert_eq!(read["content"]["hasUnmappedText"], true, "{lbl}");
     }
     // Glyph budget is enforced across unmapped glyphs; strict default remains `b"null"`.
     let (mut d, f_ok, f_u) = mixed_pair();
@@ -6668,6 +6664,72 @@ fn actual_text_can_cover_unmapped_glyphs_but_cannot_bypass_limits() {
     assert_eq!(joined_text(&ok), "A");
     let def = TextOptions::default();
     assert_eq!(read_page_text(&pdf, pid, &def).unwrap(), b"null");
+}
+
+/// Codes that a Chinese, Japanese or Korean table does not have, such as a line
+/// break, lose only themselves where the page's readable text is wanted.
+#[test]
+fn an_unknown_cjk_code_loses_only_itself() {
+    use serde_json::json;
+    let stream = Stream::new(
+        dictionary! { "Type" => "CMap", "CMapName" => "Own" },
+        b"begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange \
+          1 begincidchar <4E2D> 4559 endcidchar 1 begincidchar <6587> 3795 endcidchar endcmap"
+            .to_vec(),
+    );
+    for encoding in [
+        Object::Name(b"UniGB-UCS2-H".to_vec()),
+        Object::Stream(stream),
+    ] {
+        let mut doc = Document::with_version("1.7");
+        let info = dictionary! {
+            "Registry" => Object::string_literal("Adobe"),
+            "Ordering" => Object::string_literal("GB1"),
+            "Supplement" => 0,
+        };
+        let cid = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "CIDFontType0", "BaseFont" => "STSong-Light",
+            "CIDSystemInfo" => info, "DW" => 1000,
+        });
+        let encoding = doc.add_object(encoding);
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "STSong-Light",
+            "Encoding" => encoding, "DescendantFonts" => vec![cid.into()],
+        });
+        let show = b"BT /F1 10 Tf 72 700 Td <4E2D000A6587> Tj ET";
+        let (bytes, _) = build_single_page_with_font(font, show, &mut doc);
+        assert_eq!(op54_text(&bytes, json!({}))["kind"], "unsupported");
+        let read = op54_text(&bytes, json!({"omitUnmappedText": true}));
+        let text = joined_text(&read["content"]);
+        assert_eq!(text.replace(' ', ""), "\u{4E2D}\u{6587}");
+        assert_eq!(read["content"]["hasUnmappedText"], true);
+    }
+}
+
+/// A form that lacks a font of its own is drawn with the page's font of that
+/// name, and a name that leads nowhere draws nothing.
+#[test]
+fn a_form_reads_the_fonts_of_its_page_and_lost_names_cost_nothing() {
+    use serde_json::json;
+    let mut doc = Document::with_version("1.7");
+    let font = add_helv_winansi(&mut doc);
+    let form = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "Font" => dictionary! {} },
+        },
+        b"BT /FH 10 Tf 72 650 Td (Form) Tj ET".to_vec(),
+    ));
+    let resources = dictionary! {
+        "Font" => dictionary! { "FH" => font },
+        "XObject" => dictionary! { "Fm" => form },
+    };
+    let content = b"/No gs /No Do BT /FH 10 Tf 72 700 Td (Page) Tj ET /Fm Do";
+    let (bytes, _) = build_text_page(&mut doc, resources, content, &[]);
+    let read = op54_text(&bytes, json!({"omitUnmappedText": true}));
+    assert_eq!(joined_text(&read["content"]), "PageForm");
+    assert_eq!(read["content"].get("hasUnmappedText"), None);
 }
 
 #[test]

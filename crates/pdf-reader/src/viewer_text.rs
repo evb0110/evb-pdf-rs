@@ -225,6 +225,20 @@ enum Decline {
     BudgetExceeded,
 }
 
+impl Decline {
+    /// A fault of one font, which costs no more than the text in that font.
+    fn concerns_font(self) -> bool {
+        matches!(
+            self,
+            Self::UnsupportedFont
+                | Self::UnsupportedFontMetrics
+                | Self::UnsupportedEncoding
+                | Self::MalformedToUnicodeCMap
+                | Self::UnmappedCharacterCode
+        )
+    }
+}
+
 /// Output structure matching `IPdfTextContent` in `app/types/pdfDocument.ts`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

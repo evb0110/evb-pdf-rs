@@ -28,6 +28,9 @@ const SPACE_IN_FLOW_MAX_FACTOR: f64 = 0.6;
 const H_SCALE_FLUSH_REL_TOLERANCE: f64 = 0.005;
 const VERTICAL_SHIFT_RATIO: f64 = 0.25;
 
+/// The fonts one stream has named so far, a refused one with its reason.
+type ScopedFonts = HashMap<Vec<u8>, Result<Rc<ResolvedFont>, Decline>>;
+
 #[derive(Clone)]
 struct TextState {
     ctm: Matrix2D,
@@ -545,7 +548,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         let mut current_snapshot: Option<ActiveTextSnapshot> = None;
         let mut two_last_chars = [' ', ' '];
         let mut two_last_chars_pos = 0usize;
-        let mut scoped_font_cache: HashMap<Vec<u8>, Rc<ResolvedFont>> = HashMap::new();
+        let mut scoped_font_cache = ScopedFonts::new();
 
         for operation in operations {
             let operation = operation?;
@@ -650,7 +653,9 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                         }
                         state.font_key = Some(font_name.clone());
                         state.font_size = size;
-                        state.font = scoped_font_cache.get(font_name).cloned();
+                        state.font = scoped_font_cache
+                            .get(font_name)
+                            .and_then(|known| known.clone().ok());
                     }
                     "Tc" => {
                         state.char_spacing = single_number_operand(operands)?;
@@ -1025,11 +1030,20 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
             match outcome {
                 // Other viewers ignore an operator that closes what is not open.
                 Err(Decline::InvalidNesting) if tolerant => {}
-                Err(Decline::MalformedOperator | Decline::ShowWithoutFont) if tolerant => {
+                // A name that leads nowhere draws nothing and sets nothing.
+                Err(Decline::UnsupportedXObject) if tolerant && op == "Do" => {}
+                Err(Decline::MalformedExtGState) if tolerant && op == "gs" => {}
+                Err(decline)
+                    if tolerant
+                        && (matches!(
+                            decline,
+                            Decline::MalformedOperator | Decline::ShowWithoutFont
+                        ) || decline.concerns_font()) =>
+                {
                     self.has_uncounted_text = true;
                     self.note_gap(&mut chunk, &mut two_last_chars, &mut two_last_chars_pos)?;
                     // The text after a lost font operator is in an unknown font.
-                    if op == "Tf"
+                    if matches!(op, "Tf" | "gs")
                         || matches!(
                             operands,
                             [Object::Name(_), Object::Integer(_) | Object::Real(_)]
@@ -1127,7 +1141,16 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 match resolved {
                     Object::Null => None,
                     Object::Dictionary(dict) => {
-                        Some(LoadedResources::from_dictionary(document, dict)?)
+                        let mut own = LoadedResources::from_dictionary(document, dict)?;
+                        if self.options.keeps_readable_text() {
+                            // The page is drawn with its own font of that name.
+                            for (name, font) in &parent_resources.fonts {
+                                own.fonts
+                                    .entry(name.clone())
+                                    .or_insert_with(|| font.clone());
+                            }
+                        }
+                        Some(own)
                     }
                     _ => return Err(Decline::UnsupportedXObject),
                 }
@@ -1190,20 +1213,25 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         &mut self,
         state: &mut TextState,
         resources: &LoadedResources,
-        scoped_cache: &mut HashMap<Vec<u8>, Rc<ResolvedFont>>,
+        scoped_cache: &mut ScopedFonts,
     ) -> Result<(), Decline> {
         if state.font.is_some() {
             return Ok(());
         }
         let key = state.font_key.as_ref().ok_or(Decline::ShowWithoutFont)?;
-        if let Some(cached) = scoped_cache.get(key) {
-            state.font = Some(Rc::clone(cached));
-            return Ok(());
-        }
-        let font_obj = resources.fonts.get(key).ok_or(Decline::UnsupportedFont)?;
-        let resolved = self.fonts.resolve(self.pdf, font_obj)?;
-        scoped_cache.insert(key.clone(), Rc::clone(&resolved));
-        state.font = Some(resolved);
+        let resolved = match scoped_cache.get(key) {
+            Some(known) => known.clone(),
+            None => {
+                let resolved = resources
+                    .fonts
+                    .get(key)
+                    .ok_or(Decline::UnsupportedFont)
+                    .and_then(|font| self.fonts.resolve(self.pdf, font));
+                scoped_cache.insert(key.clone(), resolved.clone());
+                resolved
+            }
+        };
+        state.font = Some(resolved?);
         Ok(())
     }
 
