@@ -74,11 +74,19 @@ impl RowState {
     pub(super) fn push_cmd(&mut self, cmd: RenderCmd) {
         match cmd {
             RenderCmd::PaintFill(cmd) => self.include_current_span(cmd.span),
-            RenderCmd::LayerFill(cmd) => self.include_current_span(cmd.span),
+            RenderCmd::LayerFill(cmd) => {
+                self.include_current_span(cmd.span);
+                self.include_parent_span(cmd.span);
+            }
             RenderCmd::PushBuf(_) | RenderCmd::PopBuf => {}
         }
 
         self.render_cmds.push(cmd);
+    }
+
+    #[inline]
+    pub(super) fn current_layer_span(&self) -> Option<TileAlignedSpan> {
+        self.layer_stack.last().and_then(|layer| layer.span)
     }
 
     #[inline]
@@ -118,12 +126,28 @@ impl RowState {
     }
 
     #[inline]
+    fn include_span(target: &mut Option<TileAlignedSpan>, span: TileAlignedSpan) {
+        if span.pixel_width() == 0 {
+            return;
+        }
+        match target {
+            Some(layer_span) => layer_span.extend(span),
+            None => *target = Some(span),
+        }
+    }
+
+    #[inline]
     fn include_current_span(&mut self, span: TileAlignedSpan) {
         if let Some(layer) = self.layer_stack.last_mut() {
-            match &mut layer.span {
-                Some(layer_span) => layer_span.extend(span),
-                None => layer.span = Some(span),
-            }
+            Self::include_span(&mut layer.span, span);
+        }
+    }
+
+    #[inline]
+    fn include_parent_span(&mut self, span: TileAlignedSpan) {
+        let len = self.layer_stack.len();
+        if len >= 2 {
+            Self::include_span(&mut self.layer_stack[len - 2].span, span);
         }
     }
 }
@@ -496,14 +520,27 @@ impl CommandBucketer {
                 thread_idx: 0,
             });
 
+            #[cfg(all(feature = "perf-counters", feature = "std"))]
+            let use_row_span =
+                !blend_mode.is_destructive() && !crate::perf_counters::legacy_layer_spans();
+            #[cfg(not(all(feature = "perf-counters", feature = "std")))]
+            let use_row_span = !blend_mode.is_destructive();
+
             for row_idx in layer.occupied_rows.drain(..) {
                 let row = &mut self.rows[row_idx];
 
-                // TODO: Instead of always pushing the full layer bbox across all rows, it
-                // would be nice to instead only emit the per-row bounding box.
-                row.push_cmd(RenderCmd::LayerFill(LayerFill::new(
-                    layer.span, None, attrs_idx,
-                )));
+                let fill_span = if use_row_span {
+                    row.current_layer_span()
+                        .and_then(|span| span.intersect(layer.span))
+                        .filter(|span| span.pixel_width() > 0)
+                } else {
+                    Some(layer.span)
+                };
+                if let Some(fill_span) = fill_span {
+                    row.push_cmd(RenderCmd::LayerFill(LayerFill::new(
+                        fill_span, None, attrs_idx,
+                    )));
+                }
                 row.pop_buf();
             }
 

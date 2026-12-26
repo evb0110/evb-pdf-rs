@@ -6,8 +6,11 @@ Vendored from upstream `vello_cpu 0.4.0` (`Apache-2.0 OR MIT`; see
 ## EVB local changes
 
 1. Optional non-default `perf-counters` feature (`src/perf_counters.rs`, hooks in
-   `src/fine/mod.rs`) exposing test/benchmark-only thread-local counters for
-   painted, composed, and cleared pixels plus empty `SrcOver` rows.
+   `src/fine/mod.rs` and `src/coarse/bucketer.rs`) exposing test/benchmark-only
+   thread-local counters and differential test toggles.
+2. Per-row painted span compositing and clearing for unclipped non-destructive
+   layers with child-to-parent span propagation (`src/coarse/bucketer.rs`), plus
+   skipping empty rows on `TargetInit::SrcOver` (`src/fine/mod.rs`).
 
 ---
 

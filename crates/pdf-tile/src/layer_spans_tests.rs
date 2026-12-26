@@ -244,3 +244,124 @@ fn k3a_synthetic_shapes_report_counters_and_fallback_reasons() {
     assert!(c_deep.pixels_composed > 0);
     assert!(c_deep.pixels_cleared > 0);
 }
+
+struct LegacyLayerSpansGuard(bool);
+
+impl Drop for LegacyLayerSpansGuard {
+    fn drop(&mut self) {
+        vello_cpu::perf_counters::set_legacy_layer_spans(self.0);
+    }
+}
+
+fn render_with_legacy_layer_spans(
+    pdf: &[u8],
+    scale: u32,
+    bg: TileBackground,
+    legacy: bool,
+) -> (
+    Vec<u8>,
+    vello_cpu::perf_counters::RenderCounters,
+    crate::render::LayerDiagnostics,
+) {
+    let _guard = LegacyLayerSpansGuard(vello_cpu::perf_counters::set_legacy_layer_spans(legacy));
+    render_at_scale(pdf, scale, bg)
+}
+
+fn nested_mixed_layers_pdf() -> Vec<u8> {
+    let mask: Vec<u8> = (0..16).map(|i| ((i * 53 + 91) & 255) as u8).collect();
+    let img = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 \
+         /ColorSpace [/Indexed /DeviceRGB 1 <ee44111166dd>] /SMask 2 0 R",
+        &[0, 1, 1, 0],
+    );
+    let smask = stream(
+        "/Type /XObject /Subtype /Image /Width 4 /Height 4 /BitsPerComponent 8 \
+         /ColorSpace /DeviceGray /Interpolate true",
+        &mask,
+    );
+    // Child form with non-normal blend mode + mismatched-alpha destructive image + diagonal clip.
+    let child_form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
+         /Group << /S /Transparency /I true /K false >> \
+         /Resources << /XObject << /Im 1 0 R >> >>",
+        b"q 40 40 24 18 re f Q \
+          q 120 40 m 160 40 l 140 80 l h W n 0.2 0.7 0.4 rg 115 35 50 50 re f Q \
+          q 20 0 0 16 260.4 42.3 cm /Im Do Q",
+    );
+    // Parent transparency group that draws nothing directly, only invokes child_form.
+    let parent_form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
+         /Group << /S /Transparency /I true /K false >> \
+         /Resources << /XObject << /Child 3 0 R >> /ExtGState << /Mul << /BM /Multiply /ca 0.8 >> >> >>",
+        b"q /Mul gs /Child Do Q",
+    );
+    page_pdf(
+        vec![img, smask, child_form, parent_form],
+        "/XObject << /Parent 4 0 R >> /ExtGState << /Half << /ca 0.7 >> >>",
+        "0.95 0.9 0.8 rg 0 0 612 792 re f q /Half gs /Parent Do Q",
+    )
+}
+
+fn multi_scene_sparse_pdf() -> Vec<u8> {
+    // Enough large stroked polygons in the upper band to exceed PAINT_BYTES (64 KiB in tests)
+    // and trigger intermediate `paint_scene()` flushes, followed by one tiny rect near the bottom.
+    let mut content = String::from("0.2 0.3 0.8 RG 2 w\n");
+    for i in 0..80 {
+        let y = 20.0 + f64::from(i % 20) * 3.0;
+        content.push_str(&format!(
+            "20 {y:.1} m 590 {:.1} l 300 {:.1} l S\n",
+            y + 20.0,
+            y + 40.0
+        ));
+    }
+    content.push_str("0.9 0.1 0.1 rg 40 720 16 12 re f\n");
+    page_pdf(Vec::new(), "", &content)
+}
+
+#[test]
+fn k3b_row_spans_and_srcover_skip_preserve_every_byte() {
+    let forms_pdf = synthetic_transparent_forms_pdf();
+    let deep_pdf = synthetic_deep_form_nesting_pdf();
+    let mixed_pdf = nested_mixed_layers_pdf();
+    let multi_pdf = multi_scene_sparse_pdf();
+
+    for (name, pdf, expect_less_compose) in [
+        ("transparent_forms", &forms_pdf, true),
+        ("deep_form_nesting", &deep_pdf, true),
+        ("nested_mixed_layers", &mixed_pdf, true),
+        ("multi_scene_sparse", &multi_pdf, false),
+    ] {
+        for scale in [1, 2] {
+            for bg in [TileBackground::OpaqueWhite, TileBackground::Transparent] {
+                let (new_px, new_c, _) = render_with_legacy_layer_spans(pdf, scale, bg, false);
+                let (old_px, old_c, _) = render_with_legacy_layer_spans(pdf, scale, bg, true);
+                assert_eq!(new_px, old_px, "{name} scale={scale} bg={bg:?}");
+                if expect_less_compose {
+                    assert!(
+                        new_c.pixels_composed < old_c.pixels_composed,
+                        "{name} scale={scale} composed {} !< {}",
+                        new_c.pixels_composed,
+                        old_c.pixels_composed
+                    );
+                    assert!(
+                        new_c.pixels_cleared < old_c.pixels_cleared,
+                        "{name} scale={scale} cleared {} !< {}",
+                        new_c.pixels_cleared,
+                        old_c.pixels_cleared
+                    );
+                }
+                if name == "multi_scene_sparse" {
+                    assert!(
+                        new_c.srcover_empty_rows_skipped > 0,
+                        "expected skipped empty SrcOver rows at scale={scale}"
+                    );
+                    assert_eq!(new_c.srcover_empty_rows_unpacked, 0);
+                    assert!(
+                        old_c.srcover_empty_rows_unpacked > 0,
+                        "expected legacy unpacked empty SrcOver rows at scale={scale}"
+                    );
+                }
+            }
+        }
+    }
+}

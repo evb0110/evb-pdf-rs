@@ -471,9 +471,16 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
     depth.clear();
 
     let has_cmds = !row.depth_cmds.is_empty() || !row.render_cmds.is_empty();
-    #[cfg(all(feature = "perf-counters", feature = "std"))]
     if !has_cmds && matches!(target_init, TargetInit::SrcOver) {
-        crate::perf_counters::add_srcover_empty_unpacked();
+        #[cfg(all(feature = "perf-counters", feature = "std"))]
+        if crate::perf_counters::legacy_layer_spans() {
+            crate::perf_counters::add_srcover_empty_unpacked();
+        } else {
+            crate::perf_counters::add_srcover_empty_skipped();
+            return;
+        }
+        #[cfg(not(all(feature = "perf-counters", feature = "std")))]
+        return;
     }
     let isolate_bg = root_is_blend_target
         && has_cmds

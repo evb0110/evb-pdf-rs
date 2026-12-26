@@ -36,6 +36,18 @@ std::thread_local! {
             srcover_empty_rows_skipped: 0,
         })
     };
+    static LEGACY_LAYER_SPANS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Toggle legacy full-width unclipped layer spans and full-row `SrcOver`
+/// unpack/pack for byte-for-byte differential tests. Returns the previous value.
+pub fn set_legacy_layer_spans(legacy: bool) -> bool {
+    LEGACY_LAYER_SPANS.with(|flag| flag.replace(legacy))
+}
+
+#[inline]
+pub(crate) fn legacy_layer_spans() -> bool {
+    LEGACY_LAYER_SPANS.with(Cell::get)
 }
 
 /// Return the counters accumulated on the current thread and reset them to zero.
@@ -86,7 +98,6 @@ pub(crate) fn add_srcover_empty_unpacked() {
     });
 }
 
-#[allow(dead_code, reason = "used once empty SrcOver row skip is enabled")]
 #[inline]
 pub(crate) fn add_srcover_empty_skipped() {
     COUNTERS.with(|c| {
