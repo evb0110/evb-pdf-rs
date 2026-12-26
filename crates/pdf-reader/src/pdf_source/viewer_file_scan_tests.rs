@@ -69,6 +69,49 @@ fn slice(bytes: &[u8], max_bytes: usize, hooks: &impl appearances::SliceHooks) -
 }
 
 #[test]
+fn a_text_page_omits_the_single_large_picture_it_inherits_but_does_not_draw() {
+    let mut doc = Document::with_version("1.7");
+    let image = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => 8100, "Height" => 8000,
+            "ColorSpace" => "DeviceGray", "BitsPerComponent" => 1,
+        },
+        vec![0; 1013 * 8000],
+    ));
+    let pages = doc.new_object_id();
+    let text = b"BT /F 12 Tf 10 50 Td (Chapter) Tj ET";
+    let mut kids = Vec::new();
+    for body in [text.as_slice(), b"q 100 0 0 100 0 0 cm /Scan Do Q"] {
+        let contents = doc.add_object(Stream::new(dictionary! {}, body.to_vec()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => contents,
+        });
+        kids.push(Object::Reference(page));
+    }
+    doc.set_object(pages, dictionary! {
+        "Type" => "Pages", "Count" => 2, "Kids" => kids,
+        "MediaBox" => vec![0.into(),0.into(),100.into(),100.into()],
+        "Resources" => dictionary! {
+            "XObject" => dictionary! { "Scan" => image },
+            "Font" => dictionary! { "F" => dictionary! { "Subtype" => "Type1", "BaseFont" => "Helvetica" } },
+        },
+    });
+    let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", root);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let slice = slice(
+        &bytes,
+        64 * 1024,
+        &appearances::ReaderSliceOptions::default(),
+    )
+    .unwrap();
+    let page = Document::load_mem(&slice).unwrap();
+    assert_eq!(page.get_page_content(page.get_pages()[&1]).unwrap(), text);
+    assert!(!slice.windows(6).any(|w| w == b"/Image"));
+}
+
+#[test]
 fn file_scan_is_only_detached_when_the_complete_slice_would_overflow() {
     // Slice extraction does not inflate image bytes. The tile engine does
     // that against the checked range before it admits the page.

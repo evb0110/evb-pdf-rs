@@ -2543,6 +2543,61 @@ fn desktop_direct_scans_decode_oversized_pages_in_rows() {
 }
 
 #[test]
+fn a_highlight_over_a_streamed_scan_keeps_the_scan_and_the_mark_in_each_tile() {
+    let scan = scan_image(
+        "/Width 8100 /Height 8000 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode",
+        &flate_plane(1013 * 8000, 255),
+    );
+    let open = |paint: &[u8], resources: &str, draw: &str, budget| {
+        let form = stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << {resources} >>"
+            ),
+            paint,
+        );
+        let pdf = scan_pdf(
+            &[&scan, &form],
+            &[SCAN_DRAW, draw],
+            "/XObject << /Scan 1 0 R /Mark 2 0 R >>",
+        );
+        SinglePageSlice::open_with_image_budget(pdf, budget)
+    };
+    let paint = b"/GS gs 1 1 0 rg 40 40 20 20 re f";
+    let gs = "/ExtGState << /GS << /BM /Multiply /ca 1 >> >>";
+    let draw = "q /Mark Do Q";
+    let desktop = || ImageBudget::new(128 << 20, || false).with_scan_bytes(320 << 20);
+    for budget in [desktop(), ImageBudget::for_job()] {
+        let mut page = open(paint, gs, draw, budget).unwrap();
+        for y in [100., 50.] {
+            let pixels = page
+                .render_tile(
+                    100,
+                    50,
+                    TileBackground::OpaqueWhite,
+                    [1., 0., 0., -1., 0., y],
+                )
+                .and_then(Rendered::complete)
+                .unwrap();
+            let row = if y == 100. { 45 } else { 5 };
+            assert_eq!(pixel_at(&pixels, 100, 50, row), [255, 255, 0, 255]);
+            assert_eq!(pixel_at(&pixels, 100, 25, row), [255; 4]);
+        }
+    }
+    for (ops, res, body) in [
+        (b"/Scan Do".as_slice(), "", draw),
+        (b"/Scan Do", "/XObject << /Scan 1 0 R >>", draw),
+        (b"/Mark Do", "", draw),
+        (b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI", "", draw),
+        (paint, gs, "/Mark Do /Scan Do"),
+    ] {
+        assert_eq!(
+            open(ops, res, body, desktop()).unwrap_err().code,
+            NativeErrorCode::TooLarge
+        );
+    }
+}
+
+#[test]
 fn desktop_direct_scans_check_dimensions_and_each_draw() {
     use evb_pdf_tile::ImageBudget;
     const DICT: &str =
