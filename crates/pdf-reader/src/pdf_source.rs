@@ -690,6 +690,7 @@ impl<S: ByteSource> SourcePdf<S> {
         SOURCE_PDF_OPEN_COUNT.with(|count| count.set(count.get().saturating_add(1)));
         let mut reader = Reader::new(&bytes, len)?;
         reader.strict = matches!(mode, OpenMode::StrictVerify);
+        reader.append = matches!(mode, OpenMode::AppendBase);
         reader.conformance = matches!(mode, OpenMode::Conformance);
         reader.track_reals = !matches!(
             mode,
@@ -1181,6 +1182,7 @@ impl<S: ByteSource> ScanCleanupSourceSession<S> {
                 base,
                 version: version.clone(),
                 strict: false,
+                append: false,
                 conformance: false,
                 track_reals: false,
                 object_headers: ObjectHeaders::Standard,
@@ -1274,6 +1276,7 @@ impl<S: ByteSource> ScanCleanupSourceSession<S> {
             base: self.base,
             version: self.version.clone(),
             strict: false,
+            append: false,
             conformance: false,
             track_reals: false,
             object_headers: ObjectHeaders::Standard,
@@ -1599,7 +1602,8 @@ pub fn open_append_base_index<'a, S: ByteSource>(
     bytes: &'a S,
     len: u64,
 ) -> Result<(Reader<'a, S>, XrefIndex)> {
-    let reader = Reader::new(bytes, len)?;
+    let mut reader = Reader::new(bytes, len)?;
+    reader.append = true;
     if reader.base != 0 {
         return Err(corrupt("PDF has bytes before its header"));
     }
@@ -1785,7 +1789,8 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
     }
 
     /// Loads catalog + every `/Pages` and `/Page` node in the page tree, and
-    /// optionally their inherited geometry keys. Never follows `/Contents`,
+    /// optionally their inherited geometry keys. Append bases also check
+    /// page stream boundaries without retaining the streams. Never follows
     /// `/Resources`, `/Annots`, `/StructTreeRoot`, or `/Outlines`.
     pub fn load_page_tree_all(&mut self, with_geometry: bool) -> Result<()> {
         let keys: &[&[u8]] = if with_geometry {
@@ -1794,6 +1799,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
             &[b"Pages", b"Kids", b"Count", b"Type"]
         };
         let mut pending = Vec::new();
+        let mut contents = Vec::new();
         if let Ok(root) = self.document.trailer.get(b"Root") {
             collect_object_references(root, &mut pending);
         }
@@ -1806,6 +1812,11 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
             if let Some(object) = self.document.objects.get(&id) {
                 match object {
                     Object::Dictionary(node) => {
+                        if self.loader.reader.append {
+                            if let Ok(value) = node.get(b"Contents") {
+                                collect_object_references(value, &mut contents);
+                            }
+                        }
                         for &key in keys {
                             if let Ok(value) = node.get(key) {
                                 collect_object_references(value, &mut pending);
@@ -1816,6 +1827,17 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                         collect_object_references(object, &mut pending);
                     }
                     _ => {}
+                }
+            }
+        }
+        // A stream on *any* page can extend over the new revision. Follow
+        // aliases and arrays once, dropping each header after its check.
+        let mut checked = HashSet::new();
+        while let Some(id) = contents.pop() {
+            if checked.insert(id) {
+                let header = self.loader.unretained(id, true)?;
+                if matches!(header, Object::Array(_) | Object::Reference(_)) {
+                    collect_object_references(&header, &mut contents);
                 }
             }
         }
@@ -2779,6 +2801,8 @@ pub struct Reader<'a, S: ?Sized> {
     base: u64,
     version: String,
     strict: bool,
+    // Appending keeps the original stream headers, including their lengths.
+    append: bool,
     conformance: bool,
     track_reals: bool,
     object_headers: ObjectHeaders,
@@ -2802,6 +2826,7 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
             base: base as u64,
             version,
             strict: false,
+            append: false,
             conformance: false,
             track_reals: true,
             object_headers: ObjectHeaders::Standard,
@@ -3318,6 +3343,12 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
                 return Ok((start, len));
             }
         }
+        if self.append {
+            return Err(domain_error(
+                NativeErrorCode::InvalidRequest,
+                "Cannot save changes because a PDF stream length is incorrect. Repair the file first.",
+            ));
+        }
         if self.strict {
             return Err(corrupt("PDF stream /Length does not end at endstream"));
         }
@@ -3754,19 +3785,28 @@ impl<'r, 'a, S: ByteSource + ?Sized> Loader<'r, 'a, S> {
 
     /// An indirect `/Length`: read without following it as a stream.
     fn length(&mut self, id: ObjectId) -> Result<Option<i64>> {
-        let length = match self.index.entry(id.0) {
+        Ok(self.unretained(id, false)?.as_i64().ok())
+    }
+
+    // A length must never follow a stream of its own. A page content
+    // reference, on the other hand, must check its end before an append.
+    fn unretained(&mut self, id: ObjectId, check_stream: bool) -> Result<Object> {
+        let object = match self.index.entry(id.0) {
             Some(XrefEntry::Offset { offset, generation }) if generation == id.1 => {
-                self.reader.indirect_object(offset, Some(id))?.1
+                if check_stream {
+                    self.direct(id, offset)?.0
+                } else {
+                    self.reader.indirect_object(offset, Some(id))?.1
+                }
             }
             Some(XrefEntry::InStream { container, index }) if id.1 == 0 => self
                 .member(container, id.0, index, false)?
                 .map_or(Object::Null, |(object, _)| object),
             _ => Object::Null,
         };
-        // Lengths are read without being kept, so repeated lookups of
-        // large ones count against the same ceiling as the objects.
-        self.charge(&length)?;
-        Ok(length.as_i64().ok())
+        // Repeated lookups count against the same ceiling as kept objects.
+        self.charge(&object)?;
+        Ok(object)
     }
 
     /// Member `number` of object stream `container`, which the
