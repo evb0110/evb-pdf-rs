@@ -917,7 +917,7 @@ fn scan_image_resources<S: ByteSource + ?Sized>(
     let Object::Dictionary(images) = resolve(resources.get(b"XObject").ok()?)? else {
         return None;
     };
-    if !(2..=16_384).contains(&images.len()) {
+    if !(1..=16_384).contains(&images.len()) {
         return None;
     }
     if let Ok(group) = page.get(b"Group") {
@@ -975,7 +975,8 @@ fn scan_image_resources<S: ByteSource + ?Sized>(
     }
 
     let names = painted_image_names(target, streams, &appearances, max_bytes)?;
-    if names.is_empty() || names.len() >= images.len() {
+    // A text-only page can inherit the sole scan drawn by its neighbour.
+    if names.len() >= images.len() {
         return None;
     }
     let mut used = Dictionary::new();
