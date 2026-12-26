@@ -309,11 +309,16 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
         // annotations or adds an appearance from a document of its own, which
         // names none of the page's pictures. Selected appearances that inherit
         // page resources are scanned with the page content.
-        if !streams.is_empty() {
+        let inherited = !target
+            .document
+            .get_dictionary(resolved_page_id)?
+            .has(b"Resources");
+        if !streams.is_empty() || (inherited && !partial) {
             if let Some(resources) = scan_image_resources(
                 &mut target,
                 &page_dict,
                 &streams,
+                inherited,
                 &mut alias_map,
                 &forbidden_ids,
                 max_bytes,
@@ -880,6 +885,7 @@ fn scan_image_resources<S: ByteSource + ?Sized>(
     target: &mut TargetedLoader<'_, '_, S>,
     page: &Dictionary,
     streams: &[ObjectId],
+    inherited: bool,
     aliases: &mut HashMap<ObjectId, Option<ObjectId>>,
     forbidden: &HashSet<ObjectId>,
     max_bytes: usize,
@@ -917,7 +923,7 @@ fn scan_image_resources<S: ByteSource + ?Sized>(
     let Object::Dictionary(images) = resolve(resources.get(b"XObject").ok()?)? else {
         return None;
     };
-    if !(1..=16_384).contains(&images.len()) {
+    if images.is_empty() || images.len() > 16_384 || (!inherited && images.len() == 1) {
         return None;
     }
     if let Ok(group) = page.get(b"Group") {
@@ -976,7 +982,7 @@ fn scan_image_resources<S: ByteSource + ?Sized>(
 
     let names = painted_image_names(target, streams, &appearances, max_bytes)?;
     // A text-only page can inherit the sole scan drawn by its neighbour.
-    if names.len() >= images.len() {
+    if (!inherited && names.is_empty()) || names.len() >= images.len() {
         return None;
     }
     let mut used = Dictionary::new();

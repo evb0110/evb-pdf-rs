@@ -2591,7 +2591,7 @@ fn a_highlight_over_a_streamed_scan_keeps_the_scan_and_the_mark_in_each_tile() {
             TileBackground::OpaqueWhite,
             [1., 0., 0., -1., 0., 100.],
             |part| {
-                rows.extend_from_slice(part);
+                rows.extend(part);
                 Ok::<_, NativeError>(())
             },
         )
