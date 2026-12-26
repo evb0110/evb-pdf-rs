@@ -209,7 +209,8 @@ fn maybe_patch_jpeg_dimensions<'a>(
     data: &'a [u8],
     image_params: &ImageDecodeParams,
 ) -> Option<Cow<'a, [u8]>> {
-    let sof_offset = find_sof_marker(data)?;
+    let frame = crate::jpeg::jpeg_headers(data)?;
+    let sof_offset = frame.frame;
 
     let height_offset = sof_offset.checked_add(5)?;
     let width_offset = sof_offset.checked_add(7)?;
@@ -222,6 +223,12 @@ fn maybe_patch_jpeg_dimensions<'a>(
         *data.get(width_offset)?,
         *data.get(width_offset.checked_add(1)?)?,
     ]);
+
+    if jpeg_height == 0 {
+        let mut data = Cow::Borrowed(data);
+        frame.resolve_height(&mut data, image_params.width, image_params.height)?;
+        return Some(data);
+    }
 
     let jpeg_area = (jpeg_width as usize).checked_mul(jpeg_height as usize)?;
     let image_area = (image_params.width as usize).checked_mul(image_params.height as usize)?;
@@ -239,46 +246,6 @@ fn maybe_patch_jpeg_dimensions<'a>(
     patched[width_offset..width_offset.checked_add(2)?].copy_from_slice(&target_w);
 
     Some(Cow::Owned(patched))
-}
-
-fn find_sof_marker(data: &[u8]) -> Option<usize> {
-    let mut i = 0_usize;
-
-    while i.checked_add(1).is_some_and(|next| next < data.len()) {
-        if data[i] != 0xFF {
-            i += 1;
-            continue;
-        }
-
-        let marker = data[i + 1];
-
-        match marker {
-            // SOF0–SOF15, excluding DHT, JPG and DAC.
-            0xC0..=0xCF if marker != 0xC4 && marker != 0xC8 && marker != 0xCC => {
-                return Some(i);
-            }
-            0xFF => {
-                i += 1;
-
-                continue;
-            }
-            0xD8 | 0xD9 | 0x01 | 0x00 => {
-                i += 2;
-
-                continue;
-            }
-            _ => {
-                let len_start = i.checked_add(2)?;
-                let len_end = i.checked_add(3)?;
-                let seg_len =
-                    u16::from_be_bytes([*data.get(len_start)?, *data.get(len_end)?]) as usize;
-
-                i = i.checked_add(2)?.checked_add(seg_len)?;
-            }
-        }
-    }
-
-    None
 }
 
 fn jpx(data: &[u8], params: &ImageDecodeParams, stop: &Stop) -> Option<FilterResult<'static>> {
