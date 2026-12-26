@@ -2546,6 +2546,11 @@ fn a_jpeg_with_deferred_height_draws_every_row_of_a_real_picture() {
             assert!(actual == reference, "DNL present: {dnl}");
         }
     }
+    let mut inconsistent = deferred;
+    let end = inconsistent.len() - 2;
+    inconsistent.splice(end..end, [0xff, 0xdc, 0, 4, 0, 50]);
+    let error = SinglePageSlice::open(direct_scan(dict, &inconsistent, SCAN_DRAW)).unwrap_err();
+    assert_eq!(error.code, NativeErrorCode::InvalidRequest);
 }
 
 #[test]
