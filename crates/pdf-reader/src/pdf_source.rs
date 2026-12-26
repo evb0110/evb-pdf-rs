@@ -1834,6 +1834,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                                 (b"Contents".as_slice(), PaintRole::Contents),
                                 (b"Resources".as_slice(), PaintRole::Resources),
                                 (b"Annots".as_slice(), PaintRole::Annots),
+                                (b"Group".as_slice(), PaintRole::Group),
                             ] {
                                 if let Ok(value) = node.get(key) {
                                     paint_work.push((role, value.clone()));
@@ -1931,6 +1932,12 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                         if let Ok(cs) = stream.dict.get(b"ColorSpace") {
                             work.push((PaintRole::ColorSpace, cs.clone()));
                         }
+                        if let Ok(group) = stream.dict.get(b"Group") {
+                            work.push((PaintRole::Group, group.clone()));
+                        }
+                        if let Ok(function) = stream.dict.get(b"Function") {
+                            work.push((PaintRole::Function, function.clone()));
+                        }
                     }
                     Object::Dictionary(dict) => {
                         if let Ok(shading) = dict.get(b"Shading") {
@@ -1938,6 +1945,9 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                         }
                         if let Ok(cs) = dict.get(b"ColorSpace") {
                             work.push((PaintRole::ColorSpace, cs.clone()));
+                        }
+                        if let Ok(function) = dict.get(b"Function") {
+                            work.push((PaintRole::Function, function.clone()));
                         }
                     }
                     _ => {}
@@ -1954,12 +1964,20 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                         if let Ok(smask) = dict.get(b"SMask") {
                             work.push((PaintRole::SoftMask, smask.clone()));
                         }
+                        for key in [b"TR".as_slice(), b"TR2", b"BG", b"BG2", b"UCR", b"UCR2"] {
+                            if let Ok(function) = dict.get(key) {
+                                work.push((PaintRole::Function, function.clone()));
+                            }
+                        }
                     }
                 }
                 PaintRole::SoftMask => {
                     if let Object::Dictionary(dict) = object {
                         if let Ok(group) = dict.get(b"G") {
                             work.push((PaintRole::PaintingStream, group.clone()));
+                        }
+                        if let Ok(tr) = dict.get(b"TR") {
+                            work.push((PaintRole::Function, tr.clone()));
                         }
                     }
                 }
@@ -1984,8 +2002,10 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                         if let Ok(descriptor) = dict.get(b"FontDescriptor") {
                             work.push((PaintRole::FontDescriptor, descriptor.clone()));
                         }
-                        if let Ok(to_unicode) = dict.get(b"ToUnicode") {
-                            work.push((PaintRole::PaintingStream, to_unicode.clone()));
+                        for key in [b"ToUnicode".as_slice(), b"Encoding", b"CIDToGIDMap"] {
+                            if let Ok(stream) = dict.get(key) {
+                                work.push((PaintRole::PaintingStream, stream.clone()));
+                            }
                         }
                     }
                 }
@@ -2033,6 +2053,9 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                                 if let Some(alt) = items.get(2) {
                                     work.push((PaintRole::ColorSpace, alt.clone()));
                                 }
+                                if let Some(tint) = items.get(3) {
+                                    work.push((PaintRole::Function, tint.clone()));
+                                }
                             }
                             Some(b"Pattern") => {
                                 if let Some(underlying) = items.get(1) {
@@ -2076,10 +2099,36 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                                 work.push((PaintRole::PaintingStream, mask.clone()));
                             }
                         }
+                        if let Ok(cs) = stream.dict.get(b"ColorSpace") {
+                            work.push((PaintRole::ColorSpace, cs.clone()));
+                        }
+                        if let Ok(group) = stream.dict.get(b"Group") {
+                            work.push((PaintRole::Group, group.clone()));
+                        }
                     }
                     Object::Dictionary(states) => {
                         for (_, entry) in states.iter() {
                             work.push((PaintRole::PaintingStream, entry.clone()));
+                        }
+                    }
+                    _ => {}
+                },
+                PaintRole::Group => {
+                    if let Object::Dictionary(dict) = object {
+                        if let Ok(cs) = dict.get(b"CS") {
+                            work.push((PaintRole::ColorSpace, cs.clone()));
+                        }
+                    }
+                }
+                PaintRole::Function => match object {
+                    Object::Array(items) => {
+                        for item in items {
+                            work.push((PaintRole::Function, item));
+                        }
+                    }
+                    Object::Dictionary(dict) => {
+                        if let Ok(functions) = dict.get(b"Functions") {
+                            work.push((PaintRole::Function, functions.clone()));
                         }
                     }
                     _ => {}
@@ -3677,18 +3726,15 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
     }
 
     /// Whether `len` bytes of stream data from absolute offset `start` end
-    /// where `endstream` follows (and, in strict mode, a properly delimited
-    /// `endstream` followed by `endobj`).
+    /// where `endstream` follows (and, in strict or append mode, a properly
+    /// delimited `endstream` followed by `endobj` so an embedded `endstream`
+    /// sequence inside binary stream data cannot be mistaken for the real end).
     fn ends_at_endstream(&self, start: u64, len: u64) -> Result<bool> {
         let Some(end) = start.checked_add(len).filter(|end| *end <= self.len) else {
             return Ok(false);
         };
-        let after = Self::read(
-            self.bytes,
-            self.len,
-            end,
-            if self.strict { 256 } else { 64 },
-        )?;
+        let strict_end = self.strict || self.append;
+        let after = Self::read(self.bytes, self.len, end, if strict_end { 256 } else { 64 })?;
         let skipped = after
             .iter()
             .take_while(|byte| is_pdf_whitespace(**byte))
@@ -3696,11 +3742,12 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
         let Some(rest) = after[skipped..].strip_prefix(b"endstream") else {
             return Ok(false);
         };
-        if !self.strict {
+        if !strict_end {
             return Ok(true);
         }
-        // Strict verification rejects trailing tokens glued onto `endstream`
-        // (e.g. `endstreamJUNK`) and requires a properly delimited `endobj`.
+        // Strict and append verification reject trailing tokens glued onto
+        // `endstream` (e.g. `endstreamJUNK`) and require a properly delimited
+        // `endobj` so an embedded `endstream` inside binary data is not accepted.
         let Some(&next) = rest.first() else {
             return Ok(false);
         };
@@ -4615,6 +4662,8 @@ enum PaintRole {
     Annot = 14,
     AppearanceDict = 15,
     AppearanceEntry = 16,
+    Group = 17,
+    Function = 18,
 }
 
 struct IndirectObject {

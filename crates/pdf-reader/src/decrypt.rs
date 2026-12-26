@@ -6,7 +6,7 @@ use crate::pdf_writer::BoundedPdfWriter;
 use crate::types::{domain_error, io_domain_error, Result};
 use evb_pdf_wasm_support::wasm_request_allocation::WASM_MAX_BUFFER_BYTES;
 use evb_pdf_wasm_support::NativeErrorCode;
-use lopdf::{Dictionary, Document, Object};
+use lopdf::{xref::XrefEntry, Dictionary, Document, Object};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 
@@ -149,8 +149,53 @@ fn dictionary_has_embedded_file_stream(document: &Document, dict: &Dictionary) -
         .any(|(_, target)| matches!(document.dereference(target), Ok((_, Object::Stream(_)))))
 }
 
+/// Refuses a decrypted document when `lopdf` silently dropped a referenced
+/// object that was present in the cross-reference table (for example, an
+/// encrypted stream with a wrong `/Length` and no EOL before `endstream`, or an
+/// unreadable encrypted object stream). Rewriting such a document would turn
+/// that missing object into silent data loss (such as blank pages).
+fn ensure_no_dropped_encrypted_objects(document: &Document) -> Result<()> {
+    let encrypt_id = document
+        .encryption_state
+        .as_ref()
+        .and_then(|state| state.encrypt_object_id());
+    let mut stack: Vec<&Object> = document.trailer.iter().map(|(_, value)| value).collect();
+    stack.extend(document.objects.values());
+    while let Some(object) = stack.pop() {
+        match object {
+            Object::Reference(id) => {
+                if encrypt_id == Some(*id) || document.objects.contains_key(id) {
+                    continue;
+                }
+                let present_in_xref = match document.reference_table.get(id.0) {
+                    Some(XrefEntry::Normal { offset, generation }) => {
+                        *offset > 0 && *generation == id.1
+                    }
+                    Some(XrefEntry::Compressed { .. }) => id.1 == 0,
+                    _ => false,
+                };
+                if present_in_xref {
+                    return Err(domain_error(
+                        NativeErrorCode::CorruptXref,
+                        format!(
+                            "Encrypted PDF object {} {} R could not be read and cannot be decrypted without data loss",
+                            id.0, id.1
+                        ),
+                    ));
+                }
+            }
+            Object::Array(items) => stack.extend(items),
+            Object::Dictionary(dict) => stack.extend(dict.iter().map(|(_, value)| value)),
+            Object::Stream(stream) => stack.extend(stream.dict.iter().map(|(_, value)| value)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub fn prepare_decrypted_document_for_save(bytes: &[u8], document: &mut Document) -> Result<()> {
     preflight_decrypted_crypt_filters(bytes, document)?;
+    ensure_no_dropped_encrypted_objects(document)?;
     // Recompute max_id from the objects that save_to will actually emit so
     // classic trailers and xref streams both publish an exact /Size (L-79).
     document.max_id = document

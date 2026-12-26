@@ -1341,3 +1341,108 @@ fn a_page_takes_only_its_own_pictures_from_a_shared_list() {
     let mask = dictionary! { "SMask" => dictionary! { "S" => "Alpha" } };
     assert_eq!(slice_images(mask), 2);
 }
+
+#[test]
+fn encrypted_stream_with_wrong_length_recovers_with_eol_and_refuses_dropped_objects() {
+    use crate::decrypt::{decrypt_source_to_sink, decrypt_source_to_vec};
+    use crate::pdf_source::SourcePdf;
+    use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
+
+    fn mutate_first_stream_length(
+        bytes: &[u8],
+        delta: isize,
+        strip_eol_before_endstream: bool,
+    ) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        let needle = b"/Length ";
+        let pos = out
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("stream /Length");
+        let start = pos + needle.len();
+        let mut end = start;
+        while end < out.len() && out[end].is_ascii_digit() {
+            end += 1;
+        }
+        let width = end - start;
+        let orig: usize = std::str::from_utf8(&out[start..end])
+            .unwrap()
+            .parse()
+            .unwrap();
+        let max_val = 10usize.pow(width as u32) - 1;
+        let mutated = if delta < 0 {
+            orig.saturating_sub((-delta) as usize).max(1)
+        } else {
+            orig.saturating_add(delta as usize).min(max_val)
+        };
+        assert_ne!(mutated, orig, "length mutation must differ from original");
+        let replacement = format!("{mutated:0width$}");
+        out[start..end].copy_from_slice(replacement.as_bytes());
+        if strip_eol_before_endstream {
+            // Preserve exact byte length and xref offsets: `\nendstream` -> `endstream `.
+            let marker = b"\nendstream";
+            let mpos = out[end..]
+                .windows(marker.len())
+                .position(|w| w == marker)
+                .map(|rel| end + rel)
+                .expect("EOL before endstream");
+            out[mpos..mpos + marker.len()].copy_from_slice(b"endstream ");
+        }
+        out
+    }
+
+    for (name, raw, password) in [
+        ("rc4-128", saved(rc4_page(128, |_| ())), Some("test")),
+        ("aes-256", saved(aes256_page("test")), Some("test")),
+        ("aes-256-empty-user", saved(aes256_page("")), None),
+    ] {
+        // 1. With EOL before `endstream`, lopdf recovers the encrypted stream intact;
+        //    decryption preserves the page content and rewrites a valid /Length.
+        for delta in [-4isize, 3] {
+            let mutated = mutate_first_stream_length(&raw, delta, false);
+            let plain = decrypt_source_to_vec(mutated.as_slice(), mutated.len() as u64, password)
+                .unwrap_or_else(|e| panic!("{name} (eol delta={delta}): {e}"))
+                .expect("must decrypt");
+            let doc = Document::load_mem(&plain).unwrap();
+            let page = doc.page_iter().next().unwrap();
+            assert_eq!(
+                doc.get_page_content(page),
+                b"0 0 10 10 re f\n",
+                "{name} (eol delta={delta}) must keep page content intact"
+            );
+            SourcePdf::open_append_base(plain.as_slice(), plain.len() as u64)
+                .unwrap_or_else(|e| panic!("{name} decrypted copy must be appendable: {e}"));
+        }
+
+        // 2. Without EOL before `endstream` (permitted by PDF 1.7 §7.3.8.1 and emitted by qpdf),
+        //    lopdf cannot recover the wrong-/Length stream and skips the object. Decryption must
+        //    refuse with CorruptXref instead of silently emitting a blank page.
+        for delta in [-4isize, 3] {
+            let mutated = mutate_first_stream_length(&raw, delta, true);
+            let err = decrypt_source_to_vec(mutated.as_slice(), mutated.len() as u64, password)
+                .expect_err(&format!(
+                    "{name} (no-eol delta={delta}) must refuse dropped encrypted content stream"
+                ));
+            assert_eq!(
+                err.downcast_ref::<NativeError>().unwrap().code,
+                NativeErrorCode::CorruptXref,
+                "{name} (no-eol delta={delta}): {err}"
+            );
+            let mut sink = Vec::new();
+            let sink_err = decrypt_source_to_sink(
+                mutated.as_slice(),
+                mutated.len() as u64,
+                password,
+                &mut sink,
+            )
+            .expect_err(&format!(
+                "{name} sink (no-eol delta={delta}) must refuse dropped encrypted content stream"
+            ));
+            assert_eq!(
+                sink_err.downcast_ref::<NativeError>().unwrap().code,
+                NativeErrorCode::CorruptXref,
+                "{name} sink (no-eol delta={delta}): {sink_err}"
+            );
+        }
+    }
+}

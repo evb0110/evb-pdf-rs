@@ -594,3 +594,303 @@ fn contradicting_duplicate_stream_lengths_refuse_append_but_still_read() {
         );
     }
 }
+
+#[test]
+fn embedded_endstream_inside_binary_data_is_accepted_when_exact_and_refused_when_truncated() {
+    let prefix = b"0 0 m % ";
+    let fake_end = b"\nendstream\n";
+    let fake_glued = b"endstreamJUNK ";
+    let suffix = b"1 1 l\n";
+    let mut payload = Vec::new();
+    payload.extend_from_slice(prefix);
+    payload.extend_from_slice(fake_end);
+    payload.extend_from_slice(fake_glued);
+    payload.extend_from_slice(suffix);
+
+    let build = |declared_len: usize| -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in [
+            b"<< /Type /Catalog /Pages 2 0 R >>".as_slice(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R >>",
+        ]
+        .iter()
+        .enumerate()
+        {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        offsets.push(out.len());
+        out.extend_from_slice(
+            format!("4 0 obj\n<< /Length {declared_len} >>\nstream\n").as_bytes(),
+        );
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref = out.len();
+        out.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        out
+    };
+
+    // Exact /Length crossing embedded `endstream` and `endstreamJUNK`: append stays allowed.
+    assert_append_verdict("embedded-endstream-exact", &build(payload.len()), true);
+    // Truncated /Length landing right before embedded `\nendstream\n`: must refuse append.
+    assert_append_verdict("embedded-endstream-truncated", &build(prefix.len()), false);
+    // Truncated /Length landing right before embedded `endstreamJUNK`: must refuse append.
+    assert_append_verdict(
+        "embedded-endstream-glued",
+        &build(prefix.len() + fake_end.len()),
+        false,
+    );
+}
+
+#[test]
+fn additional_untouched_painting_streams_cannot_swallow_an_append() {
+    for (len_decl, safe) in [("5", true), ("5000", false), ("2", false)] {
+        let icc = format!("<< /N 3 /Length {len_decl} >>\nstream\n12345\nendstream");
+        let func = format!(
+            "<< /FunctionType 4 /Domain [0 1] /Range [0 1] /Length {len_decl} >>\nstream\n{{ 0 }}\nendstream"
+        );
+        let cmap = format!("<< /Length {len_decl} >>\nstream\n12345\nendstream");
+
+        // 1. Page /Group /CS ICCBased profile on untouched page 2.
+        let page_group = two_page_pdf(
+            "",
+            "/Contents 5 0 R",
+            "/Contents 5 0 R /Group << /Type /Group /S /Transparency /CS [/ICCBased 6 0 R] >>",
+            &[DRAW, &icc],
+        );
+        assert_append_verdict(&format!("page-group-icc-{len_decl}"), &page_group, safe);
+
+        // 2. Annotation /AP Form XObject /Group /CS ICCBased profile on untouched page 2.
+        let annot_ap_group = two_page_pdf(
+            "",
+            "/Contents 5 0 R",
+            "/Contents 5 0 R /Annots [6 0 R]",
+            &[
+                DRAW,
+                "<< /Type /Annot /Subtype /Highlight /Rect [0 0 9 9] /AP << /N 7 0 R >> >>",
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 9 9] /Group << /Type /Group /S /Transparency /CS [/ICCBased 8 0 R] >> /Length 5 >>\nstream\n0 0 m\nendstream",
+                &icc,
+            ],
+        );
+        assert_append_verdict(
+            &format!("annot-ap-group-icc-{len_decl}"),
+            &annot_ap_group,
+            safe,
+        );
+
+        // 3. Separation color space tintTransform function stream on untouched page 2.
+        let sep_func = two_page_pdf(
+            "",
+            "/Contents 5 0 R",
+            "/Contents 5 0 R /Resources << /ColorSpace << /CS1 [/Separation /Spot /DeviceGray 6 0 R] >> >>",
+            &[DRAW, &func],
+        );
+        assert_append_verdict(&format!("separation-tint-fn-{len_decl}"), &sep_func, safe);
+
+        // 4. Shading /Function stream on untouched page 2.
+        let shading_fn = two_page_pdf(
+            "",
+            "/Contents 5 0 R",
+            "/Contents 5 0 R /Resources << /Shading << /Sh1 << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 1 1] /Function 6 0 R >> >> >>",
+            &[DRAW, &func],
+        );
+        assert_append_verdict(&format!("shading-fn-{len_decl}"), &shading_fn, safe);
+
+        // 5. Font /CIDToGIDMap stream on untouched page 2.
+        let cid_map = two_page_pdf(
+            "",
+            "/Contents 5 0 R",
+            "/Contents 5 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type0 /BaseFont /F /DescendantFonts [6 0 R] >> >> >>",
+            &[
+                DRAW,
+                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /F /CIDToGIDMap 7 0 R >>",
+                &cmap,
+            ],
+        );
+        assert_append_verdict(&format!("font-cidtogidmap-{len_decl}"), &cid_map, safe);
+
+        // 6. Font /Encoding CMap stream on untouched page 2.
+        let font_enc = two_page_pdf(
+            "",
+            "/Contents 5 0 R",
+            "/Contents 5 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type0 /BaseFont /F /Encoding 6 0 R >> >> >>",
+            &[DRAW, &cmap],
+        );
+        assert_append_verdict(&format!("font-encoding-cmap-{len_decl}"), &font_enc, safe);
+
+        // 7. ExtGState /TR transfer function stream on untouched page 2.
+        let gs_tr = two_page_pdf(
+            "",
+            "/Contents 5 0 R",
+            "/Contents 5 0 R /Resources << /ExtGState << /GS1 << /Type /ExtGState /TR 6 0 R >> >> >>",
+            &[DRAW, &func],
+        );
+        assert_append_verdict(&format!("extgstate-tr-fn-{len_decl}"), &gs_tr, safe);
+    }
+}
+
+#[test]
+fn indirect_length_in_objstm_hybrid_xref_and_incremental_revisions_are_checked_accurately() {
+    // 1. Indirect /Length stored inside an Object Stream (/ObjStm).
+    for (declared, safe) in [(5usize, true), (5000, false)] {
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let mut offsets = [0usize; 6];
+        for (id, body) in [
+            (1usize, "<< /Type /Catalog /Pages 2 0 R >>"),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R >>",
+            ),
+            (4, "<< /Length 5 0 R >>\nstream\n0 0 m\nendstream"),
+        ] {
+            offsets[id] = out.len();
+            out.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+        }
+        let header = b"5 0 ";
+        let objstm_body = format!("5 0 {declared}");
+        let objstm_off = out.len();
+        out.extend_from_slice(
+            format!(
+                "6 0 obj\n<< /Type /ObjStm /N 1 /First {} /Length {} >>\nstream\n{objstm_body}\nendstream\nendobj\n",
+                header.len(),
+                objstm_body.len()
+            )
+            .as_bytes(),
+        );
+        let xref_off = out.len();
+        let mut xref_data = Vec::new();
+        let mut push_entry = |t: u8, f2: u32, f3: u8| {
+            xref_data.push(t);
+            xref_data.extend_from_slice(&f2.to_be_bytes());
+            xref_data.push(f3);
+        };
+        push_entry(0, 0, 255);
+        for &off in &offsets[1..=4] {
+            push_entry(1, off as u32, 0);
+        }
+        push_entry(2, 6, 0); // object 5 compressed inside objstm 6 at index 0
+        push_entry(1, objstm_off as u32, 0);
+        push_entry(1, xref_off as u32, 0);
+        out.extend_from_slice(
+            format!(
+                "7 0 obj\n<< /Type /XRef /Size 8 /W [1 4 1] /Root 1 0 R /Length {} >>\nstream\n",
+                xref_data.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&xref_data);
+        out.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_off}\n%%EOF\n").as_bytes(),
+        );
+        assert_append_verdict(&format!("objstm-indirect-len-{declared}"), &out, safe);
+    }
+
+    // 2. Hybrid xref (/XRefStm) with a compressed stream-length / object stream.
+    for (declared, safe) in [(5usize, true), (5000, false)] {
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let mut offsets = [0usize; 6];
+        for (id, body) in [
+            (1usize, "<< /Type /Catalog /Pages 2 0 R >>"),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R >>",
+            ),
+            (4, "<< /Length 5 0 R >>\nstream\n0 0 m\nendstream"),
+        ] {
+            offsets[id] = out.len();
+            out.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+        }
+        let header = b"5 0 ";
+        let objstm_body = format!("5 0 {declared}");
+        let objstm_off = out.len();
+        out.extend_from_slice(
+            format!(
+                "6 0 obj\n<< /Type /ObjStm /N 1 /First {} /Length {} >>\nstream\n{objstm_body}\nendstream\nendobj\n",
+                header.len(),
+                objstm_body.len()
+            )
+            .as_bytes(),
+        );
+        let xrefstm_off = out.len();
+        let mut xref_data = Vec::new();
+        xref_data.push(2);
+        xref_data.extend_from_slice(&6u32.to_be_bytes());
+        xref_data.push(0);
+        xref_data.push(1);
+        xref_data.extend_from_slice(&(objstm_off as u32).to_be_bytes());
+        xref_data.push(0);
+        xref_data.push(1);
+        xref_data.extend_from_slice(&(xrefstm_off as u32).to_be_bytes());
+        xref_data.push(0);
+        out.extend_from_slice(
+            format!(
+                "7 0 obj\n<< /Type /XRef /Size 8 /Index [5 3] /W [1 4 1] /Length {} >>\nstream\n",
+                xref_data.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&xref_data);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        let classic_xref = out.len();
+        out.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        for &off in &offsets[1..=4] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size 8 /Root 1 0 R /XRefStm {xrefstm_off} >>\nstartxref\n{classic_xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        assert_append_verdict(&format!("hybrid-xrefstm-{declared}"), &out, safe);
+    }
+
+    // 3. Multi-revision PDF: rev 1 bad stream overridden by rev 2 valid stream is allowed;
+    //    rev 2 bad stream overriding rev 1 valid stream is refused.
+    let append_rev2 = |base: &[u8], rev2_declared: usize| -> Vec<u8> {
+        let base_str = std::str::from_utf8(base).unwrap();
+        let prev_xref: usize = base_str
+            .rsplit_once("startxref\n")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut out = base.to_vec();
+        let obj4_off = out.len();
+        out.extend_from_slice(
+            format!("4 0 obj\n<< /Length {rev2_declared} >>\nstream\n0 0 m\nendstream\nendobj\n")
+                .as_bytes(),
+        );
+        let xref2 = out.len();
+        out.extend_from_slice(
+            format!(
+                "xref\n4 1\n{obj4_off:010} 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R /Prev {prev_xref} >>\nstartxref\n{xref2}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        out
+    };
+    let rev1_bad = pdf(
+        "/Contents 4 0 R",
+        &["<< /Length 5000 >>\nstream\n0 0 m\nendstream"],
+    );
+    assert_append_verdict("rev1-bad-rev2-valid", &append_rev2(&rev1_bad, 5), true);
+    let rev1_ok = pdf("/Contents 4 0 R", &[DRAW]);
+    assert_append_verdict("rev1-ok-rev2-bad", &append_rev2(&rev1_ok, 5000), false);
+}
