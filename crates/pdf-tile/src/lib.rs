@@ -774,6 +774,9 @@ fn paint<'a>(
 mod image_cache_tests;
 
 #[cfg(test)]
+mod layer_spans_tests;
+
+#[cfg(test)]
 mod cache_tests {
     use super::*;
 

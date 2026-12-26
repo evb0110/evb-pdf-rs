@@ -373,6 +373,29 @@ impl Renderer<'_> {
             path
         });
         #[cfg(test)]
+        super::record_layer_diagnostic(|d| {
+            if bounded.is_some() {
+                d.bounded_alpha_integral_clip += 1;
+            } else if self.in_type3_glyph || self.inside_pattern || !bounded_alpha_enabled() {
+                d.unbounded_alpha_other += 1;
+            } else {
+                match self.alpha_fallback_reason {
+                    super::AlphaFallbackReason::FractionalClip => {
+                        d.unbounded_alpha_fractional_clip += 1;
+                    }
+                    super::AlphaFallbackReason::SoftMask => {
+                        d.unbounded_alpha_soft_mask += 1;
+                    }
+                    super::AlphaFallbackReason::BlendMode => {
+                        d.unbounded_alpha_blend += 1;
+                    }
+                    super::AlphaFallbackReason::Other => {
+                        d.unbounded_alpha_other += 1;
+                    }
+                }
+            }
+        });
+        #[cfg(test)]
         ALPHA_LAYER_COST.with(|cost| {
             let (draws, rows) = cost.get();
             // Vello 0.4 buckets destructive layers into four-pixel rows.
@@ -1010,6 +1033,14 @@ impl Renderer<'_> {
 
         if props.soft_mask.is_some() || props.blend_mode != hayro_interpret::BlendMode::Normal {
             self.bounded_alpha_clip = None;
+            #[cfg(test)]
+            {
+                self.alpha_fallback_reason = if props.soft_mask.is_some() {
+                    super::AlphaFallbackReason::SoftMask
+                } else {
+                    super::AlphaFallbackReason::BlendMode
+                };
+            }
         }
         self.apply_image_props(&props);
         let mut transform = props.transform;
@@ -1307,6 +1338,14 @@ impl Renderer<'_> {
     ) {
         if props.soft_mask.is_some() || props.blend_mode != hayro_interpret::BlendMode::Normal {
             self.bounded_alpha_clip = None;
+            #[cfg(test)]
+            {
+                self.alpha_fallback_reason = if props.soft_mask.is_some() {
+                    super::AlphaFallbackReason::SoftMask
+                } else {
+                    super::AlphaFallbackReason::BlendMode
+                };
+            }
         }
         self.apply_image_props(props);
         self.ctx.set_paint_transform(Affine::IDENTITY);

@@ -755,6 +755,8 @@ impl<'a> TileDevice<'a> {
             result = result.intersect(rect);
         }
         for clip in &self.clips {
+            #[cfg(test)]
+            super::record_layer_diagnostic(|d| d.known_integral_clip_walks += 1);
             match clip {
                 UserClip::Rect(rect) if integral(*rect) => result = result.intersect(*rect),
                 UserClip::Path(clip) => {
@@ -775,6 +777,10 @@ impl<'a> TileDevice<'a> {
         let ctx = self.ctx_slot.as_mut().expect("vello context initialized");
         let mut renderer = Renderer::new(ctx, self.global);
         renderer.bounded_alpha_clip = bounded_alpha_clip;
+        #[cfg(test)]
+        if bounded_alpha_clip.is_none() {
+            renderer.alpha_fallback_reason = super::AlphaFallbackReason::FractionalClip;
+        }
         std::mem::swap(&mut renderer.soft_mask_cache, &mut self.soft_mask_cache);
         let result = f(&mut renderer);
         std::mem::swap(&mut renderer.soft_mask_cache, &mut self.soft_mask_cache);
@@ -829,6 +835,8 @@ impl<'a> TileDevice<'a> {
         }
         let mut renderer = Renderer::new(ctx, self.global);
         for clip in &self.clips {
+            #[cfg(test)]
+            super::record_layer_diagnostic(|d| d.known_integral_clip_walks += 1);
             match clip {
                 UserClip::Path(path) => renderer.push_clip_path(path),
                 UserClip::Rect(rect) => renderer.push_clip_rect(rect),
