@@ -31,7 +31,7 @@ use hayro_interpret::{
     draw_single_image_xobject, interpret_page, BlendMode, ClipPath, Context, Device, DrawMode,
     DrawProps, ImageData, ImageDrawProps, InterpreterSettings, Paint, RenderContent, SoftMask,
 };
-use kurbo::{Affine, BezPath, Point, Rect};
+use kurbo::{Affine, BezPath, PathEl, Point, Rect};
 use rustc_hash::FxHashMap;
 use vello_cpu::peniko::{Fill, ImageQuality};
 use vello_cpu::{Mask, PixelMetadata, Pixmap, RenderContext, Resources};
@@ -375,6 +375,18 @@ enum DirectState {
         image: Box<CapturedImage>,
     },
     Vello,
+}
+
+/// `path` as a rectangle if it is exactly one closed, axis-aligned box.
+fn axis_aligned_rect(path: &BezPath) -> Option<Rect> {
+    let [PathEl::MoveTo(a), PathEl::LineTo(b), PathEl::LineTo(c), PathEl::LineTo(d), PathEl::ClosePath] =
+        path.elements()
+    else {
+        return None;
+    };
+    let boxed = (a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x)
+        || (a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y);
+    boxed.then(|| Rect::from_points(*a, *c))
 }
 
 enum UserClip {
@@ -725,11 +737,44 @@ impl<'a> TileDevice<'a> {
         }
     }
 
+    // Vello intersects a layer's clip with the current path clip. Applying
+    // fractional coverage twice changes pixels; binary rectangles are safe.
+    fn known_integral_clip(&self) -> Option<Rect> {
+        let integral = |r: Rect| {
+            [r.x0, r.y0, r.x1, r.y1]
+                .iter()
+                .all(|v| v.is_finite() && v.fract() == 0.0)
+        };
+        let mut result = self.target_rect();
+        if let Some((transform, rect)) = self.crop_box_clip {
+            let [a, b, c, d, _, _] = transform.as_coeffs();
+            let rect = transform.transform_rect_bbox(rect);
+            if !((b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0)) || !integral(rect) {
+                return None;
+            }
+            result = result.intersect(rect);
+        }
+        for clip in &self.clips {
+            match clip {
+                UserClip::Rect(rect) if integral(*rect) => result = result.intersect(*rect),
+                UserClip::Path(clip) => {
+                    // The box of a form arrives as a path.
+                    let rect = axis_aligned_rect(&clip.path).filter(|rect| integral(*rect))?;
+                    result = result.intersect(rect);
+                }
+                UserClip::Rect(_) => return None,
+            }
+        }
+        Some(result)
+    }
+
     #[inline]
     fn with_renderer<R>(&mut self, f: impl FnOnce(&mut Renderer<'_>) -> R) -> R {
         self.materialize_vello();
+        let bounded_alpha_clip = self.known_integral_clip();
         let ctx = self.ctx_slot.as_mut().expect("vello context initialized");
         let mut renderer = Renderer::new(ctx, self.global);
+        renderer.bounded_alpha_clip = bounded_alpha_clip;
         std::mem::swap(&mut renderer.soft_mask_cache, &mut self.soft_mask_cache);
         let result = f(&mut renderer);
         std::mem::swap(&mut renderer.soft_mask_cache, &mut self.soft_mask_cache);
@@ -1769,7 +1814,21 @@ impl<'a> Device<'a> for TileDevice<'_> {
             f64::from(image.width()),
             f64::from(image.height()),
         );
-        if self.misses_target(props.transform.transform_rect_bbox(local)) {
+        let footprint = props.transform.transform_rect_bbox(local);
+        if self.misses_target(footprint) {
+            return;
+        }
+        if super::image::bounded_alpha_enabled()
+            && matches!(&image, hayro_interpret::Image::Raster(_))
+            && props.soft_mask.is_none()
+            && props.blend_mode == BlendMode::Normal
+            && super::image::bounded_geometry(footprint)
+            && self.known_integral_clip().is_some_and(|clip| {
+                clip.width() <= 0.0
+                    || clip.height() <= 0.0
+                    || !footprint.inflate(2.0, 2.0).overlaps(clip)
+            })
+        {
             return;
         }
 

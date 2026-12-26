@@ -282,6 +282,114 @@ fn jpx_soft_mask_is_decoded_at_each_draw_size() {
     assert!(ours == stock_render(&pdf, 144, 128, bg, matrix));
 }
 
+fn unequal_mask_pdf(content: &str, mask_size: usize, group: bool) -> Vec<u8> {
+    let mask: Vec<u8> = (0..mask_size * mask_size)
+        .map(|i| ((i * 71 + 127) & 255) as u8)
+        .collect();
+    let resources =
+        "/XObject << /Im 1 0 R >> /ExtGState << /Mul << /BM /Multiply >> /Half << /ca 0.5 >> >>";
+    let mut objects = vec![
+        stream("/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace [/Indexed /DeviceRGB 1 <ff00000000ff>] /SMask 2 0 R", &[0, 1, 1, 0]),
+        stream(
+            &format!("/Type /XObject /Subtype /Image /Width {mask_size} /Height {mask_size} /BitsPerComponent 8 /ColorSpace /DeviceGray /Interpolate true"),
+            &mask,
+        ),
+    ];
+    if group {
+        objects.push(stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 256 256] /Group << /S /Transparency /I true /K false >> /Resources << {resources} >>"),
+            content.as_bytes(),
+        ));
+        page_pdf(objects, (256.0, 256.0), "/XObject << /G 3 0 R >>", "/G Do")
+    } else {
+        page_pdf(objects, (256.0, 256.0), resources, content)
+    }
+}
+
+fn render_unequal_mask(
+    pdf: &[u8],
+    bg: TileBackground,
+    zoom: u32,
+    force_old: bool,
+) -> (Vec<u8>, (u64, u64)) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::render::force_unbounded_alpha(self.0);
+        }
+    }
+    let _restore = Restore(crate::render::force_unbounded_alpha(force_old));
+    crate::render::take_alpha_layer_cost();
+    let mut slice = SinglePageSlice::open(pdf.to_vec()).unwrap();
+    let side = 256 * zoom;
+    let z = f64::from(zoom);
+    let pixels = slice
+        .render_tile(side, side, bg, [z, 0., 0., -z, 0., f64::from(side)])
+        .and_then(crate::Rendered::complete)
+        .unwrap();
+    (pixels, crate::render::take_alpha_layer_cost())
+}
+
+#[test]
+fn unequal_alpha_layer_bounds_preserve_pixels() {
+    // Fractional edges, mirrored, rotated by 30 degrees, partly off the
+    // viewport, and a minified image. Keep the exact original sampling.
+    let draws = "q 14 0 0 8 20.3 20.2 cm /Im Do Q \
+        q -14 0 0 8 60.3 20.2 cm /Im Do Q \
+        q 12.124356 7 -4 6.928203 90.3 30.2 cm /Im Do Q \
+        q 14 0 0 8 250.3 40.2 cm /Im Do Q \
+        q 0.8 0 0 0.9 150.3 20.2 cm /Im Do Q";
+    for (prefix, suffix, group, eligible) in [
+        ("", "", false, true),
+        ("q 15 15 200 200 re W n ", " Q", false, true),
+        ("q 19.5 19.5 190 190 re W n ", " Q", false, false),
+        ("q /Half gs ", " Q", false, true),
+        (
+            "0.25 0.6 0.7 rg 0 0 256 256 re f q /Mul gs ",
+            " Q",
+            false,
+            true,
+        ),
+        ("", "", true, true),
+    ] {
+        let content = format!("{prefix}{draws}{suffix}");
+        for mask_size in [1, 4] {
+            let pdf = unequal_mask_pdf(&content, mask_size, group);
+            for zoom in [1, 2] {
+                for bg in [TileBackground::OpaqueWhite, TileBackground::Transparent] {
+                    let (bounded, small) = render_unequal_mask(&pdf, bg, zoom, false);
+                    let (expected, large) = render_unequal_mask(&pdf, bg, zoom, true);
+                    assert_eq!(bounded, expected, "{prefix} {group} {mask_size} {zoom}");
+                    assert!(large.0 > 0);
+                    if eligible {
+                        assert!(small.1 < large.1, "{prefix} {group} {mask_size} {zoom}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unequal_alpha_layer_bounds_limit_destructive_layer_rows() {
+    let content: String = (0..200)
+        .map(|i| {
+            format!(
+                "q 8 0 0 6 {} {} cm /Im Do Q ",
+                4 + (i % 20) * 12,
+                4 + (i / 20) * 12
+            )
+        })
+        .collect();
+    let pdf = unequal_mask_pdf(&content, 4, false);
+    let (bounded, small) = render_unequal_mask(&pdf, TileBackground::OpaqueWhite, 1, false);
+    let (expected, large) = render_unequal_mask(&pdf, TileBackground::OpaqueWhite, 1, true);
+    assert_eq!(small.0, 200);
+    assert_eq!(large, (200, 200 * 64));
+    assert!(small.1 < large.1 / 8);
+    assert_eq!(bounded, expected);
+}
+
 #[test]
 fn draw_dependent_decodes_are_not_reused() {
     // One gray image drawn plainly, then under an inverting transfer function,

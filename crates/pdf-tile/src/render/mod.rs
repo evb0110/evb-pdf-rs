@@ -43,6 +43,8 @@ mod resample;
 mod tiling;
 
 pub(crate) use direct::{render_tile_into, TileRenderOutput};
+#[cfg(test)]
+pub(crate) use image::{force_unbounded_alpha, take_alpha_layer_cost};
 
 type OutlineCache = FxHashMap<(u128, u32), glyph::OutlineCacheEntry>;
 
@@ -91,6 +93,8 @@ pub(crate) struct Renderer<'a> {
     pub(crate) inside_pattern: bool,
     pub(crate) soft_mask_cache: FxHashMap<u128, Mask>,
     pub(crate) in_type3_glyph: bool,
+    // Only the top-level tile device knows all clips already pushed on ctx.
+    pub(super) bounded_alpha_clip: Option<Rect>,
 }
 
 impl<'r> Renderer<'r> {
@@ -101,6 +105,7 @@ impl<'r> Renderer<'r> {
             inside_pattern: false,
             soft_mask_cache: FxHashMap::default(),
             in_type3_glyph: false,
+            bounded_alpha_clip: None,
         }
     }
 

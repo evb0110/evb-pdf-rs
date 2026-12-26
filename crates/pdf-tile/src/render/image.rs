@@ -11,7 +11,7 @@ use fearless_simd::{
 };
 use hayro_interpret::util::x_y_advances;
 use hayro_interpret::{FillRule, ImageData, ImageDrawProps, LumaData, Paint, RgbData};
-use kurbo::{Affine, Rect};
+use kurbo::{Affine, BezPath, Rect};
 use pic_scale::{
     ImageSize, ImageStore, ImageStoreMut, PicScaleError, Resampling, ResamplingFunction, Scaler,
 };
@@ -270,6 +270,54 @@ impl ImagePlanes<'_> {
     }
 }
 
+// At these device-coordinate magnitudes the two-pixel margin also
+// covers the rasterizer's coordinate quantization.
+pub(super) fn bounded_geometry(r: Rect) -> bool {
+    [r.x0, r.y0, r.x1, r.y1]
+        .iter()
+        .all(|v| v.is_finite() && v.abs() <= 1_048_576.0)
+}
+
+fn alpha_layer_bounds(image: Rect, mask: Rect, clip: Rect) -> Option<Rect> {
+    if !bounded_geometry(image) || !bounded_geometry(mask) {
+        return None;
+    }
+    let bounds = image.union(mask);
+    Some(
+        Rect::new(
+            bounds.x0.floor() - 2.0,
+            bounds.y0.floor() - 2.0,
+            bounds.x1.ceil() + 2.0,
+            bounds.y1.ceil() + 2.0,
+        )
+        .intersect(clip),
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static ALPHA_LAYER_COST: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    static UNBOUNDED_ALPHA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn force_unbounded_alpha(force: bool) -> bool {
+    UNBOUNDED_ALPHA.with(|old| old.replace(force))
+}
+
+pub(super) fn bounded_alpha_enabled() -> bool {
+    #[cfg(test)]
+    if UNBOUNDED_ALPHA.with(|flag| flag.get()) {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn take_alpha_layer_cost() -> (u64, u64) {
+    ALPHA_LAYER_COST.with(|cost| cost.replace((0, 0)))
+}
+
 impl Renderer<'_> {
     fn draw_image_with_alpha_mask(
         &mut self,
@@ -291,12 +339,62 @@ impl Renderer<'_> {
             interpolate: alpha_data.interpolate,
         };
 
-        self.ctx.push_layer(None, None, None, None, None);
+        // Keep the original two samplers. The outer private layer is
+        // transparent outside their union, including after DestIn.
+        let bounded = if bounded_alpha_enabled() && !self.in_type3_glyph && !self.inside_pattern {
+            self.bounded_alpha_clip.and_then(|clip| {
+                let image = image_transform.transform_rect_bbox(Rect::new(
+                    0.0,
+                    0.0,
+                    f64::from(img_width),
+                    f64::from(img_height),
+                ));
+                let mask = mask_transform.transform_rect_bbox(Rect::new(
+                    0.0,
+                    0.0,
+                    f64::from(alpha_data.width),
+                    f64::from(alpha_data.height),
+                ));
+                alpha_layer_bounds(image, mask, clip)
+            })
+        } else {
+            None
+        };
+        if bounded.is_some_and(|r| r.width() <= 0.0 || r.height() <= 0.0) {
+            return;
+        }
+        let clip = bounded.map(|rect| {
+            let mut path = BezPath::new();
+            path.move_to((rect.x0, rect.y0));
+            path.line_to((rect.x1, rect.y0));
+            path.line_to((rect.x1, rect.y1));
+            path.line_to((rect.x0, rect.y1));
+            path.close_path();
+            path
+        });
+        #[cfg(test)]
+        ALPHA_LAYER_COST.with(|cost| {
+            let (draws, rows) = cost.get();
+            // Vello 0.4 buckets destructive layers into four-pixel rows.
+            // Count the row scope actually submitted to the inner layer.
+            let layer_rows = bounded.map_or_else(
+                || u64::from(self.ctx.height()).div_ceil(4),
+                |r| (r.y1 as u64).div_ceil(4) - r.y0 as u64 / 4,
+            );
+            cost.set((draws + 1, rows + layer_rows));
+        });
+        if clip.is_some() {
+            self.ctx.set_transform(Affine::IDENTITY);
+        }
+        self.ctx.push_layer(clip.as_ref(), None, None, None, None);
         self.ctx.set_transform(image_transform);
         self.draw_image(image_data, None);
 
+        if clip.is_some() {
+            self.ctx.set_transform(Affine::IDENTITY);
+        }
         self.ctx.push_layer(
-            None,
+            clip.as_ref(),
             Some(peniko::BlendMode::new(Mix::Normal, Compose::DestIn)),
             None,
             None,
@@ -910,6 +1008,9 @@ impl Renderer<'_> {
             return;
         }
 
+        if props.soft_mask.is_some() || props.blend_mode != hayro_interpret::BlendMode::Normal {
+            self.bounded_alpha_clip = None;
+        }
         self.apply_image_props(&props);
         let mut transform = props.transform;
         self.ctx.set_paint_transform(Affine::IDENTITY);
@@ -1204,6 +1305,9 @@ impl Renderer<'_> {
         decoded: Rc<DecodedRaster>,
         drawn_key: Option<DrawnKey>,
     ) {
+        if props.soft_mask.is_some() || props.blend_mode != hayro_interpret::BlendMode::Normal {
+            self.bounded_alpha_clip = None;
+        }
         self.apply_image_props(props);
         self.ctx.set_paint_transform(Affine::IDENTITY);
         self.ctx.set_aliasing_threshold(Some(1));
