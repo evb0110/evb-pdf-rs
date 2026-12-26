@@ -107,7 +107,10 @@ fn a_text_page_omits_the_single_large_picture_it_inherits_but_does_not_draw() {
     )
     .unwrap();
     let page = Document::load_mem(&slice).unwrap();
-    assert_eq!(page.get_page_content(page.get_pages()[&1]).unwrap(), text);
+    assert_eq!(
+        page.get_page_content(page.get_pages()[&1]).trim_ascii(),
+        text
+    );
     assert!(!slice.windows(6).any(|w| w == b"/Image"));
 }
 

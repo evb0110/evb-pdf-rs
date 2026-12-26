@@ -2546,7 +2546,7 @@ fn desktop_direct_scans_decode_oversized_pages_in_rows() {
 fn a_highlight_over_a_streamed_scan_keeps_the_scan_and_the_mark_in_each_tile() {
     let scan = scan_image(
         "/Width 8100 /Height 8000 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode",
-        &flate_plane(1013 * 8000, 255),
+        &compressed_rows(1013 * 8000, 1013, |_, row| row[350..].fill(255)),
     );
     let open = |paint: &[u8], resources: &str, draw: &str, budget| {
         let form = stream_obj(
@@ -2580,7 +2580,7 @@ fn a_highlight_over_a_streamed_scan_keeps_the_scan_and_the_mark_in_each_tile() {
                 .unwrap();
             let row = if y == 100. { 45 } else { 5 };
             assert_eq!(pixel_at(&pixels, 100, 50, row), [255, 255, 0, 255]);
-            assert_eq!(pixel_at(&pixels, 100, 25, row), [255; 4]);
+            assert_eq!(pixel_at(&pixels, 100, 25, row), [0, 0, 0, 255]);
         }
     }
     for (ops, res, body) in [
