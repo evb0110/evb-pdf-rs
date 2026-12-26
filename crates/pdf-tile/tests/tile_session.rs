@@ -2491,6 +2491,69 @@ fn direct_scan(dict: &str, data: &[u8], draw: &str) -> Vec<u8> {
 }
 
 #[test]
+fn a_jpeg_with_deferred_height_must_fit_its_image_dictionary_before_decoding() {
+    let frame = b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x00\xff\x01\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x00\xff\xd9";
+    let dict =
+        "/Width 128 /Height 128 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode";
+    for budget in [
+        ImageBudget::new(128 << 20, || false),
+        ImageBudget::for_job(),
+    ] {
+        let error =
+            SinglePageSlice::open_with_image_budget(direct_scan(dict, frame, SCAN_DRAW), budget)
+                .unwrap_err();
+        assert_eq!(error.code, NativeErrorCode::InvalidRequest);
+        assert!(error.message.contains("JPEG"));
+    }
+}
+
+#[test]
+fn a_jpeg_with_deferred_height_draws_every_row_of_a_real_picture() {
+    let original = include_bytes!("fixtures/red-blue-interleaved.jpg");
+    let frame = original
+        .windows(2)
+        .position(|pair| pair == [0xff, 0xc0])
+        .unwrap();
+    let mut deferred = original.to_vec();
+    deferred[frame + 5..frame + 7].fill(0);
+    let dict = "/Width 43 /Height 49 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode";
+    let render = |bytes: &[u8], budget| {
+        let mut page =
+            SinglePageSlice::open_with_image_budget(direct_scan(dict, bytes, SCAN_DRAW), budget)
+                .unwrap();
+        page.render_tile(
+            100,
+            100,
+            TileBackground::OpaqueWhite,
+            [1., 0., 0., -1., 0., 100.],
+        )
+        .and_then(Rendered::complete)
+        .unwrap()
+    };
+    let reference = render(original, ImageBudget::for_job());
+    assert!(pixel_at(&reference, 100, 50, 5)[0] > 200);
+    assert!(pixel_at(&reference, 100, 50, 98)[2] > 200);
+    for dnl in [true, false] {
+        let mut data = deferred.clone();
+        if dnl {
+            data.splice(data.len() - 2..data.len() - 2, [0xff, 0xdc, 0, 4, 0, 49]);
+        }
+        for budget in [
+            ImageBudget::new(128 << 20, || false),
+            ImageBudget::for_job(),
+        ] {
+            let actual = render(&data, budget);
+            assert!(actual == reference, "DNL present: {dnl}");
+        }
+    }
+    let mut inconsistent = deferred;
+    let end = inconsistent.len() - 2;
+    inconsistent.splice(end..end, [0xff, 0xdc, 0, 4, 0, 50]);
+    let error = SinglePageSlice::open(direct_scan(dict, &inconsistent, SCAN_DRAW)).unwrap_err();
+    assert_eq!(error.code, NativeErrorCode::InvalidRequest);
+}
+
+#[test]
 fn desktop_direct_scans_decode_oversized_pages_in_rows() {
     use evb_pdf_tile::ImageBudget;
     for (w, h, cs, bits, value, expected) in [
@@ -2539,6 +2602,85 @@ fn desktop_direct_scans_decode_oversized_pages_in_rows() {
         if bits == 1 {
             assert_eq!(&rgba[4..7], &[255; 3]);
         }
+    }
+}
+
+#[test]
+fn a_highlight_over_a_streamed_scan_keeps_the_scan_and_the_mark_in_each_tile() {
+    let scan = scan_image(
+        "/Width 8100 /Height 8000 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode",
+        &compressed_rows(1013 * 8000, 1013, |_, row| row[350..].fill(255)),
+    );
+    let open = |paint: &[u8], resources: &str, draw: &str, budget| {
+        let form = stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << {resources} >>"
+            ),
+            paint,
+        );
+        let pdf = scan_pdf(
+            &[&scan, &form],
+            &[SCAN_DRAW, draw],
+            "/XObject << /Scan 1 0 R /Mark 2 0 R >>",
+        );
+        SinglePageSlice::open_with_image_budget(pdf, budget)
+    };
+    let paint = b"/GS gs 1 1 0 rg 40 40 20 20 re f";
+    let gs = "/ExtGState << /GS << /BM /Multiply /ca 1 >> >>";
+    let draw = "q /Mark Do Q";
+    let desktop = || ImageBudget::new(128 << 20, || false).with_scan_bytes(320 << 20);
+    for budget in [desktop(), ImageBudget::for_job()] {
+        let mut page = open(paint, gs, draw, budget).unwrap();
+        let mut joined = Vec::new();
+        for y in [100., 50.] {
+            let pixels = page
+                .render_tile(
+                    100,
+                    50,
+                    TileBackground::OpaqueWhite,
+                    [1., 0., 0., -1., 0., y],
+                )
+                .and_then(Rendered::complete)
+                .unwrap();
+            let row = if y == 100. { 45 } else { 5 };
+            assert_eq!(pixel_at(&pixels, 100, 50, row), [255, 255, 0, 255]);
+            assert_eq!(pixel_at(&pixels, 100, 25, row), [0, 0, 0, 255]);
+            joined.extend_from_slice(&pixels);
+        }
+        let mut rows = Vec::new();
+        page.render_rows(
+            100,
+            100,
+            TileBackground::OpaqueWhite,
+            [1., 0., 0., -1., 0., 100.],
+            |part| {
+                rows.extend(part);
+                Ok::<_, NativeError>(())
+            },
+        )
+        .unwrap();
+        assert_eq!(rows, joined);
+    }
+    let mut padded = paint.to_vec();
+    padded.resize(64 * 1024, b' ');
+    let replay = "/Mark Do ".repeat(257);
+    for (ops, res, body) in [
+        (b"/Scan Do".as_slice(), "", draw),
+        (b"/Scan Do", "/XObject << /Scan 1 0 R >>", draw),
+        (b"/Mark Do", "", draw),
+        (b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI", "", draw),
+        (paint, gs, "/Mark Do /Scan Do"),
+        (
+            paint,
+            "/ExtGState << /GS << /SMask << /G 2 0 R >> >> >>",
+            draw,
+        ),
+        (&padded, gs, &replay),
+    ] {
+        assert_eq!(
+            open(ops, res, body, desktop()).unwrap_err().code,
+            NativeErrorCode::TooLarge
+        );
     }
 }
 

@@ -1045,14 +1045,14 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
         "../tests/fixtures/large-red-blue.jpg.zlib"
     ))
     .unwrap();
-    let picture = |height, colors: &str, extra: &str| {
+    let picture = |data: &[u8], height, colors: &str, extra: &str| {
         page_pdf(
             vec![
                 stream(
                     &format!(
                         "/Type /XObject /Subtype /Image /Width 10000 /Height {height} /ColorSpace {colors} /BitsPerComponent 8 {extra}"
                     ),
-                    &jpeg,
+                    data,
                 ),
                 stream("/N 3", b"no profile"),
             ],
@@ -1061,8 +1061,14 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
             "q 1000 0 0 1600 0 0 cm /Im Do Q",
         )
     };
-    let pdf =
-        |height, extra: &str| picture(height, "/DeviceRGB", &format!("/Filter /DCTDecode {extra}"));
+    let pdf = |height, extra: &str| {
+        picture(
+            &jpeg,
+            height,
+            "/DeviceRGB",
+            &format!("/Filter /DCTDecode {extra}"),
+        )
+    };
     let fit = |pdf| {
         SinglePageSlice::open(pdf)
             .unwrap()
@@ -1081,6 +1087,24 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
     assert!(red(&whole[(40 * 100 + 50) * 4..][..4]));
     assert!(blue(&whole[(120 * 100 + 50) * 4..][..4]));
 
+    // The scanline decoder requires a known height even for a legal DNL.
+    let mut deferred = jpeg.clone();
+    let frame = deferred
+        .windows(2)
+        .position(|pair| pair == [0xff, 0xc0])
+        .unwrap();
+    deferred[frame + 5..frame + 7].fill(0);
+    let end = deferred.len() - 2;
+    deferred.splice(end..end, [0xff, 0xdc, 0, 4, 0x3e, 0x80]);
+    assert!(
+        fit(picture(
+            &deferred,
+            16000,
+            "/DeviceRGB",
+            "/Filter /DCTDecode"
+        )) == whole
+    );
+
     let zoom = SinglePageSlice::open(pdf(16000, ""))
         .unwrap()
         .render_tile(
@@ -1096,9 +1120,9 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
     // Colours behind an unusable profile are those of the JPEG. Calibrated
     // ones match a small picture that takes the ordinary path.
     let filters = "/Filter [/DCTDecode] /DecodeParms [<< /ColorTransform 1 >>]";
-    assert!(fit(picture(16000, "[/ICCBased 2 0 R]", filters)) == whole);
+    assert!(fit(picture(&jpeg, 16000, "[/ICCBased 2 0 R]", filters)) == whole);
     let calibrated = "[/CalRGB << /WhitePoint [.9505 1 1.089] /Gamma [1 1 1] >>]";
-    let shown = fit(picture(16000, calibrated, filters));
+    let shown = fit(picture(&jpeg, 16000, calibrated, filters));
     assert!(shown != whole);
     for y in [40, 120] {
         let at = (y * 100 + 50) * 4;
