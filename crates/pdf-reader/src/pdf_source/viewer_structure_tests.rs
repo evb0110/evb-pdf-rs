@@ -745,6 +745,30 @@ fn compact_id_prefix_handles_nonzero_generation_for_pages_and_annotations() {
 }
 
 #[test]
+fn opening_a_report_index_skips_the_middle_of_a_short_page_stream() {
+    let mut doc = Document::with_version("1.7");
+    let pages = doc.new_object_id();
+    let contents = doc.add_object(Stream::new(dictionary! {}, vec![b' '; 24 * 1024]));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "Contents" => contents,
+    });
+    doc.set_object(
+        pages,
+        dictionary! {
+            "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+            "MediaBox" => vec![0.into(),0.into(),100.into(),100.into()],
+        },
+    );
+    let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", root);
+    let bytes = save_doc(&mut doc);
+    let source = RecordingSource::new(&bytes);
+    crate::pdf_source::open_report_index(&source, bytes.len() as u64).unwrap();
+    let (start, _) = find_bytes(&bytes, &[b' '; 128]);
+    assert!(!source.overlaps(start + 8192, start + 16384));
+}
+
+#[test]
 fn sparse_range_reads_skip_stream_payloads_and_unrelated_pages() {
     let mut doc = Document::with_version("1.7");
     let pages_id = doc.new_object_id();
