@@ -11,6 +11,9 @@ Vendored from upstream `vello_cpu 0.4.0` (`Apache-2.0 OR MIT`; see
 2. Per-row painted span compositing and clearing for unclipped non-destructive
    layers with child-to-parent span propagation (`src/coarse/bucketer.rs`), plus
    skipping empty rows on `TargetInit::SrcOver` (`src/fine/mod.rs`).
+3. Bounds-only layer work limit (`RenderContext::push_layer_with_work_bounds` in
+   `src/render.rs`, `src/dispatch/`, `src/coarse/bucketer.rs`) limiting layer
+   rows and horizontal spans without applying a second clipping coverage mask.
 
 ---
 

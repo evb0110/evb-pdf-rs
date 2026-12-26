@@ -11,6 +11,7 @@ use crate::peniko::{BlendMode, Fill};
 use core::fmt::Debug;
 use vello_common::encode::EncodedPaint;
 use vello_common::filter::FilterData;
+use vello_common::geometry::RectU16;
 use vello_common::mask::Mask;
 use vello_common::paint::{ImageResolver, Paint};
 use vello_common::pixmap::PixmapMut;
@@ -65,6 +66,25 @@ pub(crate) trait Dispatcher: Debug + Send {
         mask: Option<Mask>,
         filter_data: Option<FilterData>,
     );
+    fn push_layer_with_work_bounds(
+        &mut self,
+        work_bounds: RectU16,
+        blend_mode: BlendMode,
+        opacity: f32,
+        mask: Option<Mask>,
+    ) {
+        let _ = work_bounds;
+        self.push_layer(
+            None,
+            Fill::NonZero,
+            Affine::IDENTITY,
+            blend_mode,
+            opacity,
+            None,
+            mask,
+            None,
+        );
+    }
     fn pop_layer(&mut self);
     fn reset(&mut self, width: u16, height: u16);
     fn flush(&mut self);

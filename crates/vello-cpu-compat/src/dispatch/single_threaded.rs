@@ -11,6 +11,7 @@ use crate::kurbo::{Affine, BezPath, Rect, Stroke};
 use crate::peniko::{BlendMode, Fill};
 use crate::record::RecordedFill;
 use crate::region::Regions;
+use alloc::vec::Vec;
 use core::cell::RefCell;
 use vello_common::TargetInit;
 use vello_common::color::AlphaColor;
@@ -37,6 +38,8 @@ pub(crate) struct SingleThreadedDispatcher {
     viewport: ViewportState,
     /// Recorder for root and filter-layer command streams, plus layer metadata.
     recorder: CommandRecorder<RecordedFill>,
+    /// Optional tile-aligned work bounds per recorded layer (parallel to `recorder.layers`).
+    layer_work_bounds: Vec<Option<RectU16>>,
     /// Storage for generated strips and alpha coverage data.
     strip_storage: StripStorage,
     /// SIMD level for fearless SIMD dispatch.
@@ -55,6 +58,7 @@ impl SingleThreadedDispatcher {
             bucketer: RefCell::new(CommandBucketer::from_wh(width, height)),
             viewport: ViewportState::new(width, height, level),
             recorder: CommandRecorder::new(width, height),
+            layer_work_bounds: Vec::new(),
             strip_storage: StripStorage::new(GenerationMode::Append),
             level,
         }
@@ -150,6 +154,7 @@ impl SingleThreadedDispatcher {
             cmds,
             &self.recorder.draws,
             &self.recorder.layers,
+            &self.layer_work_bounds,
             &self.strip_storage.strips,
             encoded_paints,
             filter_ctx,
@@ -395,6 +400,7 @@ impl Dispatcher for SingleThreadedDispatcher {
                 })
         });
 
+        self.layer_work_bounds.push(None);
         self.recorder.push_layer(
             LayerProps {
                 blend_mode,
@@ -403,6 +409,35 @@ impl Dispatcher for SingleThreadedDispatcher {
                 clip_path,
             },
             filter_data,
+        );
+        debug_assert_eq!(
+            self.layer_work_bounds.len(),
+            self.recorder.layers.len(),
+            "layer work bounds must match recorded layers",
+        );
+    }
+
+    fn push_layer_with_work_bounds(
+        &mut self,
+        work_bounds: RectU16,
+        blend_mode: BlendMode,
+        opacity: f32,
+        mask: Option<Mask>,
+    ) {
+        self.layer_work_bounds.push(Some(work_bounds));
+        self.recorder.push_layer(
+            LayerProps {
+                blend_mode,
+                opacity,
+                mask,
+                clip_path: None,
+            },
+            None,
+        );
+        debug_assert_eq!(
+            self.layer_work_bounds.len(),
+            self.recorder.layers.len(),
+            "layer work bounds must match recorded layers",
         );
     }
 
@@ -418,6 +453,7 @@ impl Dispatcher for SingleThreadedDispatcher {
     fn reset(&mut self, width: u16, height: u16) {
         // Bucketer will be reset on demand, so no need to reset it here.
         self.recorder.reset(width, height);
+        self.layer_work_bounds.clear();
         self.strip_storage.clear();
         self.viewport.reset(width, height);
     }

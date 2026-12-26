@@ -11,7 +11,7 @@ use fearless_simd::{
 };
 use hayro_interpret::util::x_y_advances;
 use hayro_interpret::{FillRule, ImageData, ImageDrawProps, LumaData, Paint, RgbData};
-use kurbo::{Affine, BezPath, Rect};
+use kurbo::{Affine, Rect};
 use pic_scale::{
     ImageSize, ImageStore, ImageStoreMut, PicScaleError, Resampling, ResamplingFunction, Scaler,
 };
@@ -298,6 +298,7 @@ fn alpha_layer_bounds(image: Rect, mask: Rect, clip: Rect) -> Option<Rect> {
 thread_local! {
     static ALPHA_LAYER_COST: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     static UNBOUNDED_ALPHA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DISABLE_WORK_BOUNDS_ALPHA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -305,9 +306,22 @@ pub(crate) fn force_unbounded_alpha(force: bool) -> bool {
     UNBOUNDED_ALPHA.with(|old| old.replace(force))
 }
 
+#[cfg(test)]
+pub(crate) fn force_disable_work_bounds_alpha(force: bool) -> bool {
+    DISABLE_WORK_BOUNDS_ALPHA.with(|old| old.replace(force))
+}
+
 pub(super) fn bounded_alpha_enabled() -> bool {
     #[cfg(test)]
     if UNBOUNDED_ALPHA.with(|flag| flag.get()) {
+        return false;
+    }
+    true
+}
+
+fn work_bounds_alpha_enabled() -> bool {
+    #[cfg(test)]
+    if DISABLE_WORK_BOUNDS_ALPHA.with(|flag| flag.get()) {
         return false;
     }
     true
@@ -341,41 +355,52 @@ impl Renderer<'_> {
 
         // Keep the original two samplers. The outer private layer is
         // transparent outside their union, including after DestIn.
-        let bounded = if bounded_alpha_enabled() && !self.in_type3_glyph && !self.inside_pattern {
-            self.bounded_alpha_clip.and_then(|clip| {
-                let image = image_transform.transform_rect_bbox(Rect::new(
+        // Using a work bound instead of a layer clip avoids applying an active
+        // fractional or non-rectangular clip's coverage twice.
+        let (bounded, used_work_limit_only) = if bounded_alpha_enabled()
+            && !self.in_type3_glyph
+            && !self.inside_pattern
+            && self.allow_work_bounded_alpha
+        {
+            let image = image_transform.transform_rect_bbox(Rect::new(
+                0.0,
+                0.0,
+                f64::from(img_width),
+                f64::from(img_height),
+            ));
+            let mask = mask_transform.transform_rect_bbox(Rect::new(
+                0.0,
+                0.0,
+                f64::from(alpha_data.width),
+                f64::from(alpha_data.height),
+            ));
+            if let Some(clip) = self.bounded_alpha_clip {
+                (alpha_layer_bounds(image, mask, clip), false)
+            } else if work_bounds_alpha_enabled() {
+                let target = Rect::new(
                     0.0,
                     0.0,
-                    f64::from(img_width),
-                    f64::from(img_height),
-                ));
-                let mask = mask_transform.transform_rect_bbox(Rect::new(
-                    0.0,
-                    0.0,
-                    f64::from(alpha_data.width),
-                    f64::from(alpha_data.height),
-                ));
-                alpha_layer_bounds(image, mask, clip)
-            })
+                    f64::from(self.ctx.width()),
+                    f64::from(self.ctx.height()),
+                );
+                (alpha_layer_bounds(image, mask, target), true)
+            } else {
+                (None, false)
+            }
         } else {
-            None
+            (None, false)
         };
         if bounded.is_some_and(|r| r.width() <= 0.0 || r.height() <= 0.0) {
             return;
         }
-        let clip = bounded.map(|rect| {
-            let mut path = BezPath::new();
-            path.move_to((rect.x0, rect.y0));
-            path.line_to((rect.x1, rect.y0));
-            path.line_to((rect.x1, rect.y1));
-            path.line_to((rect.x0, rect.y1));
-            path.close_path();
-            path
-        });
         #[cfg(test)]
         super::record_layer_diagnostic(|d| {
             if bounded.is_some() {
-                d.bounded_alpha_integral_clip += 1;
+                if used_work_limit_only {
+                    d.bounded_alpha_work_limit += 1;
+                } else {
+                    d.bounded_alpha_integral_clip += 1;
+                }
             } else if self.in_type3_glyph || self.inside_pattern || !bounded_alpha_enabled() {
                 d.unbounded_alpha_other += 1;
             } else {
@@ -395,6 +420,8 @@ impl Renderer<'_> {
                 }
             }
         });
+        #[cfg(not(test))]
+        let _ = used_work_limit_only;
         #[cfg(test)]
         ALPHA_LAYER_COST.with(|cost| {
             let (draws, rows) = cost.get();
@@ -406,23 +433,22 @@ impl Renderer<'_> {
             );
             cost.set((draws + 1, rows + layer_rows));
         });
-        if clip.is_some() {
-            self.ctx.set_transform(Affine::IDENTITY);
+        if let Some(work_bounds) = bounded {
+            self.ctx
+                .push_layer_with_work_bounds(work_bounds, None, None, None);
+        } else {
+            self.ctx.push_layer(None, None, None, None, None);
         }
-        self.ctx.push_layer(clip.as_ref(), None, None, None, None);
         self.ctx.set_transform(image_transform);
         self.draw_image(image_data, None);
 
-        if clip.is_some() {
-            self.ctx.set_transform(Affine::IDENTITY);
+        let dest_in = Some(peniko::BlendMode::new(Mix::Normal, Compose::DestIn));
+        if let Some(work_bounds) = bounded {
+            self.ctx
+                .push_layer_with_work_bounds(work_bounds, dest_in, None, None);
+        } else {
+            self.ctx.push_layer(None, dest_in, None, None, None);
         }
-        self.ctx.push_layer(
-            clip.as_ref(),
-            Some(peniko::BlendMode::new(Mix::Normal, Compose::DestIn)),
-            None,
-            None,
-            None,
-        );
         self.ctx.set_transform(mask_transform);
         // No recursion: the solid image's size and interpolation always match `alpha_data`.
         self.draw_image(RenderImageData::Solid(mask_image), Some(alpha_data));
@@ -1031,7 +1057,9 @@ impl Renderer<'_> {
             return;
         }
 
-        if props.soft_mask.is_some() || props.blend_mode != hayro_interpret::BlendMode::Normal {
+        self.allow_work_bounded_alpha =
+            props.soft_mask.is_none() && props.blend_mode == hayro_interpret::BlendMode::Normal;
+        if !self.allow_work_bounded_alpha {
             self.bounded_alpha_clip = None;
             #[cfg(test)]
             {
@@ -1336,7 +1364,9 @@ impl Renderer<'_> {
         decoded: Rc<DecodedRaster>,
         drawn_key: Option<DrawnKey>,
     ) {
-        if props.soft_mask.is_some() || props.blend_mode != hayro_interpret::BlendMode::Normal {
+        self.allow_work_bounded_alpha =
+            props.soft_mask.is_none() && props.blend_mode == hayro_interpret::BlendMode::Normal;
+        if !self.allow_work_bounded_alpha {
             self.bounded_alpha_clip = None;
             #[cfg(test)]
             {

@@ -365,3 +365,100 @@ fn k3b_row_spans_and_srcover_skip_preserve_every_byte() {
         }
     }
 }
+
+struct UnboundedAlphaGuard(bool);
+
+impl Drop for UnboundedAlphaGuard {
+    fn drop(&mut self) {
+        crate::render::force_unbounded_alpha(self.0);
+    }
+}
+
+fn render_with_unbounded_alpha(
+    pdf: &[u8],
+    scale: u32,
+    bg: TileBackground,
+    force_unbounded: bool,
+) -> (
+    Vec<u8>,
+    vello_cpu::perf_counters::RenderCounters,
+    crate::render::LayerDiagnostics,
+) {
+    let _guard = UnboundedAlphaGuard(crate::render::force_unbounded_alpha(force_unbounded));
+    render_at_scale(pdf, scale, bg)
+}
+
+fn fractional_and_diagonal_clip_masked_pdf() -> Vec<u8> {
+    let mask: Vec<u8> = (0..16).map(|i| ((i * 89 + 43) & 255) as u8).collect();
+    let img = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 \
+         /ColorSpace [/Indexed /DeviceRGB 1 <cc224411aa88>] /SMask 2 0 R",
+        &[0, 1, 1, 0],
+    );
+    let smask = stream(
+        "/Type /XObject /Subtype /Image /Width 4 /Height 4 /BitsPerComponent 8 \
+         /ColorSpace /DeviceGray /Interpolate true",
+        &mask,
+    );
+    // Draws straddling a fractional rect clip edge and a diagonal triangle clip edge,
+    // including rotated, mirrored, and partly off-page images.
+    let content = "\
+        0.92 0.94 0.96 rg 0 0 612 792 re f \
+        q 19.5 19.5 190 190 re W n \
+          q 14 0 0 10 14.3 15.2 cm /Im Do Q \
+          q -14 0 0 10 214.3 18.2 cm /Im Do Q \
+          q 12.124356 7 -4 6.928203 100.3 100.2 cm /Im Do Q \
+        Q \
+        q 260.3 40.7 m 420.4 55.1 l 320.7 210.9 l h W n \
+          q 20 0 0 16 280.4 48.3 cm /Im Do Q \
+          q 20 0 0 16 340.2 120.6 cm /Im Do Q \
+        Q";
+    page_pdf(vec![img, smask], "/XObject << /Im 1 0 R >>", content)
+}
+
+#[test]
+fn k3c_work_bounds_under_fractional_and_nonrect_clips_preserve_every_byte() {
+    let fractional_pdf = synthetic_masked_images_fractional_clip_pdf();
+    let edge_pdf = fractional_and_diagonal_clip_masked_pdf();
+
+    for (name, pdf, expect_200) in [
+        ("masked_images_fractional_clip", &fractional_pdf, true),
+        ("fractional_and_diagonal_edge", &edge_pdf, false),
+    ] {
+        for scale in [1, 2] {
+            for bg in [TileBackground::OpaqueWhite, TileBackground::Transparent] {
+                let (new_px, new_c, new_d) = render_with_unbounded_alpha(pdf, scale, bg, false);
+                let (old_px, old_c, _) = render_with_unbounded_alpha(pdf, scale, bg, true);
+                assert_eq!(new_px, old_px, "{name} scale={scale} bg={bg:?}");
+                assert!(
+                    new_c.pixels_composed < old_c.pixels_composed / 4,
+                    "{name} scale={scale} composed {} !< {}/4",
+                    new_c.pixels_composed,
+                    old_c.pixels_composed
+                );
+                assert!(
+                    new_c.pixels_cleared < old_c.pixels_cleared / 4,
+                    "{name} scale={scale} cleared {} !< {}/4",
+                    new_c.pixels_cleared,
+                    old_c.pixels_cleared
+                );
+                if expect_200 {
+                    assert_eq!(new_d.bounded_alpha_work_limit, 200);
+                    assert_eq!(new_d.unbounded_alpha_fractional_clip, 0);
+                }
+            }
+        }
+    }
+
+    // Disabling work bounds restores the old fractional-clip fallback.
+    struct WorkBoundsGuard(bool);
+    impl Drop for WorkBoundsGuard {
+        fn drop(&mut self) {
+            crate::render::force_disable_work_bounds_alpha(self.0);
+        }
+    }
+    let _wb = WorkBoundsGuard(crate::render::force_disable_work_bounds_alpha(true));
+    let (_, _, d_no_wb) = render_at_scale(&fractional_pdf, 1, TileBackground::OpaqueWhite);
+    assert_eq!(d_no_wb.bounded_alpha_work_limit, 0);
+    assert_eq!(d_no_wb.unbounded_alpha_fractional_clip, 200);
+}

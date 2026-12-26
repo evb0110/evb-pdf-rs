@@ -44,7 +44,9 @@ mod tiling;
 
 pub(crate) use direct::{render_tile_into, TileRenderOutput};
 #[cfg(test)]
-pub(crate) use image::{force_unbounded_alpha, take_alpha_layer_cost};
+pub(crate) use image::{
+    force_disable_work_bounds_alpha, force_unbounded_alpha, take_alpha_layer_cost,
+};
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -152,6 +154,7 @@ pub(crate) struct Renderer<'a> {
     pub(crate) in_type3_glyph: bool,
     // Only the top-level tile device knows all clips already pushed on ctx.
     pub(super) bounded_alpha_clip: Option<Rect>,
+    pub(super) allow_work_bounded_alpha: bool,
     #[cfg(test)]
     pub(super) alpha_fallback_reason: AlphaFallbackReason,
 }
@@ -165,6 +168,7 @@ impl<'r> Renderer<'r> {
             soft_mask_cache: FxHashMap::default(),
             in_type3_glyph: false,
             bounded_alpha_clip: None,
+            allow_work_bounded_alpha: true,
             #[cfg(test)]
             alpha_fallback_reason: AlphaFallbackReason::Other,
         }

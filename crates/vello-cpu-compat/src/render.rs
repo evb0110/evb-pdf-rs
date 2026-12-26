@@ -25,6 +25,7 @@ use vello_common::encode::{EncodeExt, EncodedPaint, invert_paint_transform};
 use vello_common::fearless_simd::Level;
 use vello_common::filter::FilterData;
 use vello_common::filter_effects::Filter;
+use vello_common::geometry::RectU16;
 use vello_common::kurbo::{Affine, BezPath, Rect, Stroke};
 use vello_common::mask::Mask;
 use vello_common::paint::{ImageId, ImageResolver, Paint, PaintType, Tint};
@@ -33,7 +34,7 @@ use vello_common::peniko::{BlendMode, Fill};
 use vello_common::pixmap::{Pixmap, PixmapMut};
 use vello_common::render_state::RenderState;
 use vello_common::transforms::{RootTransforms, Transforms};
-use vello_common::util::into_fast_path_rect;
+use vello_common::util::{RectExt, into_fast_path_rect};
 
 #[cfg(feature = "text")]
 pub(crate) const DEFAULT_GLYPH_ATLAS_SIZE: u16 = 4096;
@@ -577,6 +578,65 @@ impl RenderContext {
             mask,
             filter_data,
         );
+    }
+
+    /// Push a new layer whose contents and required effect lie within
+    /// `work_bounds` (in device/viewport pixel coordinates).
+    ///
+    /// Unlike [`Self::push_layer`] with a `clip_path`, `work_bounds` does not
+    /// apply a second clipping coverage mask; it only limits the rows and
+    /// horizontal spans cleared and composited for this layer (including for
+    /// destructive blend modes).
+    pub fn push_layer_with_work_bounds(
+        &mut self,
+        work_bounds: Rect,
+        blend_mode: Option<BlendMode>,
+        opacity: Option<f32>,
+        mask: Option<Mask>,
+    ) {
+        let mask = mask.filter(|m| !(m.width() != self.width || m.height() != self.height));
+        let blend_mode = blend_mode.unwrap_or_default();
+        let opacity = opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+
+        let finite = [
+            work_bounds.x0,
+            work_bounds.y0,
+            work_bounds.x1,
+            work_bounds.y1,
+        ]
+        .iter()
+        .all(|v| v.is_finite());
+
+        if !finite || self.root_transforms.root_transform() != Affine::IDENTITY {
+            self.root_transforms.push_root(Affine::IDENTITY);
+            self.dispatcher.push_layer(
+                None,
+                self.state.fill_rule,
+                Affine::IDENTITY,
+                blend_mode,
+                opacity,
+                self.aliasing_threshold,
+                mask,
+                None,
+            );
+            return;
+        }
+
+        self.root_transforms.push_root(Affine::IDENTITY);
+        let max_x = f64::from(self.width);
+        let max_y = f64::from(self.height);
+        let x0 = work_bounds.x0.clamp(0.0, max_x).floor() as u16;
+        let y0 = work_bounds.y0.clamp(0.0, max_y).floor() as u16;
+        let x1 = work_bounds.x1.clamp(0.0, max_x).ceil() as u16;
+        let y1 = work_bounds.y1.clamp(0.0, max_y).ceil() as u16;
+        let bounds = if x0 >= x1 || y0 >= y1 {
+            RectU16::ZERO
+        } else {
+            RectU16::new(x0, y0, x1, y1).snap_to_tile_coordinates()
+        };
+
+        self.dispatcher
+            .push_layer_with_work_bounds(bounds, blend_mode, opacity, mask);
     }
 
     /// Push a new clip layer.

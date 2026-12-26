@@ -307,6 +307,7 @@ impl CommandBucketer {
         nodes: &[Node],
         draws: &[RecordedFill],
         layers: &[RecordedLayer],
+        layer_work_bounds: &[Option<RectU16>],
         strips: &[Strip],
         encoded_paints: &[EncodedPaint],
         filter_ctx: &FilterContext,
@@ -345,17 +346,19 @@ impl CommandBucketer {
             if let Some(id) = node.layer {
                 let layer = &layers[id as usize];
                 let props = &layer.props;
+                let work_bounds = layer_work_bounds.get(id as usize).copied().flatten();
 
                 match &layer.kind {
                     RecordedLayerKind::Regular => {
                         // Regular layers are inlined and bucketed into the same command stream.
-                        self.push_layer(props);
+                        self.push_layer_with_bounds(props, work_bounds);
                         // TODO: Avoid recursion to prevent stack overflows for deeply nested
                         // layers.
                         self.bucket_commands(
                             &layer.nodes,
                             draws,
                             layers,
+                            layer_work_bounds,
                             strips,
                             encoded_paints,
                             filter_ctx,
@@ -369,7 +372,7 @@ impl CommandBucketer {
                             || props.clip_path.is_some();
 
                         if needs_layer {
-                            self.push_layer(props);
+                            self.push_layer_with_bounds(props, work_bounds);
                         }
 
                         // Note: At this point, we've already rasterized all dependent
@@ -391,9 +394,18 @@ impl CommandBucketer {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code, reason = "used by unit tests"))]
     pub(crate) fn push_layer(&mut self, props: &LayerProps) {
+        self.push_layer_with_bounds(props, None);
+    }
+
+    pub(crate) fn push_layer_with_bounds(
+        &mut self,
+        props: &LayerProps,
+        work_bounds: Option<RectU16>,
+    ) {
         let parent_bbox = *self.clip_bboxes.last().unwrap();
-        let bbox = props
+        let mut bbox = props
             .clip_path
             .as_ref()
             .map(|clip| {
@@ -404,7 +416,13 @@ impl CommandBucketer {
             })
             .unwrap_or(parent_bbox);
 
-        if props.clip_path.is_some() {
+        if let Some(bounds) = work_bounds {
+            let local_bounds = bounds.relative_to_origin(self.viewport_origin());
+            bbox = bbox.intersect(local_bounds);
+        }
+
+        let pushed_bbox = props.clip_path.is_some() || work_bounds.is_some();
+        if pushed_bbox {
             self.clip_bboxes.push(bbox);
         }
 
@@ -416,6 +434,7 @@ impl CommandBucketer {
             blend_mode: props.blend_mode,
             opacity: props.opacity,
             clip: props.clip_path.clone(),
+            pushed_bbox,
             span: Self::bbox_span(bbox),
             occupied_rows: self.occupied_rows_pool.take(),
         });
@@ -509,6 +528,9 @@ impl CommandBucketer {
 
             self.occupied_rows_pool.submit(layer.occupied_rows);
         } else {
+            if layer.pushed_bbox {
+                self.clip_bboxes.pop();
+            }
             let attrs_idx = self.layer_fill_attrs.len() as u32;
             let draw_id = self.next_draw_id();
 
@@ -784,6 +806,7 @@ pub(crate) struct ActiveLayer {
     pub(crate) blend_mode: BlendMode,
     pub(crate) opacity: f32,
     pub(crate) clip: Option<LayerClip>,
+    pub(crate) pushed_bbox: bool,
     pub(crate) span: TileAlignedSpan,
     /// Which rows have been drawn into and thus contain lazily-allocated `PushBuf` instructions.
     pub(crate) occupied_rows: Vec<usize>,
