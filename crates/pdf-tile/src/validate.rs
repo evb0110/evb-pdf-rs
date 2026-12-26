@@ -395,12 +395,6 @@ impl AppearanceCost {
     }
 }
 
-#[derive(Clone, Copy)]
-enum SiblingCost {
-    Image(u64),
-    Appearance(AppearanceCost),
-}
-
 // Appearance ExtGState admits only non-allocating compositing/opacity flags
 // (no dash arrays, stroke props, fonts, soft masks, or transfer functions).
 fn simple_appearance_state(state: &Dict<'_>) -> bool {
@@ -731,8 +725,140 @@ fn scan_appearance(
     Some(cost)
 }
 
-// Large faxes remain standalone. Charge each draw of a small image or
-// vector appearance alongside a streamed scan, including aliases.
+// Parse one isolated annotation-appearance wrapper emitted at graphics-state
+// depth 0 (pristine default CTM, stroke settings, and clip stack):
+//   q <pn> cm <vb> re W n
+//     (q [/<gs> gs] [<rot> cm] <rect> re W n <place> cm /<form> Do Q)+
+//   Q
+// The opening `q` has already been consumed by the caller.
+fn parse_isolated_appearance_wrapper(
+    ops: &mut UntypedIter<'_>,
+    res: &Resources<'_>,
+    scan: Option<ObjectIdentifier>,
+    appearance_budget: &mut AppearanceCost,
+) -> Option<usize> {
+    let op = ops.next()?;
+    if &**op.operator != b"cm" {
+        return None;
+    }
+    let pn = exact_numbers::<6>(op.operands())?;
+    if !bounded_matrix_vals(pn) {
+        return None;
+    }
+    let wrapper_ctm = Affine::new(pn);
+
+    let op = ops.next()?;
+    if &**op.operator != b"re" || !bounded_coords::<4>(op.operands()) {
+        return None;
+    }
+    let op = ops.next()?;
+    if &**op.operator != b"W" || !no_operands(op.operands()) {
+        return None;
+    }
+    let op = ops.next()?;
+    if &**op.operator != b"n" || !no_operands(op.operands()) {
+        return None;
+    }
+
+    let mut drawn = 0usize;
+    loop {
+        let op = ops.next()?;
+        match &**op.operator {
+            b"Q" => {
+                return (no_operands(op.operands()) && drawn > 0).then_some(drawn);
+            }
+            b"q" => {
+                if !no_operands(op.operands()) {
+                    return None;
+                }
+                let mut frame_ctm = wrapper_ctm;
+                let mut op = ops.next()?;
+                if &**op.operator == b"gs" {
+                    let mut operands = op.operands();
+                    let (Some(Object::Name(name)), None) = (operands.next(), operands.next())
+                    else {
+                        return None;
+                    };
+                    let state = res.ext_g_states.get::<Dict<'_>>(name.as_ref())?;
+                    if !simple_appearance_state(&state) {
+                        return None;
+                    }
+                    op = ops.next()?;
+                }
+                if &**op.operator == b"cm" {
+                    let rot = exact_numbers::<6>(op.operands())?;
+                    if !bounded_matrix_vals(rot) {
+                        return None;
+                    }
+                    frame_ctm *= Affine::new(rot);
+                    if !bounded_matrix_vals(frame_ctm.as_coeffs()) {
+                        return None;
+                    }
+                    op = ops.next()?;
+                }
+                if &**op.operator != b"re" || !bounded_coords::<4>(op.operands()) {
+                    return None;
+                }
+                let op = ops.next()?;
+                if &**op.operator != b"W" || !no_operands(op.operands()) {
+                    return None;
+                }
+                let op = ops.next()?;
+                if &**op.operator != b"n" || !no_operands(op.operands()) {
+                    return None;
+                }
+                let op = ops.next()?;
+                if &**op.operator != b"cm" {
+                    return None;
+                }
+                let place = exact_numbers::<6>(op.operands())?;
+                if !bounded_matrix_vals(place) {
+                    return None;
+                }
+                let effective_ctm = frame_ctm * Affine::new(place);
+                if !bounded_matrix_vals(effective_ctm.as_coeffs()) {
+                    return None;
+                }
+                let op = ops.next()?;
+                if &**op.operator != b"Do" {
+                    return None;
+                }
+                let mut operands = op.operands();
+                let (Some(Object::Name(name)), None) = (operands.next(), operands.next()) else {
+                    return None;
+                };
+                let stream = res.x_objects.get::<Stream<'_>>(name.as_ref())?;
+                let id = stream.dict().obj_id()?;
+                if scan == Some(id) {
+                    return None;
+                }
+                let mut visiting = HashSet::from([id]);
+                let cost = scan_appearance(
+                    &stream,
+                    scan,
+                    Some(&res.ext_g_states),
+                    1,
+                    2,
+                    effective_ctm,
+                    &mut visiting,
+                )?;
+                *appearance_budget = appearance_budget.checked_sub(cost)?;
+                drawn += 1;
+                let op = ops.next()?;
+                if &**op.operator != b"Q" || !no_operands(op.operands()) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+// Large faxes remain standalone. Unmarked pages with no sibling Forms keep the
+// 0.2.0 scan-and-small-image path untouched. When sibling Forms are present
+// alongside a streamed scan, admit them only inside isolated annotation
+// wrappers at depth 0 where the caller graphics state and placement matrix are
+// known and bounded.
 fn bounded_scan_draws(page: &Page<'_>, scan: Option<ObjectIdentifier>) -> bool {
     let res = page.resources();
     if !res.patterns.is_empty()
@@ -763,7 +889,8 @@ fn bounded_scan_draws(page: &Page<'_>, scan: Option<ObjectIdentifier>) -> bool {
     }) {
         return false;
     }
-    let mut siblings = HashMap::new();
+    let mut sibling_images = HashMap::new();
+    let mut has_forms = false;
     for name in res.x_objects.keys() {
         let Some(stream) = res.x_objects.get::<Stream<'_>>(name) else {
             return false;
@@ -772,41 +899,93 @@ fn bounded_scan_draws(page: &Page<'_>, scan: Option<ObjectIdentifier>) -> bool {
         let Some(id) = dict.obj_id() else {
             return false;
         };
-        if scan.is_some_and(|scan| scan != id) && !siblings.contains_key(&id) {
-            let cost = if dict.get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Form") {
-                let mut visiting = HashSet::from([id]);
-                let Some(appearance) = scan_appearance(
-                    &stream,
-                    scan,
-                    Some(&res.ext_g_states),
-                    1,
-                    0,
-                    Affine::IDENTITY,
-                    &mut visiting,
-                ) else {
-                    return false;
-                };
-                SiblingCost::Appearance(appearance)
-            } else {
+        if scan.is_some_and(|scan| scan != id) {
+            if dict.get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Form") {
+                has_forms = true;
+            } else if let std::collections::hash_map::Entry::Vacant(entry) =
+                sibling_images.entry(id)
+            {
                 let Some(pixels) = sibling_pixels(dict) else {
                     return false;
                 };
-                SiblingCost::Image(pixels)
-            };
-            siblings.insert(id, cost);
+                entry.insert(pixels);
+            }
         }
     }
     let mut painted = false;
     let mut remaining = MAX_LARGE_SCAN_SIBLING_PIXELS;
+    let mut ops = page.operations();
+    if !has_forms {
+        while let Some(op) = ops.next() {
+            match &**op.operator {
+                b"BI" => return false,
+                b"Do" => {
+                    let mut operands = op.operands();
+                    let (Some(Object::Name(name)), None) = (operands.next(), operands.next())
+                    else {
+                        return false;
+                    };
+                    let Some(stream) = res.x_objects.get::<Stream<'_>>(name.as_ref()) else {
+                        return false;
+                    };
+                    let Some(id) = stream.dict().obj_id() else {
+                        return false;
+                    };
+                    if let Some(&pixels) = sibling_images.get(&id) {
+                        let Some(left) = remaining.checked_sub(pixels) else {
+                            return false;
+                        };
+                        remaining = left;
+                    } else if painted {
+                        return false;
+                    } else {
+                        painted = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        return painted;
+    }
+
+    let mut form_draws = 0usize;
     let mut appearance_budget = AppearanceCost {
         bytes: MAX_SCAN_APPEARANCE_BYTES,
         ops: MAX_SCAN_APPEARANCE_OPS,
         segments: MAX_SCAN_APPEARANCE_SEGMENTS,
         draws: MAX_SCAN_APPEARANCE_DRAWS,
     };
-    let mut ops = page.operations();
+    let mut depth = 0u32;
     while let Some(op) = ops.next() {
+        if depth == 0 {
+            if &**op.operator != b"q" || !no_operands(op.operands()) {
+                return false;
+            }
+            if painted {
+                let Some(drawn) =
+                    parse_isolated_appearance_wrapper(&mut ops, res, scan, &mut appearance_budget)
+                else {
+                    return false;
+                };
+                form_draws += drawn;
+                continue;
+            }
+            depth = 1;
+            continue;
+        }
         match &**op.operator {
+            b"q" => {
+                if !no_operands(op.operands()) || depth >= 1024 {
+                    return false;
+                }
+                depth += 1;
+            }
+            b"Q" => {
+                if !no_operands(op.operands()) {
+                    return false;
+                }
+                depth -= 1;
+            }
             b"BI" => return false,
             b"Do" => {
                 let mut operands = op.operands();
@@ -819,31 +998,21 @@ fn bounded_scan_draws(page: &Page<'_>, scan: Option<ObjectIdentifier>) -> bool {
                 let Some(id) = stream.dict().obj_id() else {
                     return false;
                 };
-                if let Some(&cost) = siblings.get(&id) {
-                    match cost {
-                        SiblingCost::Image(pixels) => {
-                            let Some(left) = remaining.checked_sub(pixels) else {
-                                return false;
-                            };
-                            remaining = left;
-                        }
-                        SiblingCost::Appearance(appearance) => {
-                            let Some(left) = appearance_budget.checked_sub(appearance) else {
-                                return false;
-                            };
-                            appearance_budget = left;
-                        }
-                    }
-                } else if painted {
-                    return false;
-                } else {
+                if let Some(&pixels) = sibling_images.get(&id) {
+                    let Some(left) = remaining.checked_sub(pixels) else {
+                        return false;
+                    };
+                    remaining = left;
+                } else if scan == Some(id) && !painted {
                     painted = true;
+                } else {
+                    return false;
                 }
             }
             _ => {}
         }
     }
-    painted
+    depth == 0 && painted && form_draws > 0
 }
 
 fn page_content_streams<'a>(
