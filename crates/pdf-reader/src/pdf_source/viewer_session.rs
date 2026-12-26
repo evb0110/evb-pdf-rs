@@ -362,6 +362,17 @@ impl<S: ByteSource> ByteSource for SessionBytes<'_, S> {
             Self::Decrypted(_) => None,
         }
     }
+
+    fn caches_reads(&self) -> bool {
+        matches!(self, Self::Range(_))
+    }
+
+    fn read_cached_into(&self, offset: u64, dst: &mut [u8]) -> bool {
+        match self {
+            Self::Range(source) => source.read_cached_into(offset, dst),
+            Self::Decrypted(_) => false,
+        }
+    }
 }
 
 /// A session holds at most `SESSION_RANGE_CACHE_MAX_BYTES` (2 MiB) of source
@@ -567,6 +578,17 @@ impl<S: ByteSource> ByteSource for SessionOwnedBytes<S> {
         match self {
             Self::Range(source) => source.cached_prefix(offset, max_len),
             Self::Decrypted(_) => None,
+        }
+    }
+
+    fn caches_reads(&self) -> bool {
+        matches!(self, Self::Range(_))
+    }
+
+    fn read_cached_into(&self, offset: u64, dst: &mut [u8]) -> bool {
+        match self {
+            Self::Range(source) => source.read_cached_into(offset, dst),
+            Self::Decrypted(_) => false,
         }
     }
 }

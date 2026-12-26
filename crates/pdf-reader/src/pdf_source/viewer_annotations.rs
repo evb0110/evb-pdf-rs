@@ -106,6 +106,13 @@ impl<S: ByteSource + ?Sized> ByteSource for BoundedByteSource<'_, S> {
         self.charge(prefix.len() as u64).ok()?;
         Some(prefix)
     }
+
+    fn read_cached_into(&self, offset: u64, dst: &mut [u8]) -> bool {
+        if !self.inner.read_cached_into(offset, dst) {
+            return false;
+        }
+        self.charge(dst.len() as u64).is_ok()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

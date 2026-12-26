@@ -75,6 +75,18 @@ pub trait ByteSource {
     fn cached_prefix(&self, _offset: u64, _max_len: usize) -> Option<Vec<u8>> {
         None
     }
+
+    /// Whether reads through this source are cached across adjacent probes.
+    fn caches_reads(&self) -> bool {
+        false
+    }
+
+    /// Copies `[offset, offset + dst.len())` directly from cached spans into
+    /// `dst` without performing a host read or allocating, returning `true`
+    /// only when the full slice was satisfied from cache.
+    fn read_cached_into(&self, _offset: u64, _dst: &mut [u8]) -> bool {
+        false
+    }
 }
 
 impl<T: ByteSource + ?Sized> ByteSource for &T {
@@ -88,6 +100,14 @@ impl<T: ByteSource + ?Sized> ByteSource for &T {
 
     fn cached_prefix(&self, offset: u64, max_len: usize) -> Option<Vec<u8>> {
         (**self).cached_prefix(offset, max_len)
+    }
+
+    fn caches_reads(&self) -> bool {
+        (**self).caches_reads()
+    }
+
+    fn read_cached_into(&self, offset: u64, dst: &mut [u8]) -> bool {
+        (**self).read_cached_into(offset, dst)
     }
 }
 
@@ -522,7 +542,8 @@ impl<S: ByteSource> SourcePdf<S> {
     /// the catalog and page tree needed to decide whether to repair the file.
     /// The result is for structural inspection only, never for writing.
     pub fn inspect_append_page_tree(bytes: S, len: u64) -> Result<Document> {
-        Ok(Self::open_indexed(bytes, len, OpenMode::AppendAdmission, &[])?.document)
+        let cached = RangeCacheSource::new(&bytes);
+        Ok(SourcePdf::open_indexed(cached, len, OpenMode::AppendAdmission, &[])?.document)
     }
 
     /// An append base that also holds the objects in `named`, with what they
@@ -746,13 +767,11 @@ impl<S: ByteSource> SourcePdf<S> {
         }
         let mut target = TargetedLoader::new(&reader, &index);
         if matches!(mode, OpenMode::AppendAdmission) {
-            // Loading the tree first keeps its indirect Kids arrays and even
-            // malformed nodes available to the repair planner. `walk_reachable`
-            // below checks every reachable stream (including page contents,
-            // resources, and appearances) under append rules without retaining
-            // non-tree objects.
-            target.load_page_tree_inner(false, false)?;
-            target.walk_reachable(&[], false)?;
+            // Single-pass forward walk: retain the catalog and page tree (with
+            // indirect Kids arrays and malformed nodes for the repair planner)
+            // while checking every reachable stream immediately while each
+            // page's cached 4 KiB read window is still hot.
+            target.walk_append_admission()?;
             return Ok(Self::from_targeted_parts(target.into_parts(), bytes, len));
         }
         let TargetedLoader {
@@ -1819,8 +1838,10 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
         };
         let mut pending = Vec::new();
         let mut paint_work = Vec::new();
+        let mut paint_seen = HashSet::new();
         if let Ok(root) = self.document.trailer.get(b"Root") {
             collect_object_references(root, &mut pending);
+            pending.reverse();
         }
         let mut visited = HashSet::new();
         while let Some(id) = pending.pop() {
@@ -1831,35 +1852,46 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
             if let Some(object) = self.document.objects.get(&id) {
                 match object {
                     Object::Dictionary(node) => {
-                        if check_painting_streams
-                            && node.get(b"Type").and_then(Object::as_name).ok() != Some(b"Catalog")
-                        {
-                            for (key, role) in [
-                                (b"Contents".as_slice(), PaintRole::Contents),
-                                (b"Resources".as_slice(), PaintRole::Resources),
-                                (b"Annots".as_slice(), PaintRole::Annots),
-                                (b"Group".as_slice(), PaintRole::Group),
-                            ] {
-                                if let Ok(value) = node.get(key) {
-                                    paint_work.push((role, value.clone()));
-                                }
-                            }
-                        }
+                        let before = pending.len();
                         for &key in keys {
                             if let Ok(value) = node.get(key) {
                                 collect_object_references(value, &mut pending);
                             }
                         }
+                        pending[before..].reverse();
+                        if check_painting_streams
+                            && node.get(b"Type").and_then(Object::as_name).ok() != Some(b"Catalog")
+                        {
+                            // Push in reverse so Contents pops first (while
+                            // this page's 4 KiB block is hot) and Resources
+                            // (e.g. image XObject tails right before the next
+                            // page) runs last, pre-warming the next page.
+                            for (key, role) in [
+                                (b"Group".as_slice(), PaintRole::Group),
+                                (b"Annots".as_slice(), PaintRole::Annots),
+                                (b"Resources".as_slice(), PaintRole::Resources),
+                                (b"Contents".as_slice(), PaintRole::Contents),
+                            ] {
+                                if let Ok(value) = node.get(key) {
+                                    paint_work.push((role, value.clone()));
+                                }
+                            }
+                            if !paint_work.is_empty() {
+                                self.check_append_painting_streams(
+                                    &mut paint_work,
+                                    &mut paint_seen,
+                                )?;
+                            }
+                        }
                     }
                     Object::Array(_) | Object::Reference(_) => {
+                        let before = pending.len();
                         collect_object_references(object, &mut pending);
+                        pending[before..].reverse();
                     }
                     _ => {}
                 }
             }
-        }
-        if check_painting_streams && !paint_work.is_empty() {
-            self.check_append_painting_streams(paint_work)?;
         }
         Ok(())
     }
@@ -1867,8 +1899,11 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
     /// Checks every stream that can paint a page (contents, XObjects, patterns,
     /// shadings, soft masks, Type 3 glyphs, embedded fonts, ICC profiles, and
     /// annotation appearances) under append stream rules without retaining them.
-    fn check_append_painting_streams(&mut self, mut work: Vec<(PaintRole, Object)>) -> Result<()> {
-        let mut seen: HashSet<(u8, ObjectId)> = HashSet::new();
+    fn check_append_painting_streams(
+        &mut self,
+        work: &mut Vec<(PaintRole, Object)>,
+        seen: &mut HashSet<(u8, ObjectId)>,
+    ) -> Result<()> {
         while let Some((role, value)) = work.pop() {
             let object = match value {
                 Object::Reference(id) => {
@@ -2817,6 +2852,107 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
         self.walk_reachable(named, true)
     }
 
+    /// Single-pass forward walk for `OpenMode::AppendAdmission`: retains the
+    /// catalog and page-tree objects (matching `load_page_tree_inner(false,
+    /// false)`) while checking every other trailer-reachable object and stream
+    /// without retaining it, so each page's streams are checked while the
+    /// page's cached 4 KiB window is still hot.
+    fn walk_append_admission(&mut self) -> Result<()> {
+        const TREE_KEYS: &[&[u8]] = &[b"Pages", b"Kids", b"Count", b"Type"];
+        let mut pending: Vec<(ObjectId, bool)> = Vec::new();
+        let mut scratch_tree = Vec::new();
+        let mut scratch_other = Vec::new();
+        for (key, value) in self.document.trailer.iter() {
+            if key.as_slice() == b"Root" {
+                collect_object_references(value, &mut scratch_tree);
+            } else {
+                collect_object_references(value, &mut scratch_other);
+            }
+        }
+        let before = pending.len();
+        pending.extend(scratch_other.drain(..).map(|id| (id, false)));
+        pending[before..].reverse();
+        let before = pending.len();
+        pending.extend(scratch_tree.drain(..).map(|id| (id, true)));
+        pending[before..].reverse();
+
+        let mut visited = HashSet::new();
+        let mut tree_visited = HashSet::new();
+        while let Some((id, is_tree)) = pending.pop() {
+            if is_tree {
+                if !tree_visited.insert(id) {
+                    continue;
+                }
+                let first_visit = visited.insert(id);
+                if visited.len() > MAX_PDF_OBJECTS {
+                    return Err(object_ceiling_error());
+                }
+                self.ensure_object(id)?;
+                if let Some(object) = self.document.objects.get(&id) {
+                    scratch_tree.clear();
+                    scratch_other.clear();
+                    match object {
+                        Object::Dictionary(node) => {
+                            for &key in TREE_KEYS {
+                                if let Ok(value) = node.get(key) {
+                                    collect_object_references(value, &mut scratch_tree);
+                                }
+                            }
+                            if first_visit {
+                                for (key, value) in node.iter() {
+                                    if !TREE_KEYS.contains(&key.as_slice()) {
+                                        collect_object_references(value, &mut scratch_other);
+                                    }
+                                }
+                            }
+                        }
+                        Object::Array(_) | Object::Reference(_) => {
+                            collect_object_references(object, &mut scratch_tree);
+                        }
+                        _ => {
+                            if first_visit {
+                                collect_object_references(object, &mut scratch_other);
+                            }
+                        }
+                    }
+                    // For Catalog / Pages nodes (which have page-tree children),
+                    // push non-tree refs below tree children so the page tree
+                    // runs first. For Page leaves (empty `scratch_tree`), push
+                    // the page's Contents/Resources/Annots directly on top so
+                    // they run immediately while the page's 4 KiB cache window
+                    // is hot, right before the next page.
+                    let before = pending.len();
+                    pending.extend(scratch_other.drain(..).map(|r| (r, false)));
+                    pending[before..].reverse();
+                    let before = pending.len();
+                    pending.extend(scratch_tree.drain(..).map(|r| (r, true)));
+                    pending[before..].reverse();
+                }
+            } else {
+                if !visited.insert(id) {
+                    continue;
+                }
+                if visited.len() > MAX_PDF_OBJECTS {
+                    return Err(object_ceiling_error());
+                }
+                scratch_other.clear();
+                if let Some(object) = self.document.objects.get(&id) {
+                    collect_object_references(object, &mut scratch_other);
+                } else {
+                    // Admission must still charge every object and value, check
+                    // stream extents, and follow references beyond the page tree.
+                    let object = self.loader.load(id)?;
+                    self.loader.streams.remove(&id);
+                    collect_object_references(&object, &mut scratch_other);
+                }
+                let before = pending.len();
+                pending.extend(scratch_other.drain(..).map(|r| (r, false)));
+                pending[before..].reverse();
+            }
+        }
+        Ok(())
+    }
+
     fn walk_reachable(&mut self, named: &[ObjectId], retain: bool) -> Result<()> {
         let mut pending = Vec::new();
         collect_references(&self.document.trailer, &mut pending);
@@ -3759,21 +3895,39 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
     /// a complete legal stream terminator (`[whitespace] endstream <whitespace
     /// and %comments> endobj`) reaching an object boundary before `bound`.
     ///
-    /// Reads a small 256-byte window on the common fast path and continues in
-    /// bounded 4 KiB pieces up to `bound` when whitespace or comments exceed
-    /// that window, so a legal long comment never classifies a healthy stream
-    /// as damaged and marker-like bytes inside a truncated stream cannot
-    /// silently pass as its end.
+    /// Uses a zero-allocation stack fast path on the common terminator (and
+    /// coalesces a single 4 KiB window into `RangeCacheSource` on a cold miss
+    /// so adjacent objects stay hot), continuing in bounded 4 KiB pieces up to
+    /// `bound` when whitespace or comments exceed the initial window.
     fn ends_at_endstream(&self, start: u64, len: u64, bound: Option<u64>) -> Result<bool> {
         let limit = bound.map_or(self.len, |bound| (self.base + bound).min(self.len));
         let Some(end) = start.checked_add(len).filter(|end| *end <= limit) else {
             return Ok(false);
         };
-        let initial = Self::read(self.bytes, limit, end, 256)?;
-        let endstream_pos = self.skip_trailer_space_in(end, &initial, end, limit, false)?;
+        let mut fast = [0u8; 64];
+        let fast_len = ((limit - end) as usize).min(fast.len());
+        let mut window;
+        let initial: &[u8] = if fast_len == 0 {
+            &[]
+        } else if self.bytes.read_cached_into(end, &mut fast[..fast_len]) {
+            &fast[..fast_len]
+        } else if self.bytes.caches_reads() {
+            window = [0u8; FIRST_WINDOW_BYTES];
+            let read_len = ((self.len - end) as usize).min(FIRST_WINDOW_BYTES);
+            self.bytes
+                .read_at(end, &mut window[..read_len])
+                .map_err(io_domain_error)?;
+            &window[..((limit - end) as usize).min(read_len)]
+        } else {
+            self.bytes
+                .read_at(end, &mut fast[..fast_len])
+                .map_err(io_domain_error)?;
+            &fast[..fast_len]
+        };
+        let endstream_pos = self.skip_trailer_space_in(end, initial, end, limit, false)?;
         let Some(after_endstream) = self.match_keyword_in(
             end,
-            &initial,
+            initial,
             endstream_pos,
             limit,
             b"endstream",
@@ -3784,11 +3938,11 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
             return Ok(false);
         };
         let Some(after_endobj) =
-            self.find_endobj_after_endstream_in(end, &initial, after_endstream, limit)?
+            self.find_endobj_after_endstream_in(end, initial, after_endstream, limit)?
         else {
             return Ok(false);
         };
-        self.at_object_boundary_in(end, &initial, after_endobj, limit)
+        self.at_object_boundary_in(end, initial, after_endobj, limit)
     }
 
     /// Skips PDF whitespace (and, when `comments` is true, `%...\r|\n`

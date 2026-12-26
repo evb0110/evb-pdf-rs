@@ -67,6 +67,38 @@ impl RangeCache {
         self.tick
     }
 
+    fn read_cached_into(&mut self, offset: u64, dst: &mut [u8]) -> bool {
+        if dst.is_empty() {
+            return true;
+        }
+        if self.spans.is_empty() {
+            return false;
+        }
+        let mut cursor = offset;
+        let mut filled = 0usize;
+        let tick = self.next_tick();
+        let max_span = self.limits.max_single_span_bytes as u64;
+        while filled < dst.len() {
+            let min_start = cursor.saturating_sub(max_span);
+            let lo = self.spans.partition_point(|s| s.start < min_start);
+            let hi = self.spans.partition_point(|s| s.start <= cursor);
+            let Some(span) = self.spans[lo..hi]
+                .iter_mut()
+                .filter(|span| span.start <= cursor && cursor < span.end())
+                .max_by_key(|span| span.end())
+            else {
+                return false;
+            };
+            span.tick = tick;
+            let rel = (cursor - span.start) as usize;
+            let take = (span.data.len() - rel).min(dst.len() - filled);
+            dst[filled..filled + take].copy_from_slice(&span.data[rel..rel + take]);
+            filled += take;
+            cursor = cursor.saturating_add(take as u64);
+        }
+        true
+    }
+
     fn read_cached_prefix(&mut self, offset: u64, max_len: usize) -> Option<Vec<u8>> {
         if max_len == 0 || self.spans.is_empty() {
             return None;
@@ -358,5 +390,13 @@ impl<S: ByteSource> ByteSource for RangeCacheSource<S> {
 
     fn cached_prefix(&self, offset: u64, max_len: usize) -> Option<Vec<u8>> {
         self.cache.borrow_mut().read_cached_prefix(offset, max_len)
+    }
+
+    fn caches_reads(&self) -> bool {
+        true
+    }
+
+    fn read_cached_into(&self, offset: u64, dst: &mut [u8]) -> bool {
+        self.cache.borrow_mut().read_cached_into(offset, dst)
     }
 }
