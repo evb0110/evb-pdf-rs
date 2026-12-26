@@ -136,6 +136,36 @@ fn a_text_page_omits_the_single_large_picture_it_inherits_but_does_not_draw() {
 }
 
 #[test]
+fn a_long_content_array_still_draws_its_inherited_scan() {
+    let raw = b"scan bytes".repeat(100);
+    let mut doc = Document::load_mem(&pdf(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => 100, "Height" => 10,
+            "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+        },
+        raw.clone(),
+    )))
+    .unwrap();
+    let page = doc.get_dictionary_mut(doc.get_pages()[&1]).unwrap();
+    let parent = page.get(b"Parent").unwrap().as_reference().unwrap();
+    let resources = page.remove(b"Resources").unwrap();
+    let draw = page.get(b"Contents").unwrap().clone();
+    page.set("Contents", vec![draw; 33]);
+    doc.get_dictionary_mut(parent)
+        .unwrap()
+        .set("Resources", resources);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let out = slice(
+        &bytes,
+        64 * 1024,
+        &appearances::ReaderSliceOptions::default(),
+    )
+    .unwrap();
+    assert!(out.windows(raw.len()).any(|window| window == raw));
+}
+
+#[test]
 fn file_scan_is_only_detached_when_the_complete_slice_would_overflow() {
     // Slice extraction does not inflate image bytes. The tile engine does
     // that against the checked range before it admits the page.
