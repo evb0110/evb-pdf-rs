@@ -1394,7 +1394,11 @@ pub fn verify_written<'a, S: ByteSource + 'a, O: ByteSource>(
                 .and_then(Object::as_i64)
                 .ok()
                 .and_then(|length| u64::try_from(length).ok())
-                .filter(|length| reader.ends_at_endstream(start, *length).unwrap_or(false))
+                .filter(|length| {
+                    reader
+                        .ends_at_endstream(start, *length, index.next_offset(offset))
+                        .unwrap_or(false)
+                })
                 .ok_or_else(|| {
                     corrupt(format!(
                         "Written stream {number} does not end at its length"
@@ -3645,10 +3649,12 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
     }
 
     /// The data range of a stream starting at `data` (counted from the
-    /// header) as absolute file offsets. A declared length must end at
-    /// `endstream` before `bound`, where the next object starts; otherwise
-    /// the data ends at the only `endstream` before it, as lopdf recovers it,
-    /// or, when that word is missing, at the only `endobj`.
+    /// header) as absolute file offsets. A declared length must end at a
+    /// complete `endstream` ... `endobj` terminator at an object boundary
+    /// before `bound`, where the next object starts; otherwise (in tolerant
+    /// modes) the data ends at the only such `endstream` before it, as lopdf
+    /// recovers it, or, when that word is missing, at the only `endobj` at an
+    /// object boundary.
     fn stream_extent(
         &self,
         data: u64,
@@ -3656,11 +3662,10 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
         bound: Option<u64>,
     ) -> Result<(u64, u64)> {
         let start = self.base + data;
+        let end = bound.map_or(self.len, |bound| (self.base + bound).min(self.len));
         // A declared length that runs into the next object would hide it.
-        let within =
-            |len: u64| bound.is_none_or(|bound| start.saturating_add(len) <= self.base + bound);
-        if let Some(len) = declared.filter(|len| within(*len)) {
-            if self.ends_at_endstream(start, len)? {
+        if let Some(len) = declared.filter(|len| start.saturating_add(*len) <= end) {
+            if self.ends_at_endstream(start, len, bound)? {
                 return Ok((start, len));
             }
         }
@@ -3670,13 +3675,15 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
         const ENDSTREAM: &[u8] = b"endstream";
         const ENDOBJ: &[u8] = b"endobj";
         let ambiguous = || corrupt("PDF stream length is wrong and its end is ambiguous");
-        let end = bound.map_or(self.len, |bound| (self.base + bound).min(self.len));
-        let mut found = None;
-        let mut object_end = None;
-        let mut several = false;
+        let mut found: Option<(u64, u64)> = None;
+        let mut object_end: Option<(u64, u64)> = None;
+        let mut several_objects = false;
         let mut position = start;
         while position < end {
             let chunk = Self::read(self.bytes, end, position, 1 << 20)?;
+            if chunk.is_empty() {
+                break;
+            }
             let mut search = 0;
             while let Some(hit) = find_bytes(&chunk[search..], b"end") {
                 let word = &chunk[search + hit..];
@@ -3686,86 +3693,254 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
                 if !ends_object && !word.starts_with(ENDSTREAM) {
                     continue;
                 }
-                let around = Self::read(self.bytes, self.len, at.saturating_sub(2), 64)?;
-                let eol = match &around[..2.min(around.len())] {
+                if at < 1 {
+                    continue;
+                }
+                let prefix_start = at.saturating_sub(2);
+                let prefix =
+                    Self::read(self.bytes, end, prefix_start, (at - prefix_start) as usize)?;
+                let eol = match prefix.as_slice() {
                     [b'\r', b'\n'] => 2,
-                    [_, b'\n' | b'\r'] => 1,
+                    [.., b'\n' | b'\r'] => 1,
                     _ => continue,
                 };
                 if ends_object {
+                    let Some(after_endobj) =
+                        self.match_keyword_in(position, &chunk, at, end, ENDOBJ, true, false)?
+                    else {
+                        continue;
+                    };
                     // Chunks overlap, so one end can be found twice.
-                    let candidate = Some(at.saturating_sub(eol).max(start));
-                    several |= object_end.is_some_and(|_| object_end != candidate);
-                    object_end = object_end.or(candidate);
+                    let candidate = at.saturating_sub(eol).max(start);
+                    several_objects |= object_end.is_some_and(|(prev, _)| prev != candidate);
+                    object_end = object_end.or(Some((candidate, after_endobj)));
                     continue;
                 }
-                let after = &around[(2 + ENDSTREAM.len()).min(around.len())..];
-                let skipped = after
-                    .iter()
-                    .take_while(|byte| is_pdf_whitespace(**byte))
-                    .count();
-                if at - eol < start || !after[skipped..].starts_with(ENDOBJ) {
+                let Some(after_endstream) =
+                    self.match_keyword_in(position, &chunk, at, end, ENDSTREAM, false, false)?
+                else {
                     continue;
-                }
-                if found.is_some() {
+                };
+                let Some(after_endobj) =
+                    self.find_endobj_after_endstream_in(position, &chunk, after_endstream, end)?
+                else {
+                    continue;
+                };
+                let candidate = at.saturating_sub(eol).max(start);
+                if found.is_some_and(|(prev, _)| prev != candidate) {
                     return Err(ambiguous());
                 }
-                found = Some(at - eol);
+                found = Some((candidate, after_endobj));
             }
             // Consecutive chunks share all but one byte of a marker, so each
             // marker is found once, whole.
             position += chunk.len().saturating_sub(ENDSTREAM.len() - 1).max(1) as u64;
         }
-        if found.is_none() && several {
+        if let Some((candidate, after_endobj)) = found {
+            if self.at_object_boundary_in(0, &[], after_endobj, end)? {
+                return Ok((start, candidate - start));
+            }
             return Err(ambiguous());
         }
-        found
-            .or(object_end)
-            .map(|end| (start, end - start))
-            .ok_or_else(|| corrupt("PDF stream has no endstream"))
+        if !several_objects {
+            if let Some((candidate, after_endobj)) = object_end {
+                if self.at_object_boundary_in(0, &[], after_endobj, end)? {
+                    return Ok((start, candidate - start));
+                }
+            }
+        }
+        if several_objects || object_end.is_some() {
+            return Err(ambiguous());
+        }
+        Err(corrupt("PDF stream has no endstream"))
     }
 
-    /// Whether `len` bytes of stream data from absolute offset `start` end
-    /// where `endstream` follows (and, in strict or append mode, a properly
-    /// delimited `endstream` followed by `endobj` so an embedded `endstream`
-    /// sequence inside binary stream data cannot be mistaken for the real end).
-    fn ends_at_endstream(&self, start: u64, len: u64) -> Result<bool> {
-        let Some(end) = start.checked_add(len).filter(|end| *end <= self.len) else {
+    /// Whether `len` bytes of stream data from absolute offset `start` end at
+    /// a complete legal stream terminator (`[whitespace] endstream <whitespace
+    /// and %comments> endobj`) reaching an object boundary before `bound`.
+    ///
+    /// Reads a small 256-byte window on the common fast path and continues in
+    /// bounded 4 KiB pieces up to `bound` when whitespace or comments exceed
+    /// that window, so a legal long comment never classifies a healthy stream
+    /// as damaged and marker-like bytes inside a truncated stream cannot
+    /// silently pass as its end.
+    fn ends_at_endstream(&self, start: u64, len: u64, bound: Option<u64>) -> Result<bool> {
+        let limit = bound.map_or(self.len, |bound| (self.base + bound).min(self.len));
+        let Some(end) = start.checked_add(len).filter(|end| *end <= limit) else {
             return Ok(false);
         };
-        let strict_end = self.strict || self.append;
-        let after = Self::read(self.bytes, self.len, end, if strict_end { 256 } else { 64 })?;
-        let skipped = after
-            .iter()
-            .take_while(|byte| is_pdf_whitespace(**byte))
-            .count();
-        let Some(rest) = after[skipped..].strip_prefix(b"endstream") else {
+        let initial = Self::read(self.bytes, limit, end, 256)?;
+        let endstream_pos = self.skip_trailer_space_in(end, &initial, end, limit, false)?;
+        let Some(after_endstream) = self.match_keyword_in(
+            end,
+            &initial,
+            endstream_pos,
+            limit,
+            b"endstream",
+            false,
+            false,
+        )?
+        else {
             return Ok(false);
         };
-        if !strict_end {
+        let Some(after_endobj) =
+            self.find_endobj_after_endstream_in(end, &initial, after_endstream, limit)?
+        else {
+            return Ok(false);
+        };
+        self.at_object_boundary_in(end, &initial, after_endobj, limit)
+    }
+
+    /// Skips PDF whitespace (and, when `comments` is true, `%...\r|\n`
+    /// comments) from `pos` up to `limit`, scanning inside `buf` first and
+    /// continuing in bounded 4 KiB chunks.
+    fn skip_trailer_space_in(
+        &self,
+        buf_start: u64,
+        buf: &[u8],
+        mut pos: u64,
+        limit: u64,
+        comments: bool,
+    ) -> Result<u64> {
+        let mut in_comment = false;
+        let buf_end = buf_start.saturating_add(buf.len() as u64);
+        if pos >= buf_start && pos < buf_end {
+            let start_idx = (pos - buf_start) as usize;
+            let max_idx = (limit.min(buf_end) - buf_start) as usize;
+            for (offset, &byte) in buf[start_idx..max_idx].iter().enumerate() {
+                if in_comment {
+                    if matches!(byte, b'\r' | b'\n') {
+                        in_comment = false;
+                    }
+                    continue;
+                }
+                if is_pdf_whitespace(byte) {
+                    continue;
+                }
+                if comments && byte == b'%' {
+                    in_comment = true;
+                    continue;
+                }
+                return Ok(pos + offset as u64);
+            }
+            pos = buf_start + max_idx as u64;
+        }
+        const CHUNK: usize = 4096;
+        while pos < limit {
+            let chunk = Self::read(self.bytes, limit, pos, CHUNK)?;
+            if chunk.is_empty() {
+                break;
+            }
+            for (offset, &byte) in chunk.iter().enumerate() {
+                if in_comment {
+                    if matches!(byte, b'\r' | b'\n') {
+                        in_comment = false;
+                    }
+                    continue;
+                }
+                if is_pdf_whitespace(byte) {
+                    continue;
+                }
+                if comments && byte == b'%' {
+                    in_comment = true;
+                    continue;
+                }
+                return Ok(pos + offset as u64);
+            }
+            pos += chunk.len() as u64;
+        }
+        Ok(limit)
+    }
+
+    /// Matches `word` at `pos` (clamped by `limit`) and checks that the byte
+    /// immediately following `word` is a legal separator (whitespace or `%`,
+    /// or any PDF delimiter when `allow_delimiter` is set, or `limit` when
+    /// `allow_eof` is set). Returns `Some(pos + word.len())` on match.
+    #[allow(clippy::too_many_arguments)]
+    fn match_keyword_in(
+        &self,
+        buf_start: u64,
+        buf: &[u8],
+        pos: u64,
+        limit: u64,
+        word: &[u8],
+        allow_eof: bool,
+        allow_delimiter: bool,
+    ) -> Result<Option<u64>> {
+        let Some(after) = pos.checked_add(word.len() as u64) else {
+            return Ok(None);
+        };
+        if after > limit {
+            return Ok(None);
+        }
+        let need_end = after.saturating_add(1).min(limit);
+        let buf_end = buf_start.saturating_add(buf.len() as u64);
+        let owned;
+        let slice = if pos >= buf_start && need_end <= buf_end {
+            let start_idx = (pos - buf_start) as usize;
+            let end_idx = (need_end - buf_start) as usize;
+            &buf[start_idx..end_idx]
+        } else {
+            owned = Self::read(self.bytes, limit, pos, (need_end - pos) as usize)?;
+            &owned
+        };
+        let Some(rest) = slice.strip_prefix(word) else {
+            return Ok(None);
+        };
+        let ok = match rest.first() {
+            None => allow_eof && after == limit,
+            Some(&byte) => {
+                is_pdf_whitespace(byte)
+                    || byte == b'%'
+                    || (allow_delimiter && is_pdf_delimiter(byte))
+            }
+        };
+        Ok(ok.then_some(after))
+    }
+
+    /// After a matched `endstream`, skips any legal whitespace and comments up
+    /// to `limit` and requires a properly delimited `endobj`.
+    fn find_endobj_after_endstream_in(
+        &self,
+        buf_start: u64,
+        buf: &[u8],
+        after_endstream: u64,
+        limit: u64,
+    ) -> Result<Option<u64>> {
+        let endobj_pos =
+            self.skip_trailer_space_in(buf_start, buf, after_endstream, limit, true)?;
+        if endobj_pos >= limit {
+            return Ok(None);
+        }
+        self.match_keyword_in(buf_start, buf, endobj_pos, limit, b"endobj", true, false)
+    }
+
+    /// Verifies that the bytes after a matched `endobj` reach the object
+    /// boundary `limit` (or a structural PDF section / indirect object header
+    /// before `limit`) after skipping only legal whitespace and comments.
+    fn at_object_boundary_in(
+        &self,
+        buf_start: u64,
+        buf: &[u8],
+        after_endobj: u64,
+        limit: u64,
+    ) -> Result<bool> {
+        let boundary = self.skip_trailer_space_in(buf_start, buf, after_endobj, limit, true)?;
+        if boundary >= limit {
             return Ok(true);
         }
-        // Strict and append verification reject trailing tokens glued onto
-        // `endstream` (e.g. `endstreamJUNK`) and require a properly delimited
-        // `endobj` so an embedded `endstream` inside binary data is not accepted.
-        let Some(&next) = rest.first() else {
-            return Ok(false);
+        let peek_end = boundary.saturating_add(64).min(limit);
+        let buf_end = buf_start.saturating_add(buf.len() as u64);
+        let owned;
+        let slice = if boundary >= buf_start && peek_end <= buf_end {
+            let start_idx = (boundary - buf_start) as usize;
+            let end_idx = (peek_end - buf_start) as usize;
+            &buf[start_idx..end_idx]
+        } else {
+            owned = Self::read(self.bytes, limit, boundary, (peek_end - boundary) as usize)?;
+            &owned
         };
-        if !is_pdf_whitespace(next) && !is_pdf_delimiter(next) {
-            return Ok(false);
-        }
-        let mut cursor = Cursor {
-            bytes: rest,
-            strict: true,
-            ..Cursor::default()
-        };
-        cursor.skip_space();
-        let Some(after_endobj) = cursor.bytes[cursor.pos..].strip_prefix(b"endobj") else {
-            return Ok(false);
-        };
-        Ok(after_endobj
-            .first()
-            .is_none_or(|&byte| is_pdf_whitespace(byte) || is_pdf_delimiter(byte)))
+        Ok(looks_like_object_boundary(slice, peek_end == limit))
     }
 
     /// A stream's decoded data, for the cross-reference and object streams
@@ -3792,6 +3967,71 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
                 other => other.into(),
             },
         )
+    }
+}
+
+/// Whether `slice` (starting at the first non-whitespace, non-comment byte
+/// after `endobj`, clamped to `limit`) starts a structural PDF boundary:
+/// `xref`, `startxref`, `trailer`, or an indirect object header
+/// (`<positive-int> <int> obj`).
+fn looks_like_object_boundary(slice: &[u8], reaches_limit: bool) -> bool {
+    let keyword = |word: &[u8], allow_delimiter: bool| -> bool {
+        let Some(rest) = slice.strip_prefix(word) else {
+            return false;
+        };
+        match rest.first() {
+            None => reaches_limit,
+            Some(&byte) => {
+                is_pdf_whitespace(byte)
+                    || byte == b'%'
+                    || (allow_delimiter && is_pdf_delimiter(byte))
+            }
+        }
+    };
+    if keyword(b"xref", false) || keyword(b"startxref", false) || keyword(b"trailer", true) {
+        return true;
+    }
+    let num_len = slice.iter().take_while(|b| b.is_ascii_digit()).count();
+    if num_len == 0 || num_len > 10 {
+        return false;
+    }
+    let Some(num) = std::str::from_utf8(&slice[..num_len])
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+    else {
+        return false;
+    };
+    if num == 0 {
+        return false;
+    }
+    let rest = &slice[num_len..];
+    let sp1 = rest.iter().take_while(|b| is_pdf_whitespace(**b)).count();
+    if sp1 == 0 {
+        return false;
+    }
+    let rest = &rest[sp1..];
+    let gen_len = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if gen_len == 0 || gen_len > 5 {
+        return false;
+    }
+    if std::str::from_utf8(&rest[..gen_len])
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .is_none()
+    {
+        return false;
+    }
+    let rest = &rest[gen_len..];
+    let sp2 = rest.iter().take_while(|b| is_pdf_whitespace(**b)).count();
+    if sp2 == 0 {
+        return false;
+    }
+    let Some(after_obj) = rest[sp2..].strip_prefix(b"obj") else {
+        return false;
+    };
+    match after_obj.first() {
+        None => reaches_limit,
+        Some(&byte) => is_pdf_whitespace(byte) || is_pdf_delimiter(byte),
     }
 }
 

@@ -1386,15 +1386,49 @@ fn encrypted_stream_with_wrong_length_recovers_with_eol_and_refuses_dropped_obje
                 .position(|w| w == marker)
                 .map(|rel| end + rel)
                 .expect("EOL before endstream");
+            assert!(
+                !matches!(out.get(mpos.saturating_sub(1)), Some(b'\r' | b'\n')),
+                "ciphertext ended with an EOL byte, which would re-introduce EOL before endstream"
+            );
             out[mpos..mpos + marker.len()].copy_from_slice(b"endstream ");
         }
         out
     }
 
+    fn saved_without_trailing_eol_ciphertext(mut make: impl FnMut() -> Document) -> Vec<u8> {
+        // AES-256 uses a random IV per encryption; ensure the final ciphertext
+        // byte before `\nendstream` is not itself `\r` or `\n` so the no-EOL
+        // mutation truly has no EOL preceding `endstream`.
+        let marker = b"\nendstream";
+        for _ in 0..64 {
+            let raw = saved(make());
+            let mpos = raw
+                .windows(marker.len())
+                .position(|w| w == marker)
+                .expect("EOL before endstream");
+            if !matches!(raw.get(mpos.saturating_sub(1)), Some(b'\r' | b'\n')) {
+                return raw;
+            }
+        }
+        panic!("could not generate encrypted stream without trailing EOL byte");
+    }
+
     for (name, raw, password) in [
-        ("rc4-128", saved(rc4_page(128, |_| ())), Some("test")),
-        ("aes-256", saved(aes256_page("test")), Some("test")),
-        ("aes-256-empty-user", saved(aes256_page("")), None),
+        (
+            "rc4-128",
+            saved_without_trailing_eol_ciphertext(|| rc4_page(128, |_| ())),
+            Some("test"),
+        ),
+        (
+            "aes-256",
+            saved_without_trailing_eol_ciphertext(|| aes256_page("test")),
+            Some("test"),
+        ),
+        (
+            "aes-256-empty-user",
+            saved_without_trailing_eol_ciphertext(|| aes256_page("")),
+            None,
+        ),
     ] {
         // 1. With EOL before `endstream`, lopdf recovers the encrypted stream intact;
         //    decryption preserves the page content and rewrites a valid /Length.

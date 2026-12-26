@@ -894,3 +894,292 @@ fn indirect_length_in_objstm_hybrid_xref_and_incremental_revisions_are_checked_a
     let rev1_ok = pdf("/Contents 4 0 R", &[DRAW]);
     assert_append_verdict("rev1-ok-rev2-bad", &append_rev2(&rev1_ok, 5000), false);
 }
+
+#[test]
+fn healthy_stream_with_long_comments_before_endobj_never_counts_as_damaged() {
+    use crate::pdf_source::SourcePdf;
+
+    let payload = b"0 0 m 10 10 l S";
+    let comment_350 = format!("% {}\n", "c".repeat(350));
+    let comment_5000 = format!("% {}\n% {}\n", "a".repeat(2500), "b".repeat(2500));
+    let spaces_400 = " \t\r\n".repeat(100);
+    let comment_after_endobj = format!("% {}\n", "z".repeat(400));
+
+    let build = |between_endstream_and_endobj: &str, after_endobj: &str| -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] /Contents 4 0 R >>",
+        ]
+        .iter()
+        .enumerate()
+        {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        offsets.push(out.len());
+        out.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", payload.len()).as_bytes(),
+        );
+        out.extend_from_slice(payload);
+        out.extend_from_slice(b"\nendstream");
+        out.extend_from_slice(between_endstream_and_endobj.as_bytes());
+        out.extend_from_slice(b"endobj\n");
+        out.extend_from_slice(after_endobj.as_bytes());
+        offsets.push(out.len());
+        out.extend_from_slice(b"5 0 obj\n<< /Type /Metadata >>\nendobj\n");
+        let xref = out.len();
+        out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        out
+    };
+
+    for (label, between, after) in [
+        ("comment-350-with-newline", format!("\n{comment_350}"), ""),
+        (
+            "comment-350-directly-after-endstream",
+            comment_350.clone(),
+            "",
+        ),
+        (
+            "comment-5000-crossing-chunk-boundary",
+            format!("\n{comment_5000}   \t\r\n"),
+            "",
+        ),
+        ("spaces-400-before-endobj", spaces_400.clone(), ""),
+        (
+            "comment-before-and-after-endobj",
+            format!("\n{comment_350}"),
+            comment_after_endobj.as_str(),
+        ),
+    ] {
+        let bytes = build(&between, after);
+        let len = bytes.len() as u64;
+        // Show (viewer slice) preserves exact stream bytes.
+        let (shown_bytes, partial) =
+            shown(&slice(&bytes).unwrap_or_else(|e| panic!("{label}: {e}")));
+        assert!(!partial, "{label}");
+        assert_eq!(
+            shown_bytes.strip_suffix(b"\n").unwrap_or(&shown_bytes),
+            payload,
+            "{label}"
+        );
+        // Read-only, report, conformance, strict verify, and ALL append paths accept cleanly.
+        SourcePdf::open_plaintext(bytes.as_slice(), len)
+            .unwrap_or_else(|e| panic!("{label} plaintext: {e}"));
+        SourcePdf::open_conformance(bytes.as_slice(), len)
+            .unwrap_or_else(|e| panic!("{label} conformance: {e}"));
+        SourcePdf::open_strict_verify(bytes.as_slice(), len)
+            .unwrap_or_else(|e| panic!("{label} strict: {e}"));
+        assert_append_verdict(label, &bytes, true);
+    }
+
+    // XRef stream with a >256-byte comment between endstream and endobj stays valid everywhere.
+    let xref_long_comment = {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R >>",
+            DRAW,
+        ];
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let mut offsets = vec![0usize];
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref_offset = out.len();
+        offsets.push(xref_offset);
+        let mut xref_data = Vec::new();
+        for (i, &off) in offsets.iter().enumerate() {
+            xref_data.push(if i == 0 { 0u8 } else { 1u8 });
+            xref_data.extend_from_slice(&(off as u32).to_be_bytes());
+            xref_data.push(0);
+        }
+        out.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Type /XRef /Size 6 /W [1 4 1] /Root 1 0 R /Length {} >>\nstream\n",
+                xref_data.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&xref_data);
+        out.extend_from_slice(
+            format!("\nendstream\n{comment_350}endobj\nstartxref\n{xref_offset}\n%%EOF\n")
+                .as_bytes(),
+        );
+        out
+    };
+    let xlen = xref_long_comment.len() as u64;
+    SourcePdf::open_strict_verify(xref_long_comment.as_slice(), xlen).unwrap();
+    assert_append_verdict("xref-stream-long-comment", &xref_long_comment, true);
+}
+
+#[test]
+fn short_length_with_marker_like_bytes_never_silently_truncates_page_drawing() {
+    use crate::pdf_source::SourcePdf;
+    use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
+
+    let build_with_tail = |payload: &[u8], declared_len: usize, tail: &[u8]| -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in [
+            b"<< /Type /Catalog /Pages 2 0 R >>".as_slice(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] /Contents 4 0 R >>",
+        ]
+        .iter()
+        .enumerate()
+        {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        offsets.push(out.len());
+        out.extend_from_slice(
+            format!("4 0 obj\n<< /Length {declared_len} >>\nstream\n").as_bytes(),
+        );
+        out.extend_from_slice(payload);
+        out.extend_from_slice(tail);
+        offsets.push(out.len());
+        out.extend_from_slice(b"5 0 obj\n<< /Type /Metadata >>\nendobj\n");
+        let xref = out.len();
+        out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        out
+    };
+
+    // 1. Short /Length landing on bare `endstream` (no `endobj`) or `endstream)` or
+    //    `endstreamJUNK`: append refuses, while tolerant show recovers the COMPLETE stream
+    //    including the later drawing `1 1 l S` (never silently truncating at the fake marker).
+    let later = b"1 1 l S";
+    for (label, prefix, fake) in [
+        (
+            "bare-eol-endstream",
+            b"0 0 m % ".as_slice(),
+            b"\nendstream\n".as_slice(),
+        ),
+        (
+            "string-endstream",
+            b"0 0 m (".as_slice(),
+            b"endstream) Tj ".as_slice(),
+        ),
+        (
+            "glued-endstream",
+            b"0 0 m % ".as_slice(),
+            b"endstreamJUNK\n".as_slice(),
+        ),
+    ] {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(prefix);
+        payload.extend_from_slice(fake);
+        payload.extend_from_slice(later);
+        let bytes = build_with_tail(&payload, prefix.len(), b"\nendstream\nendobj\n");
+        assert_append_verdict(label, &bytes, false);
+        let (shown_bytes, _) = shown(&slice(&bytes).unwrap_or_else(|e| panic!("{label}: {e}")));
+        assert_eq!(
+            shown_bytes.strip_suffix(b"\n").unwrap_or(&shown_bytes),
+            payload.as_slice(),
+            "{label}: tolerant show must keep later drawing, not truncate at fake marker"
+        );
+    }
+
+    // 2. Short /Length landing on a complete fake `\nendstream\nendobj\n` followed by later
+    //    drawing `1 1 l S` and the real `\nendstream\nendobj\n`: BOTH append AND tolerant show
+    //    must refuse with CorruptXref rather than silently showing a page missing `1 1 l S`.
+    let fake_complete_prefix = b"0 0 m";
+    let mut complete_fake_payload = Vec::new();
+    complete_fake_payload.extend_from_slice(fake_complete_prefix);
+    complete_fake_payload.extend_from_slice(b"\nendstream\nendobj\n");
+    complete_fake_payload.extend_from_slice(later);
+
+    // Exact /Length across embedded `\nendstream\nendobj\n`: accepted everywhere with full drawing.
+    let exact_bytes = build_with_tail(
+        &complete_fake_payload,
+        complete_fake_payload.len(),
+        b"\nendstream\nendobj\n",
+    );
+    assert_append_verdict("embedded-endstream-endobj-exact", &exact_bytes, true);
+    let exact_shown = shown(&slice(&exact_bytes).unwrap()).0;
+    assert_eq!(
+        exact_shown.strip_suffix(b"\n").unwrap_or(&exact_shown),
+        complete_fake_payload.as_slice()
+    );
+
+    let assert_all_refuse = |label: &str, bytes: &[u8]| {
+        use crate::pdf_source::{open_append_base_index, TargetedLoader};
+
+        let len = bytes.len() as u64;
+        let (reader, index) = open_append_base_index(&bytes, len).unwrap();
+        let mut target = TargetedLoader::new(&reader, &index);
+        for (mode, err) in [
+            ("viewer-slice", slice(bytes).err()),
+            ("plaintext", SourcePdf::open_plaintext(bytes, len).err()),
+            ("append-sparse", target.load_page_tree_all(true).err()),
+            ("append-full", SourcePdf::open_append_base(bytes, len).err()),
+            (
+                "append-repair",
+                SourcePdf::open_append_base_for_repair(bytes, len).err(),
+            ),
+            (
+                "append-admission",
+                SourcePdf::inspect_append_page_tree(bytes, len).err(),
+            ),
+        ] {
+            let error = err.unwrap_or_else(|| {
+                panic!("{label} ({mode}): ambiguous short /Length must refuse, never drop drawing")
+            });
+            assert_eq!(
+                error.downcast_ref::<NativeError>().map(|e| e.code),
+                Some(NativeErrorCode::CorruptXref),
+                "{label} ({mode}): {error}"
+            );
+        }
+    };
+
+    // Short /Length landing right on embedded `\nendstream\nendobj\n` (with real terminator later):
+    // must be refused by BOTH append and tolerant viewer slice.
+    let short_ambiguous = build_with_tail(
+        &complete_fake_payload,
+        fake_complete_prefix.len(),
+        b"\nendstream\nendobj\n",
+    );
+    assert_all_refuse("embedded-endstream-endobj-short", &short_ambiguous);
+
+    // 3. Short /Length landing on embedded `\nendstream\nendobj\n` followed by later drawing with
+    //    NO real second terminator before next object: must refuse (not at object boundary).
+    let short_trailing_data =
+        build_with_tail(&complete_fake_payload, fake_complete_prefix.len(), b"\n");
+    assert_all_refuse("trailing-data-after-endobj", &short_trailing_data);
+
+    // 4. Hostile stream with many repeated `\nendstream\n% ...` markers and a wrong /Length:
+    //    the fallback scanner stays linear (each comment stops before the next candidate's EOL)
+    //    and recovers the complete stream with the final drawing intact.
+    let mut hostile = b"0 0 m\n".to_vec();
+    for _ in 0..1000 {
+        hostile.extend_from_slice(b"\nendstream\n% ");
+        hostile.extend(std::iter::repeat_n(b'c', 40));
+    }
+    hostile.push(b'\n');
+    hostile.extend_from_slice(later);
+    let hostile_pdf = build_with_tail(&hostile, 5, b"\nendstream\nendobj\n");
+    assert_append_verdict("hostile-repeated-endstream", &hostile_pdf, false);
+    let (hostile_shown, _) = shown(&slice(&hostile_pdf).unwrap());
+    assert_eq!(
+        hostile_shown.strip_suffix(b"\n").unwrap_or(&hostile_shown),
+        hostile.as_slice()
+    );
+}
