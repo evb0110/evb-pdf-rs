@@ -102,8 +102,9 @@ impl ImageBudget {
     pub fn for_job() -> Self {
         Self {
             job: true,
-            // Large scans are read a row at a time, as on the desktop.
-            max_bytes: 128 << 20,
+            // One direct scan is read a row at a time, as on the desktop.
+            // Keep `max_bytes` at 0 (the 0.2.0 value) so non-direct images
+            // inside Forms keep their ordinary size limits in jobs.
             scan_bytes: 320 << 20,
             ..Self::default().with_content_bytes(256 << 20)
         }
