@@ -196,7 +196,9 @@ fn recovered_page_streams_can_be_viewed_but_cannot_swallow_an_append() {
             let mut target = TargetedLoader::new(&reader, &index);
             let sparse = target.load_page_tree_all(true);
             let full = SourcePdf::open_append_base(data, len).map(|_| ());
-            for result in [sparse, full] {
+            // Repairing the page tree also appends a revision to the original bytes.
+            let repair = SourcePdf::open_append_base_for_repair(data, len).map(|_| ());
+            for result in [sparse, full, repair] {
                 if safe {
                     result.unwrap();
                 } else {

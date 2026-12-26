@@ -215,7 +215,8 @@ enum OpenMode {
     /// guard so append admission and page-tree repair can inspect damaged trees
     /// (including L-26 sole invalid kids).
     AppendBaseRaw,
-    /// Same validation as AppendBaseRaw, retaining only the page tree.
+    /// Read-only structural inspection retaining only the page tree. May recover
+    /// stream lengths since this open cannot be used to append.
     AppendAdmission,
 }
 
@@ -690,7 +691,7 @@ impl<S: ByteSource> SourcePdf<S> {
         SOURCE_PDF_OPEN_COUNT.with(|count| count.set(count.get().saturating_add(1)));
         let mut reader = Reader::new(&bytes, len)?;
         reader.strict = matches!(mode, OpenMode::StrictVerify);
-        reader.append = matches!(mode, OpenMode::AppendBase);
+        reader.append = matches!(mode, OpenMode::AppendBase | OpenMode::AppendBaseRaw);
         reader.conformance = matches!(mode, OpenMode::Conformance);
         reader.track_reals = !matches!(
             mode,
