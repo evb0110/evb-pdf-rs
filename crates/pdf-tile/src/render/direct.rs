@@ -389,9 +389,20 @@ fn axis_aligned_rect(path: &BezPath) -> Option<Rect> {
     boxed.then(|| Rect::from_points(*a, *c))
 }
 
+fn integral_rect(r: Rect) -> bool {
+    [r.x0, r.y0, r.x1, r.y1]
+        .iter()
+        .all(|v| v.is_finite() && v.fract() == 0.0)
+}
+
 enum UserClip {
     Path(ClipPath),
     Rect(Rect),
+}
+
+struct ClipLevel {
+    clip: UserClip,
+    integral_clip: Option<Rect>,
 }
 
 struct TileDevice<'a> {
@@ -403,13 +414,16 @@ struct TileDevice<'a> {
     background: TileBackground,
     /// Initial page crop-box clip if `clip_crop_box` was required.
     crop_box_clip: Option<(Affine, Rect)>,
+    /// Proved whole-pixel clip before any user clips are pushed.
+    base_integral_clip: Option<Rect>,
     /// Axis-aligned mapped crop box usable by the direct blitter (on `OpaqueWhite`),
     /// or `None` when no crop clip is active. `direct_allowed` is `false` if the
     /// crop clip cannot be handled directly.
     direct_crop_rect: Option<Rect>,
     direct_allowed: bool,
-    /// User clip paths/rects pushed while in `DirectState::Vello`.
-    clips: Vec<UserClip>,
+    /// User clip paths/rects pushed while in `DirectState::Vello`, each keeping
+    /// the accumulated proved whole-pixel clip at its stack depth.
+    clips: Vec<ClipLevel>,
     /// The tile so far, if it took more than one scene.
     painted: Option<Pixmap>,
     /// Set if the page blends with its backdrop. See [`RenderCache::blends`].
@@ -457,6 +471,20 @@ impl<'a> TileDevice<'a> {
             (None, None, true)
         };
 
+        let target = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+        let base_integral_clip = match crop_box_clip {
+            None => Some(target),
+            Some((clip_transform, rect)) => {
+                let [ca, cb, cc, cd, _, _] = clip_transform.as_coeffs();
+                let mapped = clip_transform.transform_rect_bbox(rect);
+                if ((cb == 0.0 && cc == 0.0) || (ca == 0.0 && cd == 0.0)) && integral_rect(mapped) {
+                    Some(target.intersect(mapped))
+                } else {
+                    None
+                }
+            }
+        };
+
         Self {
             global,
             ctx_slot,
@@ -465,6 +493,7 @@ impl<'a> TileDevice<'a> {
             height,
             background,
             crop_box_clip,
+            base_integral_clip,
             direct_crop_rect,
             direct_allowed,
             clips: Vec::new(),
@@ -739,29 +768,23 @@ impl<'a> TileDevice<'a> {
 
     // Vello intersects a layer's clip with the current path clip. Applying
     // fractional coverage twice changes pixels; binary rectangles are safe.
+    // Maintained per clip-stack level in O(1) instead of walking `self.clips`
+    // on every draw.
+    #[inline]
     fn known_integral_clip(&self) -> Option<Rect> {
-        let integral = |r: Rect| {
-            [r.x0, r.y0, r.x1, r.y1]
-                .iter()
-                .all(|v| v.is_finite() && v.fract() == 0.0)
-        };
-        let mut result = self.target_rect();
-        if let Some((transform, rect)) = self.crop_box_clip {
-            let [a, b, c, d, _, _] = transform.as_coeffs();
-            let rect = transform.transform_rect_bbox(rect);
-            if !((b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0)) || !integral(rect) {
-                return None;
-            }
-            result = result.intersect(rect);
-        }
-        for clip in &self.clips {
-            #[cfg(test)]
-            super::record_layer_diagnostic(|d| d.known_integral_clip_walks += 1);
-            match clip {
-                UserClip::Rect(rect) if integral(*rect) => result = result.intersect(*rect),
+        self.clips
+            .last()
+            .map_or(self.base_integral_clip, |level| level.integral_clip)
+    }
+
+    #[cfg(test)]
+    fn recompute_known_integral_clip(&self) -> Option<Rect> {
+        let mut result = self.base_integral_clip?;
+        for level in &self.clips {
+            match &level.clip {
+                UserClip::Rect(rect) if integral_rect(*rect) => result = result.intersect(*rect),
                 UserClip::Path(clip) => {
-                    // The box of a form arrives as a path.
-                    let rect = axis_aligned_rect(&clip.path).filter(|rect| integral(*rect))?;
+                    let rect = axis_aligned_rect(&clip.path).filter(|rect| integral_rect(*rect))?;
                     result = result.intersect(rect);
                 }
                 UserClip::Rect(_) => return None,
@@ -834,10 +857,8 @@ impl<'a> TileDevice<'a> {
             ctx.push_clip_rect(&crop_box);
         }
         let mut renderer = Renderer::new(ctx, self.global);
-        for clip in &self.clips {
-            #[cfg(test)]
-            super::record_layer_diagnostic(|d| d.known_integral_clip_walks += 1);
-            match clip {
+        for level in &self.clips {
+            match &level.clip {
                 UserClip::Path(path) => renderer.push_clip_path(path),
                 UserClip::Rect(rect) => renderer.push_clip_rect(rect),
             }
@@ -1884,12 +1905,38 @@ impl<'a> Device<'a> for TileDevice<'_> {
 
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
         self.with_renderer(|renderer| renderer.push_clip_path(clip_path));
-        self.clips.push(UserClip::Path(clip_path.clone()));
+        let integral_clip = self.known_integral_clip().and_then(|current| {
+            // The box of a form arrives as a path.
+            axis_aligned_rect(&clip_path.path)
+                .filter(|rect| integral_rect(*rect))
+                .map(|rect| current.intersect(rect))
+        });
+        self.clips.push(ClipLevel {
+            clip: UserClip::Path(clip_path.clone()),
+            integral_clip,
+        });
+        #[cfg(test)]
+        assert_eq!(
+            self.known_integral_clip(),
+            self.recompute_known_integral_clip()
+        );
     }
 
     fn push_clip_rect(&mut self, rect: &Rect) {
         self.with_renderer(|renderer| renderer.push_clip_rect(rect));
-        self.clips.push(UserClip::Rect(*rect));
+        let integral_clip = self
+            .known_integral_clip()
+            .filter(|_| integral_rect(*rect))
+            .map(|current| current.intersect(*rect));
+        self.clips.push(ClipLevel {
+            clip: UserClip::Rect(*rect),
+            integral_clip,
+        });
+        #[cfg(test)]
+        assert_eq!(
+            self.known_integral_clip(),
+            self.recompute_known_integral_clip()
+        );
     }
 
     fn push_transparency_group(
@@ -1920,6 +1967,11 @@ impl<'a> Device<'a> for TileDevice<'_> {
     fn pop_clip(&mut self) {
         self.with_renderer(|renderer| renderer.pop_clip());
         self.clips.pop();
+        #[cfg(test)]
+        assert_eq!(
+            self.known_integral_clip(),
+            self.recompute_known_integral_clip()
+        );
     }
 
     fn pop_transparency_group(&mut self) {

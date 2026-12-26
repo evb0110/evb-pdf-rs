@@ -361,8 +361,32 @@ fn unequal_alpha_layer_bounds_preserve_pixels() {
                     let (expected, large) = render_unequal_mask(&pdf, bg, zoom, true);
                     assert_eq!(bounded, expected, "{prefix} {group} {mask_size} {zoom}");
                     assert!(large.0 > 0);
-                    if eligible {
-                        assert!(small.1 < large.1, "{prefix} {group} {mask_size} {zoom}");
+                    assert!(small.1 < large.1, "{prefix} {group} {mask_size} {zoom}");
+                    if !eligible {
+                        // Without work bounds, the fractional clip (19.5) takes the old
+                        // full-height scope at 1x, and becomes whole-pixel (39.0) at 2x.
+                        struct DisableWorkBounds(bool);
+                        impl Drop for DisableWorkBounds {
+                            fn drop(&mut self) {
+                                crate::render::force_disable_work_bounds_alpha(self.0);
+                            }
+                        }
+                        let _disable =
+                            DisableWorkBounds(crate::render::force_disable_work_bounds_alpha(true));
+                        let (integral_px, integral_cost) =
+                            render_unequal_mask(&pdf, bg, zoom, false);
+                        assert_eq!(integral_px, expected, "{prefix} {group} {mask_size} {zoom}");
+                        if zoom == 1 {
+                            assert_eq!(
+                                integral_cost.1, large.1,
+                                "fractional clip at 1x must take the old integral-clip scope"
+                            );
+                        } else {
+                            assert!(
+                                integral_cost.1 < large.1,
+                                "19.5 becomes integral at 2x and may use the bounded integral scope"
+                            );
+                        }
                     }
                 }
             }

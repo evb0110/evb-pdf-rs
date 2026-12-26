@@ -462,3 +462,55 @@ fn k3c_work_bounds_under_fractional_and_nonrect_clips_preserve_every_byte() {
     assert_eq!(d_no_wb.bounded_alpha_work_limit, 0);
     assert_eq!(d_no_wb.unbounded_alpha_fractional_clip, 200);
 }
+
+#[test]
+fn k3d_per_level_integral_clip_avoids_stack_walks_and_preserves_bytes() {
+    // 1. Deep 40-level form nesting must do zero per-draw clip-stack walks.
+    let deep_pdf = synthetic_deep_form_nesting_pdf();
+    for scale in [1, 2] {
+        for bg in [TileBackground::OpaqueWhite, TileBackground::Transparent] {
+            let (new_px, _, diag) = render_at_scale(&deep_pdf, scale, bg);
+            let (old_px, _, _) = render_with_legacy_layer_spans(&deep_pdf, scale, bg, true);
+            assert_eq!(new_px, old_px, "deep_form_nesting scale={scale} bg={bg:?}");
+            assert_eq!(diag.known_integral_clip_walks, 0);
+        }
+    }
+
+    // 2. Push integral -> push fractional (non-integral at 1x, integral at 2x) -> pop back
+    // to integral: the image drawn inside the fractional clip uses work bounds at 1x and
+    // integral clip at 2x, while the image drawn after popping restores the integral clip.
+    let mask: Vec<u8> = (0..16).map(|i| ((i * 61 + 37) & 255) as u8).collect();
+    let img = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 \
+         /ColorSpace [/Indexed /DeviceRGB 1 <ff55000088ff>] /SMask 2 0 R",
+        &[0, 1, 1, 0],
+    );
+    let smask = stream(
+        "/Type /XObject /Subtype /Image /Width 4 /Height 4 /BitsPerComponent 8 \
+         /ColorSpace /DeviceGray /Interpolate true",
+        &mask,
+    );
+    let content = "\
+        q 10 10 300 300 re W n \
+          q 19.5 19.5 180 180 re W n \
+            q 14 0 0 10 30 30 cm /Im Do Q \
+          Q \
+          q 14 0 0 10 60 60 cm /Im Do Q \
+        Q";
+    let pdf = page_pdf(vec![img, smask], "/XObject << /Im 1 0 R >>", content);
+    for scale in [1, 2] {
+        for bg in [TileBackground::OpaqueWhite, TileBackground::Transparent] {
+            let (new_px, _, diag) = render_with_unbounded_alpha(&pdf, scale, bg, false);
+            let (old_px, _, _) = render_with_unbounded_alpha(&pdf, scale, bg, true);
+            assert_eq!(new_px, old_px, "clip_restore scale={scale} bg={bg:?}");
+            assert_eq!(diag.known_integral_clip_walks, 0);
+            if scale == 1 {
+                assert_eq!(diag.bounded_alpha_work_limit, 1);
+                assert_eq!(diag.bounded_alpha_integral_clip, 1);
+            } else {
+                assert_eq!(diag.bounded_alpha_work_limit, 0);
+                assert_eq!(diag.bounded_alpha_integral_clip, 2);
+            }
+        }
+    }
+}
