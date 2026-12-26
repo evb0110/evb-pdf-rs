@@ -649,6 +649,7 @@ impl ViewerIndexes {
             base: self.base,
             version: self.version.clone(),
             strict: false,
+            append: false,
             conformance: false,
             track_reals: false,
             object_headers: headers,

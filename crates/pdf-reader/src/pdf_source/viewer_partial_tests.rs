@@ -167,3 +167,45 @@ fn a_report_reads_a_file_that_nothing_can_be_appended_to() {
         assert_eq!(target.document.page_iter().count(), 1, "{name}");
     }
 }
+
+#[test]
+fn recovered_page_streams_can_be_viewed_but_cannot_swallow_an_append() {
+    use crate::pdf_source::{open_append_base_index, SourcePdf, TargetedLoader};
+    use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
+
+    for (length, end, safe) in [
+        ("5", "endstream", true),
+        ("5000", "endstream", false),
+        ("2", "endstream", false),
+        ("5000", "", false),
+        ("5", "", false),
+    ] {
+        for indirect in [false, true] {
+            let declared = if indirect { "6 0 R" } else { length };
+            let stream = format!("<< /Length {declared} >>\nstream\n0 0 m\n{end}");
+            let bytes = if indirect {
+                pdf("/Contents 4 0 R", &["[5 0 R 5 0 R]", &stream, length])
+            } else {
+                pdf("/Contents 4 0 R", &[&stream])
+            };
+            let data = bytes.as_slice();
+            let len = data.len() as u64;
+            assert!(shown(&slice(data).unwrap()).0.starts_with(b"0 0 m"));
+
+            let (reader, index) = open_append_base_index(&data, len).unwrap();
+            let mut target = TargetedLoader::new(&reader, &index);
+            let sparse = target.load_page_tree_all(true);
+            let full = SourcePdf::open_append_base(data, len).map(|_| ());
+            for result in [sparse, full] {
+                if safe {
+                    result.unwrap();
+                } else {
+                    let error = result.expect_err("an append could become page content");
+                    let error = error.downcast_ref::<NativeError>().unwrap();
+                    assert_eq!(error.code, NativeErrorCode::InvalidRequest);
+                    assert!(error.message.contains("stream length"));
+                }
+            }
+        }
+    }
+}
