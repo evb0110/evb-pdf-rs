@@ -72,8 +72,9 @@ fn jpeg(
         return None;
     }
 
-    // Some JPEGs have bogus oversized dimensions, so patch them from the image dictionary.
-    let data = maybe_patch_jpeg_dimensions(data, image_params)?;
+    let frame = crate::jpeg::jpeg_headers(data)?;
+    let mut data = Cow::Borrowed(data);
+    frame.prepare(&mut data, image_params.width, image_params.height)?;
 
     let options = DecoderOptions::default()
         .set_max_width(u16::MAX as usize)
@@ -203,49 +204,6 @@ fn jbig2(
             height: bitmap.height(),
         }),
     })
-}
-
-fn maybe_patch_jpeg_dimensions<'a>(
-    data: &'a [u8],
-    image_params: &ImageDecodeParams,
-) -> Option<Cow<'a, [u8]>> {
-    let frame = crate::jpeg::jpeg_headers(data)?;
-    let sof_offset = frame.frame;
-
-    let height_offset = sof_offset.checked_add(5)?;
-    let width_offset = sof_offset.checked_add(7)?;
-
-    let jpeg_height = u16::from_be_bytes([
-        *data.get(height_offset)?,
-        *data.get(height_offset.checked_add(1)?)?,
-    ]);
-    let jpeg_width = u16::from_be_bytes([
-        *data.get(width_offset)?,
-        *data.get(width_offset.checked_add(1)?)?,
-    ]);
-
-    if jpeg_height == 0 {
-        let mut data = Cow::Borrowed(data);
-        frame.resolve_height(&mut data, image_params.width, image_params.height)?;
-        return Some(data);
-    }
-
-    let jpeg_area = (jpeg_width as usize).checked_mul(jpeg_height as usize)?;
-    let image_area = (image_params.width as usize).checked_mul(image_params.height as usize)?;
-    let need_patch = jpeg_area > image_area;
-
-    if !need_patch {
-        return Some(Cow::Borrowed(data));
-    }
-
-    let target_w = (image_params.width as u16).to_be_bytes();
-    let target_h = (image_params.height as u16).to_be_bytes();
-
-    let mut patched = data.to_vec();
-    patched[height_offset..height_offset.checked_add(2)?].copy_from_slice(&target_h);
-    patched[width_offset..width_offset.checked_add(2)?].copy_from_slice(&target_w);
-
-    Some(Cow::Owned(patched))
 }
 
 fn jpx(data: &[u8], params: &ImageDecodeParams, stop: &Stop) -> Option<FilterResult<'static>> {

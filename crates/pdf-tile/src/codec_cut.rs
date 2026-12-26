@@ -368,19 +368,12 @@ fn jpeg_is_cut(data: &[u8], width: u32, height: u32, budget: &ImageBudget) -> bo
     // Only the end marker may be missing. With it in place, the decoder knows
     // whether it had all the data it needed.
     let mut data = Cow::Borrowed(data);
-    if headers.resolve_height(&mut data, width, height).is_none() {
+    if headers.prepare(&mut data, width, height).is_none() {
         return true;
     }
     let mut data = data.into_owned();
     if !has_end {
         data.extend_from_slice(&[0xff, 0xd9]);
-    }
-    // The interpreter corrects a frame larger than the dictionary says.
-    if let (Some(rows), Some(columns)) = (u16_at(&data, frame + 5), u16_at(&data, frame + 7)) {
-        if rows as u64 * columns as u64 > u64::from(width) * u64::from(height) {
-            data[frame + 5..frame + 7].copy_from_slice(&(height as u16).to_be_bytes());
-            data[frame + 7..frame + 9].copy_from_slice(&(width as u16).to_be_bytes());
-        }
     }
     let options = DecoderOptions::default()
         .set_max_width(usize::from(u16::MAX))
