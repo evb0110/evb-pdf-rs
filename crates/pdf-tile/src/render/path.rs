@@ -57,13 +57,15 @@ impl Renderer<'_> {
         stroke_props: &StrokeProps,
         is_text: bool,
     ) {
-        self.apply_draw_props(&props);
+        self.ctx.set_transform(props.transform);
         self.set_stroke_properties(stroke_props, is_text);
 
         let stroke = self.ctx.stroke();
         let extent = stroke.width / 2.0 * stroke.miter_limit.max(SQRT_2);
-        let bbox = path.control_box().inflate(extent, extent);
-        if self.misses_target(props.transform.transform_rect_bbox(bbox)) {
+        let bbox = props
+            .transform
+            .transform_rect_bbox(path.control_box().inflate(extent, extent));
+        if self.misses_target(bbox) {
             return;
         }
 
@@ -71,6 +73,7 @@ impl Renderer<'_> {
         if !self.charge_path(path, props.transform, Some(self.ctx.stroke())) {
             return;
         }
+        self.apply_draw_props_bounded(&props, Some(bbox));
 
         let clip_path = self.set_paint(&props.paint, || path.bounding_box(), true);
         if let Some(clip_path) = clip_path.as_ref() {
@@ -89,14 +92,15 @@ impl Renderer<'_> {
 
     pub(super) fn fill_path(&mut self, path: &BezPath, props: DrawProps<'_>, fill_rule: FillRule) {
         // EVB: skip paint setup and outline generation for off-tile fills.
-        if self.misses_target(props.transform.transform_rect_bbox(path.control_box())) {
+        let bbox = props.transform.transform_rect_bbox(path.control_box());
+        if self.misses_target(bbox) {
             return;
         }
         if !self.charge_path(path, props.transform, None) {
             return;
         }
         self.ctx.set_fill_rule(convert_fill_rule(fill_rule));
-        self.apply_draw_props(&props);
+        self.apply_draw_props_bounded(&props, Some(bbox));
 
         let clip_path = self.set_paint(&props.paint, || path.bounding_box(), false);
         if let Some(clip_path) = clip_path.as_ref() {
@@ -145,7 +149,7 @@ impl Renderer<'_> {
                     return;
                 }
                 self.ctx.set_fill_rule(convert_fill_rule(*fill_rule));
-                self.apply_draw_props(&props);
+                self.apply_draw_props_bounded(&props, Some(bbox));
 
                 let clip_path = self.set_paint(&props.paint, || *rect, false);
                 if let Some(clip_path) = clip_path.as_ref() {

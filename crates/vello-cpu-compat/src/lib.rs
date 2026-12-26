@@ -172,6 +172,7 @@ mod render;
 mod coarse;
 mod dispatch;
 mod filter;
+mod mask;
 mod record;
 #[cfg(feature = "text")]
 mod text;
@@ -189,6 +190,7 @@ pub mod region;
 #[doc(hidden)]
 pub mod span;
 
+pub use mask::PlacedMask;
 pub use render::{
     PixelFormat, RasterizerSettings, RenderContext, RenderSettings, Resources, TargetInit,
 };

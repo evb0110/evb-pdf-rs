@@ -5,17 +5,18 @@ pub(crate) mod single_threaded;
 
 use crate::RasterizerSettings;
 use crate::kurbo::{Affine, BezPath, Rect, Stroke};
+use crate::mask::PlacedMask;
 use crate::peniko::{BlendMode, Fill};
 use core::fmt::Debug;
 use vello_common::encode::EncodedPaint;
 use vello_common::filter::FilterData;
 use vello_common::geometry::RectU16;
-use vello_common::mask::Mask;
 use vello_common::paint::{ImageResolver, Paint};
 use vello_common::pixmap::PixmapMut;
 
 pub(crate) trait Dispatcher: Debug + Send {
     fn has_layers(&self) -> bool;
+    fn current_clip_bbox(&self, width: u16, height: u16) -> RectU16;
     fn fill_path(
         &mut self,
         path: &BezPath,
@@ -24,7 +25,7 @@ pub(crate) trait Dispatcher: Debug + Send {
         paint: Paint,
         blend_mode: BlendMode,
         aliasing_threshold: Option<u8>,
-        mask: Option<Mask>,
+        mask: Option<PlacedMask>,
     );
     fn stroke_path(
         &mut self,
@@ -34,7 +35,7 @@ pub(crate) trait Dispatcher: Debug + Send {
         paint: Paint,
         blend_mode: BlendMode,
         aliasing_threshold: Option<u8>,
-        mask: Option<Mask>,
+        mask: Option<PlacedMask>,
     );
     /// Fill a pixel-aligned rectangle with the current paint.
     fn fill_rect_fast(
@@ -42,7 +43,7 @@ pub(crate) trait Dispatcher: Debug + Send {
         rect: &Rect,
         paint: Paint,
         blend_mode: BlendMode,
-        mask: Option<Mask>,
+        mask: Option<PlacedMask>,
     );
     fn push_clip_path(
         &mut self,
@@ -61,7 +62,7 @@ pub(crate) trait Dispatcher: Debug + Send {
         blend_mode: BlendMode,
         opacity: f32,
         aliasing_threshold: Option<u8>,
-        mask: Option<Mask>,
+        mask: Option<PlacedMask>,
         filter_data: Option<FilterData>,
     );
     fn push_layer_with_work_bounds(
@@ -69,7 +70,7 @@ pub(crate) trait Dispatcher: Debug + Send {
         work_bounds: RectU16,
         blend_mode: BlendMode,
         opacity: f32,
-        mask: Option<Mask>,
+        mask: Option<PlacedMask>,
     );
     fn pop_layer(&mut self);
     fn reset(&mut self, width: u16, height: u16);
@@ -79,6 +80,14 @@ pub(crate) trait Dispatcher: Debug + Send {
         target: PixmapMut<'_>,
         scene_width: u16,
         scene_height: u16,
+        settings: RasterizerSettings,
+        encoded_paints: &[EncodedPaint],
+        image_resolver: &dyn ImageResolver,
+    );
+    fn rasterize_region(
+        &self,
+        target: PixmapMut<'_>,
+        origin: (u16, u16),
         settings: RasterizerSettings,
         encoded_paints: &[EncodedPaint],
         image_resolver: &dyn ImageResolver,

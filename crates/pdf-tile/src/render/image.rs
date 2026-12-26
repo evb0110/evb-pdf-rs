@@ -1053,7 +1053,8 @@ impl Renderer<'_> {
         props: ImageDrawProps<'a>,
     ) {
         let local = Rect::new(0.0, 0.0, image.width() as f64, image.height() as f64);
-        if self.misses_target(props.transform.transform_rect_bbox(local)) {
+        let bbox = props.transform.transform_rect_bbox(local);
+        if self.misses_target(bbox) {
             return;
         }
 
@@ -1070,7 +1071,7 @@ impl Renderer<'_> {
                 };
             }
         }
-        self.apply_image_props(&props);
+        self.apply_image_props_bounded(&props, Some(bbox));
         let mut transform = props.transform;
         self.ctx.set_paint_transform(Affine::IDENTITY);
         self.ctx.set_aliasing_threshold(Some(1));

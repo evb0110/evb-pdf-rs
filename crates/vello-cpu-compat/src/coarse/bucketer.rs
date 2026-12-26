@@ -6,6 +6,7 @@ use super::depth::{DepthSegment, DepthState};
 use crate::coarse::depth;
 use crate::filter::context::FilterContext;
 use crate::kurbo::{Affine, Vec2};
+use crate::mask::PlacedMask;
 use crate::peniko::{BlendMode, Extend, ImageQuality, ImageSampler};
 use crate::record::RecordedFill;
 use crate::span::{Span, TileAlignedSpan};
@@ -15,7 +16,6 @@ use alloc::vec::Vec;
 use vello_common::encode::{EncodedImage, EncodedPaint};
 use vello_common::filter::FilterLayerPlacement;
 use vello_common::geometry::RectU16;
-use vello_common::mask::Mask;
 use vello_common::paint::{ImageSource, IndexedPaint, Paint};
 use vello_common::pixmap::Pixmap;
 use vello_common::record::{LayerClip, LayerProps, Node, RecordedLayer, RecordedLayerKind};
@@ -172,6 +172,12 @@ fn debug_assert_tile_aligned(point: (u16, u16), description: &str) {
 }
 
 /// A bucketer that groups commands into strip-row-sized buckets.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LayerExtra {
+    pub(crate) work_bounds: Option<RectU16>,
+    pub(crate) mask: Option<PlacedMask>,
+}
+
 #[derive(Debug)]
 pub(crate) struct CommandBucketer {
     /// The viewport of the root/filter layer we are currently bucketing.
@@ -307,7 +313,7 @@ impl CommandBucketer {
         nodes: &[Node],
         draws: &[RecordedFill],
         layers: &[RecordedLayer],
-        layer_work_bounds: &[Option<RectU16>],
+        layer_extras: &[LayerExtra],
         strips: &[Strip],
         encoded_paints: &[EncodedPaint],
         filter_ctx: &FilterContext,
@@ -346,19 +352,23 @@ impl CommandBucketer {
             if let Some(id) = node.layer {
                 let layer = &layers[id as usize];
                 let props = &layer.props;
-                let work_bounds = layer_work_bounds.get(id as usize).copied().flatten();
+                let extra = layer_extras.get(id as usize);
+                let work_bounds = extra.and_then(|e| e.work_bounds);
+                let mask = extra
+                    .and_then(|e| e.mask.clone())
+                    .or_else(|| props.mask.clone().map(|m| PlacedMask::from_mask(m, 0)));
 
                 match &layer.kind {
                     RecordedLayerKind::Regular => {
                         // Regular layers are inlined and bucketed into the same command stream.
-                        self.push_layer_with_bounds(props, work_bounds);
+                        self.push_layer_with_bounds(props, work_bounds, mask);
                         // TODO: Avoid recursion to prevent stack overflows for deeply nested
                         // layers.
                         self.bucket_commands(
                             &layer.nodes,
                             draws,
                             layers,
-                            layer_work_bounds,
+                            layer_extras,
                             strips,
                             encoded_paints,
                             filter_ctx,
@@ -368,11 +378,11 @@ impl CommandBucketer {
                     RecordedLayerKind::Filter { placement, .. } => {
                         let needs_layer = props.blend_mode != BlendMode::default()
                             || props.opacity != 1.0
-                            || props.mask.is_some()
+                            || mask.is_some()
                             || props.clip_path.is_some();
 
                         if needs_layer {
-                            self.push_layer_with_bounds(props, work_bounds);
+                            self.push_layer_with_bounds(props, work_bounds, mask);
                         }
 
                         // Note: At this point, we've already rasterized all dependent
@@ -396,13 +406,15 @@ impl CommandBucketer {
 
     #[cfg_attr(not(test), allow(dead_code, reason = "used by unit tests"))]
     pub(crate) fn push_layer(&mut self, props: &LayerProps) {
-        self.push_layer_with_bounds(props, None);
+        let mask = props.mask.clone().map(|m| PlacedMask::from_mask(m, 0));
+        self.push_layer_with_bounds(props, None, mask);
     }
 
     pub(crate) fn push_layer_with_bounds(
         &mut self,
         props: &LayerProps,
         work_bounds: Option<RectU16>,
+        mask: Option<PlacedMask>,
     ) {
         let parent_bbox = *self.clip_bboxes.last().unwrap();
         let mut bbox = props
@@ -427,10 +439,7 @@ impl CommandBucketer {
         }
 
         self.active_layers.push(ActiveLayer {
-            // TODO: Masks are currently probably broken if they are used inside of a filter layer,
-            // since they aren't shifted and also only work if the mask has the same dimensions as
-            // our allocated filter layer.
-            mask: props.mask.clone(),
+            mask,
             blend_mode: props.blend_mode,
             opacity: props.opacity,
             clip: props.clip_path.clone(),
@@ -476,6 +485,7 @@ impl CommandBucketer {
                 mask: layer.mask.clone(),
                 draw_id,
                 thread_idx: clip.thread_idx,
+                origin: self.viewport_origin(),
             });
             self.clip_bboxes.pop();
 
@@ -540,6 +550,7 @@ impl CommandBucketer {
                 mask: layer.mask.clone(),
                 draw_id,
                 thread_idx: 0,
+                origin: self.viewport_origin(),
             });
 
             #[cfg(all(feature = "perf-counters", feature = "std"))]
@@ -802,7 +813,7 @@ impl CommandBucketer {
 /// Metadata about the currently active layer.
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveLayer {
-    pub(crate) mask: Option<Mask>,
+    pub(crate) mask: Option<PlacedMask>,
     pub(crate) blend_mode: BlendMode,
     pub(crate) opacity: f32,
     pub(crate) clip: Option<LayerClip>,

@@ -176,7 +176,7 @@ impl Renderer<'_> {
                 let id = glyph.identifier().glyph_key();
                 let (cached, transform, _) =
                     self.fill_outline(glyph, id, props.transform * transform, hint);
-                let target = Rect::new(0.0, 0.0, self.ctx.width() as f64, self.ctx.height() as f64);
+                let target = self.cull_rect();
                 if cached.path.elements().is_empty()
                     || rect_misses_target(transform, cached.cbox, target)
                 {
@@ -287,9 +287,14 @@ impl Renderer<'_> {
             .unwrap_or(Rect::ZERO)
     }
 
-    fn begin_fill_run(&mut self, props: &DrawProps<'_>, bbox: Rect) -> Option<BezPath> {
+    fn begin_fill_run(
+        &mut self,
+        props: &DrawProps<'_>,
+        bbox: Rect,
+        object_bounds: Option<Rect>,
+    ) -> Option<BezPath> {
         self.ctx.set_fill_rule(convert_fill_rule(FillRule::NonZero));
-        self.apply_draw_props(props);
+        self.apply_draw_props_bounded(props, object_bounds);
 
         let clip_path = self.set_paint(&props.paint, || bbox, false);
         if let Some(clip_path) = clip_path.as_ref() {
@@ -304,8 +309,9 @@ impl Renderer<'_> {
         props: &DrawProps<'_>,
         stroke_props: &StrokeProps,
         bbox: Rect,
+        object_bounds: Option<Rect>,
     ) -> Option<BezPath> {
-        self.apply_draw_props(props);
+        self.apply_draw_props_bounded(props, object_bounds);
         self.set_stroke_properties(stroke_props, true);
 
         let clip_path = self.set_paint(&props.paint, || bbox, true);
@@ -331,8 +337,41 @@ impl Renderer<'_> {
                 let use_cache = self.global.glyph_caching
                     && self.global.aliasing_threshold.is_none()
                     && glyph_run.writing_mode() == WritingMode::Horizontal;
-                let target = Rect::new(0.0, 0.0, self.ctx.width() as f64, self.ctx.height() as f64);
-                let clip_path = self.begin_fill_run(props, Rect::ZERO);
+                let target = self.cull_rect();
+                let object_bounds = if props.soft_mask.is_some() {
+                    let mut run_bbox: Option<Rect> = None;
+                    for glyph in glyph_run.glyphs() {
+                        let Glyph::Outline(outline) = &**glyph else {
+                            continue;
+                        };
+                        let id = glyph
+                            .outline_glyph_key()
+                            .unwrap_or_else(|| outline.identifier().glyph_key());
+                        let (cached, transform, _) = self.fill_outline(
+                            outline,
+                            id,
+                            props.transform * glyph.transform(),
+                            hint,
+                        );
+                        if cached.path.elements().is_empty()
+                            || rect_misses_target(transform, cached.cbox, target)
+                        {
+                            continue;
+                        }
+                        let gbox = transform.transform_rect_bbox(cached.cbox);
+                        run_bbox = Some(match run_bbox {
+                            Some(acc) => acc.union(gbox),
+                            None => gbox,
+                        });
+                    }
+                    let Some(run_bbox) = run_bbox else {
+                        return;
+                    };
+                    Some(run_bbox)
+                } else {
+                    None
+                };
+                let clip_path = self.begin_fill_run(props, Rect::ZERO, object_bounds);
                 if !use_cache {
                     self.ctx.set_paint(color);
                 }
@@ -415,7 +454,12 @@ impl Renderer<'_> {
             }
             Paint::Pattern(_) => {
                 let outlines = self.transformed_fill_outlines(glyph_run, props.transform);
-                let clip_path = self.begin_fill_run(props, Self::outline_bbox(&outlines));
+                let bbox = Self::outline_bbox(&outlines);
+                let object_bounds = props
+                    .soft_mask
+                    .is_some()
+                    .then(|| props.transform.transform_rect_bbox(bbox));
+                let clip_path = self.begin_fill_run(props, bbox, object_bounds);
                 for outline in &outlines {
                     if self.charge_path(outline, props.transform, None) {
                         self.ctx.fill_path(outline);
@@ -434,7 +478,39 @@ impl Renderer<'_> {
     ) {
         match &props.paint {
             Paint::Color(_) => {
-                let clip_path = self.begin_stroke_run(props, stroke_props, Rect::ZERO);
+                let object_bounds = if props.soft_mask.is_some() {
+                    self.ctx.set_transform(props.transform);
+                    self.set_stroke_properties(stroke_props, true);
+                    let stroke = self.ctx.stroke();
+                    let extent =
+                        stroke.width / 2.0 * stroke.miter_limit.max(std::f64::consts::SQRT_2);
+                    let mut run_bbox: Option<Rect> = None;
+                    for glyph in glyph_run.glyphs() {
+                        let Glyph::Outline(outline) = &**glyph else {
+                            continue;
+                        };
+                        let outline =
+                            self.cached_outline(outline, outline.identifier().glyph_key());
+                        if outline.path.elements().is_empty() {
+                            continue;
+                        }
+                        let gbox = props.transform.transform_rect_bbox(
+                            glyph
+                                .transform()
+                                .transform_rect_bbox(outline.cbox)
+                                .inflate(extent, extent),
+                        );
+                        run_bbox = Some(match run_bbox {
+                            Some(acc) => acc.union(gbox),
+                            None => gbox,
+                        });
+                    }
+                    run_bbox
+                } else {
+                    None
+                };
+                let clip_path =
+                    self.begin_stroke_run(props, stroke_props, Rect::ZERO, object_bounds);
                 for glyph in glyph_run.glyphs() {
                     let Glyph::Outline(outline) = &**glyph else {
                         continue;
@@ -450,8 +526,22 @@ impl Renderer<'_> {
             }
             Paint::Pattern(_) => {
                 let outlines = self.transformed_outlines(glyph_run);
-                let clip_path =
-                    self.begin_stroke_run(props, stroke_props, Self::outline_bbox(&outlines));
+                let bbox = Self::outline_bbox(&outlines);
+                let object_bounds = if props.soft_mask.is_some() {
+                    self.ctx.set_transform(props.transform);
+                    self.set_stroke_properties(stroke_props, true);
+                    let stroke = self.ctx.stroke();
+                    let extent =
+                        stroke.width / 2.0 * stroke.miter_limit.max(std::f64::consts::SQRT_2);
+                    Some(
+                        props
+                            .transform
+                            .transform_rect_bbox(bbox.inflate(extent, extent)),
+                    )
+                } else {
+                    None
+                };
+                let clip_path = self.begin_stroke_run(props, stroke_props, bbox, object_bounds);
                 for outline in &outlines {
                     if self.charge_path(outline, props.transform, Some(self.ctx.stroke())) {
                         self.ctx.stroke_path(outline);

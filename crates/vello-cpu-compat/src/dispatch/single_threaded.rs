@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use crate::RasterizerSettings;
-use crate::coarse::CommandBucketer;
 use crate::coarse::depth::DepthBuffer;
+use crate::coarse::{CommandBucketer, LayerExtra};
 use crate::dispatch::Dispatcher;
 use crate::filter::context::FilterContext;
 use crate::fine::{Fine, FineKernel, FineRenderParams, FineResources, rasterize_region};
 use crate::kurbo::{Affine, BezPath, Rect, Stroke};
+use crate::mask::PlacedMask;
 use crate::peniko::{BlendMode, Fill};
 use crate::record::RecordedFill;
 use crate::region::Regions;
@@ -19,7 +20,6 @@ use vello_common::encode::EncodedPaint;
 use vello_common::fearless_simd::{Level, Simd};
 use vello_common::filter::FilterData;
 use vello_common::geometry::RectU16;
-use vello_common::mask::Mask;
 use vello_common::paint::{ImageResolver, Paint, PremulColor};
 use vello_common::pixmap::{Pixmap, PixmapMut};
 use vello_common::record::{
@@ -38,8 +38,10 @@ pub(crate) struct SingleThreadedDispatcher {
     viewport: ViewportState,
     /// Recorder for root and filter-layer command streams, plus layer metadata.
     recorder: CommandRecorder<RecordedFill>,
-    /// Optional tile-aligned work bounds per recorded layer (parallel to `recorder.layers`).
-    layer_work_bounds: Vec<Option<RectU16>>,
+    /// Optional work bounds and placed masks per recorded layer (parallel to `recorder.layers`).
+    layer_extras: Vec<LayerExtra>,
+    /// Active layer work bounds stack for O(1) current clip/work-bounds queries.
+    active_work_bounds: Vec<Option<RectU16>>,
     /// Storage for generated strips and alpha coverage data.
     strip_storage: StripStorage,
     /// SIMD level for fearless SIMD dispatch.
@@ -58,7 +60,8 @@ impl SingleThreadedDispatcher {
             bucketer: RefCell::new(CommandBucketer::from_wh(width, height)),
             viewport: ViewportState::new(width, height, level),
             recorder: CommandRecorder::new(width, height),
-            layer_work_bounds: Vec::new(),
+            layer_extras: Vec::new(),
+            active_work_bounds: Vec::new(),
             strip_storage: StripStorage::new(GenerationMode::Append),
             level,
         }
@@ -100,6 +103,72 @@ impl SingleThreadedDispatcher {
         use crate::fine::U8Kernel;
         use vello_common::fearless_simd::dispatch;
         dispatch!(self.level, simd => self.rasterize_with::<_, U8Kernel>(simd, target, scene_width, scene_height, settings, encoded_paints, image_resolver));
+    }
+
+    #[cfg(feature = "f32_pipeline")]
+    fn rasterize_region_f32(
+        &self,
+        target: PixmapMut<'_>,
+        origin: (u16, u16),
+        settings: RasterizerSettings,
+        encoded_paints: &[EncodedPaint],
+        image_resolver: &dyn ImageResolver,
+    ) {
+        use crate::fine::F32Kernel;
+        use vello_common::fearless_simd::dispatch;
+        dispatch!(self.level, simd => self.rasterize_region_with::<_, F32Kernel>(simd, target, origin, settings, encoded_paints, image_resolver));
+    }
+
+    #[cfg(feature = "u8_pipeline")]
+    fn rasterize_region_u8(
+        &self,
+        target: PixmapMut<'_>,
+        origin: (u16, u16),
+        settings: RasterizerSettings,
+        encoded_paints: &[EncodedPaint],
+        image_resolver: &dyn ImageResolver,
+    ) {
+        use crate::fine::U8Kernel;
+        use vello_common::fearless_simd::dispatch;
+        dispatch!(self.level, simd => self.rasterize_region_with::<_, U8Kernel>(simd, target, origin, settings, encoded_paints, image_resolver));
+    }
+
+    fn rasterize_region_with<S: Simd, F: FineKernel<S>>(
+        &self,
+        simd: S,
+        target: PixmapMut<'_>,
+        origin: (u16, u16),
+        settings: RasterizerSettings,
+        encoded_paints: &[EncodedPaint],
+        image_resolver: &dyn ImageResolver,
+    ) {
+        let filters = self.rasterize_filter_layers::<S, F>(simd, encoded_paints, image_resolver);
+        let target_init = settings.target_init.map(PremulColor::from_alpha_color);
+        let width = target.width();
+        let height = target.height();
+        let viewport = RectU16::new(
+            origin.0,
+            origin.1,
+            origin.0.saturating_add(width),
+            origin.1.saturating_add(height),
+        );
+        let params = FineRenderParams {
+            scene_size: (width, height),
+            target_offset: (0, 0),
+        };
+
+        self.bucket_and_rasterize::<S, F>(
+            simd,
+            &self.recorder.nodes,
+            viewport,
+            &filters,
+            target,
+            params,
+            target_init,
+            self.recorder.root_is_blend_target,
+            encoded_paints,
+            image_resolver,
+        );
     }
 
     // Note: We purposefully don't add `vectorize` to each of these helpers,
@@ -154,7 +223,7 @@ impl SingleThreadedDispatcher {
             cmds,
             &self.recorder.draws,
             &self.recorder.layers,
-            &self.layer_work_bounds,
+            &self.layer_extras,
             &self.strip_storage.strips,
             encoded_paints,
             filter_ctx,
@@ -212,7 +281,7 @@ impl SingleThreadedDispatcher {
         strip_start: usize,
         paint: Paint,
         blend_mode: BlendMode,
-        mask: Option<Mask>,
+        mask: Option<PlacedMask>,
     ) {
         let strip_end = self.strip_storage.strips.len();
         let strip_range = strip_start..strip_end;
@@ -293,6 +362,17 @@ impl Dispatcher for SingleThreadedDispatcher {
         self.recorder.has_layers()
     }
 
+    fn current_clip_bbox(&self, width: u16, height: u16) -> RectU16 {
+        let mut bbox = self
+            .viewport
+            .clip()
+            .map_or(RectU16::new(0, 0, width, height), |clip| clip.path.bbox);
+        for bounds in self.active_work_bounds.iter().flatten() {
+            bbox = bbox.intersect(*bounds);
+        }
+        bbox
+    }
+
     fn fill_path(
         &mut self,
         path: &BezPath,
@@ -301,7 +381,7 @@ impl Dispatcher for SingleThreadedDispatcher {
         paint: Paint,
         blend_mode: BlendMode,
         aliasing_threshold: Option<u8>,
-        mask: Option<Mask>,
+        mask: Option<PlacedMask>,
     ) {
         let strip_start = self.strip_storage.strips.len();
         let strip_storage = &mut self.strip_storage;
@@ -327,7 +407,7 @@ impl Dispatcher for SingleThreadedDispatcher {
         paint: Paint,
         blend_mode: BlendMode,
         aliasing_threshold: Option<u8>,
-        mask: Option<Mask>,
+        mask: Option<PlacedMask>,
     ) {
         let strip_start = self.strip_storage.strips.len();
         let strip_storage = &mut self.strip_storage;
@@ -350,7 +430,7 @@ impl Dispatcher for SingleThreadedDispatcher {
         rect: &Rect,
         paint: Paint,
         blend_mode: BlendMode,
-        mask: Option<Mask>,
+        mask: Option<PlacedMask>,
     ) {
         let strip_start = self.strip_storage.strips.len();
         let strip_storage = &mut self.strip_storage;
@@ -369,7 +449,7 @@ impl Dispatcher for SingleThreadedDispatcher {
         blend_mode: BlendMode,
         opacity: f32,
         aliasing_threshold: Option<u8>,
-        mask: Option<Mask>,
+        mask: Option<PlacedMask>,
         filter_data: Option<FilterData>,
     ) {
         if let Some(filter_data) = &filter_data {
@@ -400,20 +480,25 @@ impl Dispatcher for SingleThreadedDispatcher {
                 })
         });
 
-        self.layer_work_bounds.push(None);
+        let clip_bbox = clip_path.as_ref().map(|clip| clip.bbox);
+        self.active_work_bounds.push(clip_bbox);
+        self.layer_extras.push(LayerExtra {
+            work_bounds: None,
+            mask,
+        });
         self.recorder.push_layer(
             LayerProps {
                 blend_mode,
                 opacity,
-                mask,
+                mask: None,
                 clip_path,
             },
             filter_data,
         );
         debug_assert_eq!(
-            self.layer_work_bounds.len(),
+            self.layer_extras.len(),
             self.recorder.layers.len(),
-            "layer work bounds must match recorded layers",
+            "layer extras must match recorded layers",
         );
     }
 
@@ -422,26 +507,31 @@ impl Dispatcher for SingleThreadedDispatcher {
         work_bounds: RectU16,
         blend_mode: BlendMode,
         opacity: f32,
-        mask: Option<Mask>,
+        mask: Option<PlacedMask>,
     ) {
-        self.layer_work_bounds.push(Some(work_bounds));
+        self.active_work_bounds.push(Some(work_bounds));
+        self.layer_extras.push(LayerExtra {
+            work_bounds: Some(work_bounds),
+            mask,
+        });
         self.recorder.push_layer(
             LayerProps {
                 blend_mode,
                 opacity,
-                mask,
+                mask: None,
                 clip_path: None,
             },
             None,
         );
         debug_assert_eq!(
-            self.layer_work_bounds.len(),
+            self.layer_extras.len(),
             self.recorder.layers.len(),
-            "layer work bounds must match recorded layers",
+            "layer extras must match recorded layers",
         );
     }
 
     fn pop_layer(&mut self) {
+        self.active_work_bounds.pop();
         match self.recorder.pop_layer() {
             PoppedLayer::Regular => {}
             PoppedLayer::Filter => {
@@ -453,7 +543,8 @@ impl Dispatcher for SingleThreadedDispatcher {
     fn reset(&mut self, width: u16, height: u16) {
         // Bucketer will be reset on demand, so no need to reset it here.
         self.recorder.reset(width, height);
-        self.layer_work_bounds.clear();
+        self.layer_extras.clear();
+        self.active_work_bounds.clear();
         self.strip_storage.clear();
         self.viewport.reset(width, height);
     }
@@ -536,6 +627,35 @@ impl Dispatcher for SingleThreadedDispatcher {
                 encoded_paints,
                 image_resolver,
             );
+        }
+    }
+
+    fn rasterize_region(
+        &self,
+        target: PixmapMut<'_>,
+        origin: (u16, u16),
+        settings: RasterizerSettings,
+        encoded_paints: &[EncodedPaint],
+        image_resolver: &dyn ImageResolver,
+    ) {
+        #[cfg(all(feature = "u8_pipeline", not(feature = "f32_pipeline")))]
+        {
+            self.rasterize_region_u8(target, origin, settings, encoded_paints, image_resolver);
+        }
+
+        #[cfg(all(feature = "f32_pipeline", not(feature = "u8_pipeline")))]
+        {
+            self.rasterize_region_f32(target, origin, settings, encoded_paints, image_resolver);
+        }
+
+        #[cfg(all(feature = "u8_pipeline", feature = "f32_pipeline"))]
+        match settings.render_mode {
+            crate::RenderMode::OptimizeSpeed => {
+                self.rasterize_region_u8(target, origin, settings, encoded_paints, image_resolver);
+            }
+            crate::RenderMode::OptimizeQuality => {
+                self.rasterize_region_f32(target, origin, settings, encoded_paints, image_resolver);
+            }
         }
     }
 

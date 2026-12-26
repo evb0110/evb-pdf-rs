@@ -12,6 +12,7 @@ use glifo::GlyphPrepCache;
 
 use crate::dispatch::single_threaded::SingleThreadedDispatcher;
 use crate::kurbo::{PathEl, Point};
+use crate::mask::PlacedMask;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -130,7 +131,7 @@ pub struct RenderContext {
     pub(crate) state: RenderState,
     root_transforms: RootTransforms,
     /// The current mask in place.
-    pub(crate) mask: Option<Mask>,
+    pub(crate) mask: Option<PlacedMask>,
     /// Temporary path buffer to avoid repeated allocations.
     pub(crate) temp_path: BezPath,
     /// Optional threshold for aliasing.
@@ -524,7 +525,9 @@ impl RenderContext {
         mask: Option<Mask>,
         filter: Option<Filter>,
     ) {
-        let mask = mask.filter(|m| !(m.width() != self.width || m.height() != self.height));
+        let mask = mask
+            .filter(|m| !(m.width() != self.width || m.height() != self.height))
+            .map(|m| PlacedMask::from_mask(m, 0));
 
         let blend_mode = blend_mode.unwrap_or_default();
         let opacity = opacity.unwrap_or(1.0).clamp(0.0, 1.0);
@@ -557,6 +560,33 @@ impl RenderContext {
         );
     }
 
+    /// Push a new layer with a scene-placed mask (whose origin and outside value
+    /// are specified directly on [`PlacedMask`]).
+    pub fn push_layer_with_placed_mask(
+        &mut self,
+        blend_mode: Option<BlendMode>,
+        opacity: Option<f32>,
+        mask: Option<PlacedMask>,
+    ) {
+        let blend_mode = blend_mode.unwrap_or_default();
+        let opacity = opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+        let layer_transform = self
+            .root_transforms
+            .effective_path_transform(self.transforms());
+        self.root_transforms.push_root(Affine::IDENTITY);
+
+        self.dispatcher.push_layer(
+            None,
+            self.state.fill_rule,
+            layer_transform,
+            blend_mode,
+            opacity,
+            self.aliasing_threshold,
+            mask,
+            None,
+        );
+    }
+
     /// Push a new layer whose contents and required effect lie within
     /// `work_bounds` (in device/viewport pixel coordinates).
     ///
@@ -571,7 +601,9 @@ impl RenderContext {
         opacity: Option<f32>,
         mask: Option<Mask>,
     ) {
-        let mask = mask.filter(|m| !(m.width() != self.width || m.height() != self.height));
+        let mask = mask
+            .filter(|m| !(m.width() != self.width || m.height() != self.height))
+            .map(|m| PlacedMask::from_mask(m, 0));
         let blend_mode = blend_mode.unwrap_or_default();
         let opacity = opacity.unwrap_or(1.0).clamp(0.0, 1.0);
 
@@ -780,7 +812,18 @@ impl RenderContext {
     /// See the explanation in the [masking](https://github.com/linebender/vello/blob/main/vello_cpu/examples/masking.rs)
     /// example for how this method differs from `push_mask_layer`.
     pub fn set_mask(&mut self, mask: Mask) {
+        self.mask = Some(PlacedMask::from_mask(mask, 255));
+    }
+
+    /// Set a scene-placed mask for path-painting operations.
+    pub fn set_placed_mask(&mut self, mask: PlacedMask) {
         self.mask = Some(mask);
+    }
+
+    /// Return a conservative scene-space pixel bounding box of the active clip
+    /// stack and layer work bounds.
+    pub fn current_clip_bbox(&self) -> RectU16 {
+        self.dispatcher.current_clip_bbox(self.width, self.height)
     }
 
     /// Reset the mask that is used for path-painting operations.
@@ -997,6 +1040,38 @@ impl RenderContext {
         // However, if glyph caching is enabled, this method call could now evict that were previously
         // assumed to exist in `RenderContext`, meaning that if the user rasterizes the same `RenderContext`
         // again without resetting it, some of the cached glyphs might be stale and not exist anymore.
+        resources.after_render();
+    }
+
+    /// Render a tile-aligned sub-region starting at `origin` in scene coordinates
+    /// directly into `target` (cleared to transparent).
+    ///
+    /// `origin.0` and `origin.1` must be multiples of `4` (`Tile::WIDTH`/`Tile::HEIGHT`).
+    pub fn render_region<'a>(
+        &self,
+        origin: (u16, u16),
+        target: impl Into<PixmapMut<'a>>,
+        resources: &mut Resources,
+    ) {
+        assert!(
+            !self.dispatcher.has_layers(),
+            "some layers haven't been popped yet"
+        );
+        assert!(
+            origin.0 % 4 == 0 && origin.1 % 4 == 0,
+            "render_region origin must be 4-pixel tile aligned"
+        );
+        let settings = RasterizerSettings::default();
+        resources.before_render(settings.render_mode);
+        let mut target = target.into();
+        target.set_may_have_transparency(true);
+        self.dispatcher.rasterize_region(
+            target,
+            origin,
+            settings,
+            &self.encoded_paints,
+            &resources.image_registry,
+        );
         resources.after_render();
     }
 

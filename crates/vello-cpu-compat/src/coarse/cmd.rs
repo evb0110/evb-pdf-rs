@@ -4,10 +4,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use crate::coarse::depth::BucketRange;
+use crate::mask::PlacedMask;
 use crate::peniko::BlendMode;
 use crate::span::TileAlignedSpan;
 use core::num::NonZeroU32;
-use vello_common::mask::Mask;
 use vello_common::paint::Paint;
 
 // TODO: If we wanted to, we could likely reduce the memory footprint from 16 bytes to 8 bytes
@@ -115,7 +115,7 @@ impl AlphaIdx {
 pub struct PaintFillAttrs {
     pub paint: Paint,
     pub blend_mode: BlendMode,
-    pub mask: Option<Mask>,
+    pub mask: Option<PlacedMask>,
     pub draw_id: u32,
     pub thread_idx: u8,
     /// See the comment in `CommandBucketer::bucket_commands`.
@@ -126,11 +126,13 @@ pub struct PaintFillAttrs {
 pub(crate) struct LayerFillAttrs {
     pub(crate) blend_mode: BlendMode,
     pub(crate) opacity: f32,
-    pub(crate) mask: Option<Mask>,
+    pub(crate) mask: Option<PlacedMask>,
     pub(crate) draw_id: u32,
     /// In case there is any alpha associated with the layer command, this stores
     /// the index of the thread that stores the alpha.
     pub(crate) thread_idx: u8,
+    /// Scene-space viewport origin for placed layer masks.
+    pub(crate) origin: (u16, u16),
 }
 
 #[cfg(test)]

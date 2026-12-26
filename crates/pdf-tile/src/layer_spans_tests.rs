@@ -226,14 +226,12 @@ fn k3a_synthetic_shapes_report_counters_and_fallback_reasons() {
     assert!(c_masked.pixels_composed > 0);
     assert!(c_masked.pixels_cleared > 0);
 
-    // 3. Graphics-state soft masks: 32 distinct soft masks render 32 full-target masks.
+    // 3. Graphics-state soft masks: 32 distinct soft masks render 32 bounded masks.
     let smask_pdf = synthetic_soft_mask_objects_pdf();
     let (_, c_smask, d_smask) = render_at_scale(&smask_pdf, 1, TileBackground::OpaqueWhite);
     assert_eq!(d_smask.soft_mask_renders, 32);
-    assert_eq!(
-        d_smask.soft_mask_pixels,
-        32 * (PAGE_W as u64) * (PAGE_H as u64)
-    );
+    assert!(d_smask.soft_mask_pixels > 0);
+    assert!(d_smask.soft_mask_pixels < 32 * (PAGE_W as u64) * (PAGE_H as u64) / 100);
     assert!(c_smask.pixels_painted > 0);
 
     // 4. Deep form nesting: 40 nested transparency groups + 120 small rects inside.
@@ -889,5 +887,352 @@ fn k3c_rotated_masked_picture_across_two_tile_edges_and_degenerate_transforms() 
             stitched, full,
             "stitched 2x2 tiles across seams must match single larger render bg={bg:?}"
         );
+    }
+}
+
+struct FullSoftMaskGuard(bool);
+
+impl Drop for FullSoftMaskGuard {
+    fn drop(&mut self) {
+        crate::render::force_full_soft_mask(self.0);
+    }
+}
+
+fn render_with_full_soft_mask(
+    pdf: &[u8],
+    scale: u32,
+    bg: TileBackground,
+    force_full: bool,
+) -> (
+    Vec<u8>,
+    vello_cpu::perf_counters::RenderCounters,
+    crate::render::LayerDiagnostics,
+) {
+    let prev = crate::render::force_full_soft_mask(force_full);
+    let _guard = FullSoftMaskGuard(prev);
+    render_at_scale(pdf, scale, bg)
+}
+
+fn soft_mask_bc_and_tr_outside_pdf() -> Vec<u8> {
+    // 1: Luminosity mask group with BBox [80 80 200 200] (smaller than masked object).
+    let lum_group = stream(
+        "/Type /XObject /Subtype /Form /BBox [80 80 200 200] \
+         /Group << /S /Transparency /CS /DeviceRGB /I true /K false >>",
+        b"0.9 0.2 0.1 rg 100 100 80 80 re f 0.1 0.8 0.3 rg 130 130 60 60 re f",
+    );
+    // 2: Alpha mask group with BBox [320 100 440 220] (smaller than masked object).
+    let alpha_group = stream(
+        "/Type /XObject /Subtype /Form /BBox [320 100 440 220] \
+         /Group << /S /Transparency /CS /DeviceRGB /I true /K false >>",
+        b"0.4 0.4 0.4 rg 340 120 70 70 re f",
+    );
+    // 3: Inverting transfer function f(x) = 1 - x.
+    let invert_tr =
+        b"<< /FunctionType 2 /Domain [0 1] /Range [0 1] /C0 [1] /C1 [0] /N 1 >>".to_vec();
+    // 4: Non-linear transfer function f(x) = 0.2 + 0.7 * x^2.
+    let gamma_tr =
+        b"<< /FunctionType 2 /Domain [0 1] /Range [0 1] /C0 [0.2] /C1 [0.9] /N 2 >>".to_vec();
+    let resources = "/ExtGState << \
+        /SMLumBC << /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 1 0 R /BC [0.6 0.3 0.2] >> >> \
+        /SMLumBCTR << /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 1 0 R /BC [0.6 0.3 0.2] /TR 4 0 R >> >> \
+        /SMAlphaTR << /Type /ExtGState /SMask << /Type /Mask /S /Alpha /G 2 0 R /TR 3 0 R >> >> \
+        >>";
+    // Each drawn rect extends outside the mask group BBox on all 4 sides.
+    let content = "\
+        0.95 0.92 0.88 rg 0 0 612 792 re f \
+        q /SMLumBC gs 0.1 0.3 0.9 rg 40 40 200 200 re f Q \
+        q /SMLumBCTR gs 0.8 0.2 0.6 rg 50 50 190 190 re f Q \
+        q /SMAlphaTR gs 0.2 0.7 0.4 rg 280 60 200 200 re f Q";
+    page_pdf(
+        vec![lum_group, alpha_group, invert_tr, gamma_tr],
+        resources,
+        content,
+    )
+}
+
+fn nested_soft_masks_pdf() -> Vec<u8> {
+    // 1: Inner soft mask group (alpha with inverting TR).
+    let inner_group = stream(
+        "/Type /XObject /Subtype /Form /BBox [90 90 190 190] \
+         /Group << /S /Transparency /CS /DeviceRGB /I true /K false >>",
+        b"1 1 1 rg 110 110 60 60 re f",
+    );
+    // 2: Inverting TR.
+    let invert_tr =
+        b"<< /FunctionType 2 /Domain [0 1] /Range [0 1] /C0 [1] /C1 [0] /N 1 >>".to_vec();
+    // 3: Outer soft mask group using the inner soft mask inside its drawing.
+    let outer_group = stream(
+        "/Type /XObject /Subtype /Form /BBox [40 40 300 300] \
+         /Group << /S /Transparency /CS /DeviceRGB /I true /K false >> \
+         /Resources << /ExtGState << /SMInner << /Type /ExtGState /SMask << /Type /Mask /S /Alpha /G 1 0 R /TR 2 0 R >> >> >> >>",
+        b"q /SMInner gs 0.9 0.8 0.7 rg 70 70 160 160 re f Q",
+    );
+    let resources = "/ExtGState << \
+        /SMOuter << /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 3 0 R /BC [0.2 0.4 0.6] >> >> \
+        >>";
+    let content = "\
+        0.9 0.95 0.9 rg 0 0 612 792 re f \
+        q /SMOuter gs 0.85 0.15 0.25 rg 20 20 320 320 re f Q";
+    page_pdf(
+        vec![inner_group, invert_tr, outer_group],
+        resources,
+        content,
+    )
+}
+
+fn rotated_and_fractional_clip_soft_mask_pdf() -> Vec<u8> {
+    // 1: Rotated mask group via /Matrix.
+    let rot_group = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 120 90] \
+         /Matrix [0.8660254 0.5 -0.5 0.8660254 120 80] \
+         /Group << /S /Transparency /CS /DeviceRGB /I true /K false >>",
+        b"0.85 0.55 0.25 rg 10 10 100 70 re f",
+    );
+    // 2: Page-sized luminosity mask for fractional & diagonal clip tests.
+    let page_group = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
+         /Group << /S /Transparency /CS /DeviceRGB /I true /K false >>",
+        b"0.7 0.7 0.7 rg 15 15 240 240 re f 0.5 0.9 0.4 rg 250 30 200 200 re f",
+    );
+    let resources = "/ExtGState << \
+        /SMRot << /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 1 0 R /BC [0.15 0.15 0.15] >> >> \
+        /SMClip << /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 2 0 R >> >> \
+        >>";
+    // Rotated CTM when setting SMRot, plus fractional rect clip and diagonal triangle clip.
+    let content = "\
+        0.96 0.96 0.98 rg 0 0 612 792 re f \
+        q 0.8660254 0.5 -0.5 0.8660254 40 30 cm /SMRot gs 0.2 0.4 0.85 rg 40 40 200 180 re f Q \
+        q 19.5 19.5 190.4 190.4 re W n \
+          q /SMClip gs 0.8 0.2 0.2 rg 10.3 12.7 100 90 re f Q \
+        Q \
+        q 260.3 40.7 m 420.4 55.1 l 320.7 210.9 l h W n \
+          q /SMClip gs 0.2 0.65 0.35 rg 250 35 190 190 re f Q \
+        Q";
+    page_pdf(vec![rot_group, page_group], resources, content)
+}
+
+fn empty_and_oversized_soft_mask_pdf() -> (Vec<u8>, Vec<u8>) {
+    // Empty soft mask groups: empty stream (black BC, non-black BC) + zero-area BBox (alpha + inverting TR).
+    let empty_stream_group = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
+         /Group << /S /Transparency /CS /DeviceRGB /I true /K false >>",
+        b"   \n",
+    );
+    let zero_bbox_group = stream(
+        "/Type /XObject /Subtype /Form /BBox [20 20 20 120] \
+         /Group << /S /Transparency /CS /DeviceRGB /I true /K false >>",
+        b"1 1 1 rg 0 0 100 100 re f",
+    );
+    let invert_tr =
+        b"<< /FunctionType 2 /Domain [0 1] /Range [0 1] /C0 [1] /C1 [0] /N 1 >>".to_vec();
+    let empty_resources = "/ExtGState << \
+        /SM0 << /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 1 0 R >> >> \
+        /SM1 << /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 1 0 R /BC [0.5 0.5 0.5] >> >> \
+        /SM2 << /Type /ExtGState /SMask << /Type /Mask /S /Alpha /G 2 0 R /TR 3 0 R >> >> \
+        >>";
+    let empty_content = "\
+        0.92 0.92 0.92 rg 0 0 612 792 re f \
+        q /SM0 gs 0.9 0.1 0.1 rg 20 20 100 100 re f Q \
+        q /SM1 gs 0.1 0.8 0.2 rg 150 20 100 100 re f Q \
+        q /SM2 gs 0.2 0.3 0.9 rg 280 20 100 100 re f Q";
+    let empty_pdf = page_pdf(
+        vec![empty_stream_group, zero_bbox_group, invert_tr],
+        empty_resources,
+        empty_content,
+    );
+
+    // Oversized mask group: BBox [-300 -300 1200 1400] (larger than page on all 4 sides).
+    let oversized_group_1 = stream(
+        "/Type /XObject /Subtype /Form /BBox [-300 -300 1200 1400] \
+         /Group << /S /Transparency /CS /DeviceRGB /I true /K false >>",
+        b"0.6 0.6 0.6 rg -200 -200 1000 1200 re f 0.95 0.95 0.95 rg 10 10 80 80 re f",
+    );
+    let oversized_group_2 = stream(
+        "/Type /XObject /Subtype /Form /BBox [-300 -300 1200 1400] \
+         /Group << /S /Transparency /CS /DeviceRGB /I true /K false >>",
+        b"0.4 0.7 0.5 rg -200 -200 1000 1200 re f",
+    );
+    let oversized_resources = "/ExtGState << \
+        /SMBig1 << /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 1 0 R >> >> \
+        /SMBig2 << /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 2 0 R >> >> \
+        >>";
+    let oversized_content = "\
+        0.94 0.94 0.94 rg 0 0 612 792 re f \
+        q /SMBig1 gs 0.8 0.2 0.3 rg -15 -15 60 60 re f Q \
+        q /SMBig2 gs 0.2 0.5 0.8 rg 40 40 30 30 re f Q";
+    let oversized_pdf = page_pdf(
+        vec![oversized_group_1, oversized_group_2],
+        oversized_resources,
+        oversized_content,
+    );
+
+    (empty_pdf, oversized_pdf)
+}
+
+fn reused_soft_mask_and_mixed_primitives_pdf() -> Vec<u8> {
+    // 1: Spatially varying page-sized soft mask reused across many scattered objects & clips.
+    let mut mask_stream = String::new();
+    for row in 0..8 {
+        for col in 0..6 {
+            let x = col * 100;
+            let y = row * 96;
+            let v = 0.2 + 0.7 * ((row * 6 + col) as f64 / 47.0);
+            mask_stream.push_str(&format!("{v:.3} {v:.3} {v:.3} rg {x} {y} 90 86 re f\n"));
+        }
+    }
+    let mask_group = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
+         /Group << /S /Transparency /CS /DeviceRGB /I true /K false >>",
+        mask_stream.as_bytes(),
+    );
+    // 2: Small transparency group Form XObject to exercise push_transparency_group.
+    let small_form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 36 28] \
+         /Group << /S /Transparency /I true /K false >>",
+        b"0.9 0.4 0.1 rg 0 0 36 28 re f",
+    );
+    // 3: Small raster image to exercise draw_pdf_image with soft mask.
+    let img = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 \
+         /ColorSpace /DeviceRGB",
+        &[255, 40, 40, 40, 220, 40, 40, 40, 255, 220, 220, 40],
+    );
+    // 4: Standard Type1 font to exercise draw_glyph_run with soft mask.
+    let font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec();
+    let resources = "/ExtGState << \
+        /SMShared << /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 1 0 R >> >> \
+        >> /XObject << /FSmall 2 0 R /Im 3 0 R >> /Font << /F1 4 0 R >>";
+    let mut content = String::from("0.95 0.95 0.95 rg 0 0 612 792 re f\n");
+    // Scattered rects, strokes, forms, text, and images under two different clips reusing /SMShared.
+    content.push_str("q 10 10 260 360 re W n\n");
+    for i in 0..6 {
+        let x = 20 + (i % 3) * 75;
+        let y = 20 + (i / 3) * 140;
+        content.push_str(&format!(
+            "q /SMShared gs 0.2 0.3 0.8 rg {x} {y} 30 24 re f Q\n"
+        ));
+    }
+    content.push_str("q /SMShared gs 4 w 0.8 0.1 0.5 RG 30 260 m 220 330 l S Q\n");
+    content.push_str("q /SMShared gs 1 0 0 1 180 280 cm /FSmall Do Q\n");
+    content.push_str("q /SMShared gs 0.1 0.1 0.1 rg BT /F1 18 Tf 25 220 Td (MaskText) Tj ET Q\n");
+    content.push_str("Q\n");
+    content.push_str("q 310 380 280 380 re W n\n");
+    for i in 0..6 {
+        let x = 320 + (i % 3) * 80;
+        let y = 400 + (i / 3) * 160;
+        content.push_str(&format!(
+            "q /SMShared gs 0.7 0.2 0.2 rg {x} {y} 32 26 re f Q\n"
+        ));
+    }
+    content.push_str("q /SMShared gs 40 0 0 32 460 660 cm /Im Do Q\n");
+    content.push_str("Q\n");
+    page_pdf(vec![mask_group, small_form, img, font], resources, &content)
+}
+
+#[test]
+fn k3e_bounded_soft_masks_preserve_every_byte_at_1x_2x_3x() {
+    let objects_pdf = synthetic_soft_mask_objects_pdf();
+    let bc_tr_pdf = soft_mask_bc_and_tr_outside_pdf();
+    let nested_pdf = nested_soft_masks_pdf();
+    let rot_clip_pdf = rotated_and_fractional_clip_soft_mask_pdf();
+    let (empty_pdf, oversized_pdf) = empty_and_oversized_soft_mask_pdf();
+    let reused_pdf = reused_soft_mask_and_mixed_primitives_pdf();
+
+    let cases: [(&str, &[u8]); 6] = [
+        ("soft_mask_objects", &objects_pdf),
+        ("bc_and_tr_outside", &bc_tr_pdf),
+        ("nested_soft_masks", &nested_pdf),
+        ("rotated_and_fractional_clip", &rot_clip_pdf),
+        ("empty_soft_mask_group", &empty_pdf),
+        ("oversized_soft_mask_group", &oversized_pdf),
+    ];
+
+    for (name, pdf) in cases
+        .into_iter()
+        .chain(std::iter::once(("reused_and_mixed", reused_pdf.as_slice())))
+    {
+        for scale in [1, 2, 3] {
+            for bg in [TileBackground::OpaqueWhite, TileBackground::Transparent] {
+                let (new_px, _, new_d) = render_with_full_soft_mask(pdf, scale, bg, false);
+                let (old_px, _, old_d) = render_with_full_soft_mask(pdf, scale, bg, true);
+                assert_eq!(new_px, old_px, "{name} scale={scale} bg={bg:?}");
+
+                if name == "empty_soft_mask_group" {
+                    assert_eq!(new_d.soft_mask_renders, 0, "{name} scale={scale}");
+                    assert_eq!(new_d.soft_mask_pixels, 0, "{name} scale={scale}");
+                }
+                if name == "soft_mask_objects" {
+                    assert!(
+                        new_d.soft_mask_pixels < old_d.soft_mask_pixels / 100,
+                        "{name} scale={scale} pixels {} !< {}/100",
+                        new_d.soft_mask_pixels,
+                        old_d.soft_mask_pixels
+                    );
+                }
+                if name == "oversized_soft_mask_group" {
+                    assert!(
+                        new_d.soft_mask_pixels < old_d.soft_mask_pixels / 20,
+                        "{name} scale={scale} pixels {} !< {}/20",
+                        new_d.soft_mask_pixels,
+                        old_d.soft_mask_pixels
+                    );
+                }
+                if name == "reused_and_mixed" {
+                    // Each clip-scoped SoftMask key renders at most twice (tight first
+                    // draw + clip escalation), never O(N) across the 16 masked draws.
+                    assert!(
+                        new_d.soft_mask_renders <= 4,
+                        "{name} scale={scale} renders={}",
+                        new_d.soft_mask_renders
+                    );
+                    assert!(
+                        new_d.soft_mask_pixels < old_d.soft_mask_pixels,
+                        "{name} scale={scale} pixels {} !< {}",
+                        new_d.soft_mask_pixels,
+                        old_d.soft_mask_pixels
+                    );
+                }
+            }
+        }
+    }
+
+    // Also verify a real repository page with a graphics-state Luminosity soft mask at 1x, 2x, 3x.
+    use hayro_interpret::util::TransformExt;
+    let mut root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    while !root
+        .join("tests/fixtures/pdf-raster/complex49.pdf")
+        .is_file()
+    {
+        assert!(root.pop(), "repository root not found");
+    }
+    let rel_path = "tests/fixtures/pdf-raster/complex49.pdf";
+    let bytes = std::fs::read(root.join(rel_path)).unwrap();
+    let pdf = hayro_interpret::hayro_syntax::Pdf::new(bytes.clone()).unwrap();
+    let page = &pdf.pages()[0];
+    let (pw, ph) = page.render_dimensions();
+    let base_affine = page.initial_transform(true).to_kurbo();
+    // Keep oversized MediaBox pages (2333pt square complex49) within the single-tile limit at 3x.
+    let fit = (800.0 / f64::from(pw.max(ph))).min(1.0);
+    for scale in [1u32, 2, 3] {
+        let s = fit * f64::from(scale);
+        let w = (f64::from(pw) * s).round().max(1.0) as u32;
+        let h = (f64::from(ph) * s).round().max(1.0) as u32;
+        let matrix = (kurbo::Affine::scale(s) * base_affine).as_coeffs();
+        for bg in [TileBackground::OpaqueWhite, TileBackground::Transparent] {
+            let render_fixture = |force_full: bool| {
+                let prev = crate::render::force_full_soft_mask(force_full);
+                let _guard = FullSoftMaskGuard(prev);
+                let mut slice = SinglePageSlice::open(bytes.clone()).unwrap();
+                slice
+                    .render_tile(w, h, bg, matrix)
+                    .and_then(crate::Rendered::complete)
+                    .unwrap()
+            };
+            assert_eq!(
+                render_fixture(false),
+                render_fixture(true),
+                "{rel_path} scale={scale} bg={bg:?}"
+            );
+        }
     }
 }

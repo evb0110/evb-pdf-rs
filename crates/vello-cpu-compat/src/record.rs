@@ -1,10 +1,10 @@
 // Copyright 2026 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use crate::mask::PlacedMask;
 use crate::peniko::BlendMode;
 use core::ops::Range;
 use vello_common::geometry::RectU16;
-use vello_common::mask::Mask;
 use vello_common::paint::Paint;
 use vello_common::record::Drawable;
 use vello_common::strip::Strip;
@@ -16,7 +16,7 @@ pub(crate) struct RecordedFill {
     pub(crate) strip_range: Range<usize>,
     pub(crate) paint: Paint,
     pub(crate) blend_mode: BlendMode,
-    pub(crate) mask: Option<Mask>,
+    pub(crate) mask: Option<PlacedMask>,
 }
 
 impl RecordedFill {
@@ -25,7 +25,7 @@ impl RecordedFill {
         strip_range: Range<usize>,
         paint: Paint,
         blend_mode: BlendMode,
-        mask: Option<Mask>,
+        mask: Option<PlacedMask>,
     ) -> Self {
         Self {
             thread_idx,

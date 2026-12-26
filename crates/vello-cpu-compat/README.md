@@ -19,8 +19,14 @@ Vendored from upstream `vello_cpu 0.4.0` (commit
    disallowing silent unbounded fallback for destructive layers.
 4. Removed the unused `multithreading` feature, `src/dispatch/multi_threaded*`,
    and its optional dependencies (`rayon`, `crossbeam-channel`,
-   `ordered-channel`, `thread_local`); `Dispatcher::push_layer_with_work_bounds`
-   is a required method with no silent unbounded fallback.
+   `ordered-channel`, `thread_local`); `Dispatcher` methods
+   (`push_layer_with_work_bounds`, `current_clip_bbox`, `rasterize_region`) are
+   required with no silent fallback.
+5. Scene-placed masks with explicit outside values (`PlacedMask` in
+   `src/mask.rs`, `RenderContext::set_placed_mask`,
+   `RenderContext::push_layer_with_placed_mask`), active clip/work-bounds query
+   (`RenderContext::current_clip_bbox`), and tile-aligned sub-region rendering
+   (`RenderContext::render_region`).
 
 ---
 

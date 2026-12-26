@@ -24,8 +24,9 @@ use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use vello_cpu::geometry::RectU16;
 use vello_cpu::peniko::{Compose, Fill, Mix};
-use vello_cpu::{peniko, Mask, RenderContext};
+use vello_cpu::{peniko, PlacedMask, RenderContext};
 
 mod ccitt_fast;
 mod clip;
@@ -47,6 +48,8 @@ pub(crate) use direct::{render_tile_into, TileRenderOutput};
 pub(crate) use image::{
     force_disable_work_bounds_alpha, force_unbounded_alpha, take_alpha_layer_cost,
 };
+#[cfg(test)]
+pub(crate) use mask::force_full_soft_mask;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -150,7 +153,9 @@ pub(crate) struct Renderer<'a> {
     global: &'a GlobalState,
     pub(crate) ctx: &'a mut RenderContext,
     pub(crate) inside_pattern: bool,
-    pub(crate) soft_mask_cache: FxHashMap<u128, Mask>,
+    pub(crate) soft_mask_cache: FxHashMap<u128, PlacedMask>,
+    pub(super) soft_mask_scratch: Option<mask::SoftMaskScratch>,
+    pub(super) cull_bounds: Option<RectU16>,
     pub(crate) in_type3_glyph: bool,
     // Only the top-level tile device knows all clips already pushed on ctx.
     pub(super) bounded_alpha_clip: Option<Rect>,
@@ -166,6 +171,8 @@ impl<'r> Renderer<'r> {
             ctx,
             inside_pattern: false,
             soft_mask_cache: FxHashMap::default(),
+            soft_mask_scratch: None,
+            cull_bounds: None,
             in_type3_glyph: false,
             bounded_alpha_clip: None,
             allow_work_bounded_alpha: true,
@@ -174,9 +181,15 @@ impl<'r> Renderer<'r> {
         }
     }
 
+    pub(super) fn cull_rect(&self) -> Rect {
+        self.cull_bounds.map_or_else(
+            || Rect::new(0.0, 0.0, self.ctx.width() as f64, self.ctx.height() as f64),
+            |bounds| bounds.as_rect().inflate(1.0, 1.0),
+        )
+    }
+
     fn misses_target(&self, bbox: Rect) -> bool {
-        let target = Rect::new(0.0, 0.0, self.ctx.width() as f64, self.ctx.height() as f64);
-        !bbox.overlaps(target)
+        !bbox.overlaps(self.cull_rect())
     }
 
     fn child_context(&self, width: u16, height: u16) -> RenderContext {
@@ -186,16 +199,24 @@ impl<'r> Renderer<'r> {
         ctx
     }
 
-    fn apply_draw_props(&mut self, props: &DrawProps<'_>) {
+    fn apply_draw_props_bounded(&mut self, props: &DrawProps<'_>, object_bounds: Option<Rect>) {
         self.ctx.set_transform(props.transform);
-        self.apply_soft_mask(props.soft_mask.as_ref());
+        self.apply_soft_mask(props.soft_mask.as_ref(), object_bounds);
         self.ctx
             .set_blend_mode(convert_blend_mode(props.blend_mode));
     }
 
     fn apply_image_props(&mut self, props: &ImageDrawProps<'_>) {
+        self.apply_image_props_bounded(props, None);
+    }
+
+    fn apply_image_props_bounded(
+        &mut self,
+        props: &ImageDrawProps<'_>,
+        object_bounds: Option<Rect>,
+    ) {
         self.ctx.set_transform(props.transform);
-        self.apply_soft_mask(props.soft_mask.as_ref());
+        self.apply_soft_mask(props.soft_mask.as_ref(), object_bounds);
         self.ctx
             .set_blend_mode(convert_blend_mode(props.blend_mode));
     }
@@ -223,7 +244,19 @@ impl<'a, 'r> Device<'a> for Renderer<'r> {
         _: bool,
         _: bool,
     ) {
-        Self::push_transparency_group(self, opacity, mask, blend_mode);
+        Self::push_transparency_group(self, opacity, mask, blend_mode, None);
+    }
+
+    fn push_transparency_group_with_bbox(
+        &mut self,
+        opacity: f32,
+        mask: Option<SoftMask<'a>>,
+        blend_mode: BlendMode,
+        _: bool,
+        _: bool,
+        bbox: Rect,
+    ) {
+        Self::push_transparency_group(self, opacity, mask, blend_mode, Some(bbox));
     }
 
     fn pop_clip(&mut self) {

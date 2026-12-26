@@ -1,11 +1,11 @@
 use super::xobject_oc;
 use crate::context::Context;
 use crate::device::Device;
-use crate::{ClipPath, FillRule, interpret};
+use crate::{interpret, ClipPath, FillRule};
 use hayro_syntax::content::TypedIter;
+use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::Dict;
 use hayro_syntax::object::Stream;
-use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::page::Resources;
 use kurbo::{Affine, Rect, Shape};
 use std::borrow::Cow;
@@ -83,13 +83,22 @@ impl<'a> FormXObject<'a> {
         context.pre_concat_affine(self.matrix);
         context.push_root_transform();
 
+        let form_rect = Rect::new(
+            self.bbox[0] as f64,
+            self.bbox[1] as f64,
+            self.bbox[2] as f64,
+            self.bbox[3] as f64,
+        );
+        let form_device_bbox = context.ctm().transform_rect_bbox(form_rect.abs());
+
         if self.is_transparency_group {
-            device.push_transparency_group(
+            device.push_transparency_group_with_bbox(
                 context.fill_paint().alpha,
                 std::mem::take(&mut context.compositing_mut().soft_mask),
                 std::mem::take(&mut context.compositing_mut().blend_mode),
                 self.isolated,
                 self.knockout,
+                form_device_bbox,
             );
 
             context.fill_paint_mut().alpha = 1.0;
@@ -97,14 +106,7 @@ impl<'a> FormXObject<'a> {
         }
 
         device.push_clip_path(&ClipPath {
-            path: context.ctm()
-                * Rect::new(
-                    self.bbox[0] as f64,
-                    self.bbox[1] as f64,
-                    self.bbox[2] as f64,
-                    self.bbox[3] as f64,
-                )
-                .to_path(0.1),
+            path: context.ctm() * form_rect.to_path(0.1),
             fill: FillRule::NonZero,
         });
 

@@ -21,6 +21,7 @@ pub(crate) use crate::fine::common::gradient::radial::SimdRadialKind;
 pub(crate) use crate::fine::common::gradient::sweep::SimdSweepKind;
 use crate::fine::common::image::{FilteredImagePainter, NNImagePainter, PlainNNImagePainter};
 use crate::fine::common::rounded_blurred_rect::BlurredRoundedRectFiller;
+use crate::mask::PlacedMask;
 use crate::peniko::{BlendMode, ImageQuality};
 use crate::region::Region;
 use crate::util::EncodedImageExt;
@@ -40,7 +41,6 @@ use vello_common::fearless_simd::{
 };
 use vello_common::filter_effects::Filter;
 use vello_common::kurbo::Affine;
-use vello_common::mask::Mask;
 use vello_common::paint::{ImageResolver, ImageSource, Paint, PremulColor, Tint};
 use vello_common::pixmap::Pixmap;
 use vello_common::simd::Splat4thExt;
@@ -437,7 +437,7 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
         src: impl Iterator<Item = Self::Composite>,
         blend_mode: BlendMode,
         alphas: Option<&[u8]>,
-        mask: Option<&Mask>,
+        mask: Option<&PlacedMask>,
     );
 
     /// Fill a row scratch span with a solid color, optionally modulated by per-pixel alphas.
@@ -519,7 +519,7 @@ pub(crate) fn rasterize_region<S: Simd, T: FineKernel<S>>(
     }
 
     if isolate_bg {
-        fine.layer_fill(scene_y, span, BlendMode::default(), 1.0, None, None);
+        fine.layer_fill(scene_y, (0, 0), span, BlendMode::default(), 1.0, None, None);
         fine.pop_buf();
     }
 
@@ -783,6 +783,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
 
                     fine.layer_fill(
                         row_y,
+                        attrs.origin,
                         span,
                         attrs.blend_mode,
                         attrs.opacity,
@@ -817,29 +818,88 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         );
     }
 
-    fn mask(&mut self, row_y: u16, span: TileAlignedSpan, mask: &Mask) {
+    fn mask(&mut self, row_y: u16, origin: (u16, u16), span: TileAlignedSpan, mask: &PlacedMask) {
         let x = span.pixel_x();
         let width = span.pixel_width();
+        if width == 0 {
+            return;
+        }
         let target = self.blend_buffers.last_mut().unwrap();
         let target = &mut target[Self::scratch_range(span)];
-        let y = u32::from(row_y) + u32x4::from_slice(self.simd, &[0, 1, 2, 3]);
-        let iter = (x..x.saturating_add(width)).map(|x| {
-            let x_in_range = x < mask.width();
 
-            macro_rules! sample {
-                ($idx:expr) => {
-                    if x_in_range && (y[$idx] as u16) < mask.height() {
-                        mask.sample(x, y[$idx] as u16)
-                    } else {
-                        0
-                    }
-                };
+        let (ox_u16, oy_u16) = mask.origin();
+        let mw_u16 = mask.width();
+        let mh_u16 = mask.height();
+        let outside = mask.outside_value();
+
+        let sx0 = u32::from(x) + u32::from(origin.0);
+        let sx1 = sx0 + u32::from(width);
+        let sy0 = u32::from(row_y) + u32::from(origin.1);
+        let sy1 = sy0 + 4;
+        let ox = u32::from(ox_u16);
+        let oy = u32::from(oy_u16);
+        let mx1 = ox + u32::from(mw_u16);
+        let my1 = oy + u32::from(mh_u16);
+
+        if mw_u16 == 0 || mh_u16 == 0 || sx1 <= ox || sx0 >= mx1 || sy1 <= oy || sy0 >= my1 {
+            if outside == u8::MAX {
+                return;
             }
+            let val = T::NumericVec::from_u8(self.simd, u8x16::splat(self.simd, outside));
+            T::apply_mask(self.simd, target, iter::repeat(val));
+            return;
+        }
 
-            let s1 = sample!(0);
-            let s2 = sample!(1);
-            let s3 = sample!(2);
-            let s4 = sample!(3);
+        let raw = mask.inner();
+        if sx0 >= ox
+            && sx1 <= mx1
+            && sy0 >= oy
+            && sy1 <= my1
+            && sx1 <= u32::from(u16::MAX)
+            && sy1 <= u32::from(u16::MAX)
+        {
+            let lx0 = (sx0 - ox) as u16;
+            let lx1 = (sx1 - ox) as u16;
+            let ly0 = (sy0 - oy) as u16;
+            let ly1 = ly0 + 1;
+            let ly2 = ly0 + 2;
+            let ly3 = ly0 + 3;
+            let iter = (lx0..lx1).map(|lx| {
+                let s1 = raw.sample(lx, ly0);
+                let s2 = raw.sample(lx, ly1);
+                let s3 = raw.sample(lx, ly2);
+                let s4 = raw.sample(lx, ly3);
+                let samples = u8x16::from_slice(
+                    self.simd,
+                    &[
+                        s1, s1, s1, s1, s2, s2, s2, s2, s3, s3, s3, s3, s4, s4, s4, s4,
+                    ],
+                );
+                T::NumericVec::from_u8(self.simd, samples)
+            });
+            T::apply_mask(self.simd, target, iter);
+            return;
+        }
+
+        let base_y = row_y.saturating_add(origin.1);
+        let local_y = |y: u16| y.checked_sub(oy_u16).filter(|&ly| ly < mh_u16);
+        let ly0 = local_y(base_y);
+        let ly1 = local_y(base_y.saturating_add(1));
+        let ly2 = local_y(base_y.saturating_add(2));
+        let ly3 = local_y(base_y.saturating_add(3));
+        let iter = (x..x.saturating_add(width)).map(|x| {
+            let sx = x.saturating_add(origin.0);
+            let (s1, s2, s3, s4) =
+                if let Some(lx) = sx.checked_sub(ox_u16).filter(|&lx| lx < mw_u16) {
+                    (
+                        ly0.map_or(outside, |ly| raw.sample(lx, ly)),
+                        ly1.map_or(outside, |ly| raw.sample(lx, ly)),
+                        ly2.map_or(outside, |ly| raw.sample(lx, ly)),
+                        ly3.map_or(outside, |ly| raw.sample(lx, ly)),
+                    )
+                } else {
+                    (outside, outside, outside, outside)
+                };
 
             let samples = u8x16::from_slice(
                 self.simd,
@@ -856,17 +916,18 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
     fn layer_fill(
         &mut self,
         row_y: u16,
+        origin: (u16, u16),
         span: TileAlignedSpan,
         blend_mode: BlendMode,
         opacity: f32,
-        mask: Option<&Mask>,
+        mask: Option<&PlacedMask>,
         alphas: Option<&[u8]>,
     ) {
         if opacity != 1.0 {
             self.opacity(span, opacity);
         }
         if let Some(mask) = mask {
-            self.mask(row_y, span, mask);
+            self.mask(row_y, origin, span, mask);
         }
 
         let x = span.pixel_x();
@@ -937,6 +998,8 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         }
 
         let x = span.pixel_x();
+        let sample_x = x.saturating_add(self.origin.0);
+        let sample_y = self.row_y.saturating_add(self.origin.1);
         let color = T::extract_color(color);
         let simd = self.simd;
         let color = T::Composite::from_color(simd, color);
@@ -944,8 +1007,8 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         T::blend(
             simd,
             &mut scratch[Self::scratch_range(span)],
-            x,
-            self.row_y,
+            sample_x,
+            sample_y,
             iter::repeat(color),
             attrs.blend_mode,
             alphas,
@@ -1016,8 +1079,8 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                         T::blend(
                             simd,
                             dest,
-                            x,
-                            y,
+                            sample_x,
+                            sample_y,
                             color_buf
                                 .chunks_exact(T::Composite::LENGTH)
                                 .map(|s| T::Composite::from_slice(simd, s)),

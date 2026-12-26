@@ -17,6 +17,7 @@ use crate::filter::context::ScratchBuffer;
 use crate::filter::filter_lowp;
 use crate::fine::lowp::image::{BilinearImagePainter, PlainBilinearImagePainter};
 use crate::fine::{COLOR_COMPONENTS, FineKernel, Painter, Splat4thExt, TILE_HEIGHT_COMPONENTS};
+use crate::mask::PlacedMask;
 use crate::peniko::BlendMode;
 use crate::region::Region;
 use crate::util::NormalizedMulExt;
@@ -28,7 +29,6 @@ use vello_common::encode::{EncodedGradient, EncodedImage};
 use vello_common::fearless_simd::*;
 use vello_common::filter_effects::Filter;
 use vello_common::kurbo::Affine;
-use vello_common::mask::Mask;
 use vello_common::paint::{PremulColor, Tint, TintMode};
 use vello_common::pixmap::Pixmap;
 use vello_common::tile::Tile;
@@ -233,29 +233,21 @@ impl<S: Simd> FineKernel<S> for U8Kernel {
         src: impl Iterator<Item = Self::Composite>,
         blend_mode: BlendMode,
         alphas: Option<&[u8]>,
-        mask: Option<&Mask>,
+        mask: Option<&PlacedMask>,
     ) {
         let alpha_iter = alphas.map(|a| cast_slice::<u8, [u8; 8]>(a).iter().copied());
 
         let mask_iter = mask.map(|m| {
             iter::from_fn(|| {
-                let sample = |x: u16, y: u16| {
-                    if x < m.width() && y < m.height() {
-                        m.sample(x, y)
-                    } else {
-                        255
-                    }
-                };
-
                 let samples = [
-                    sample(start_x, start_y),
-                    sample(start_x, start_y + 1),
-                    sample(start_x, start_y + 2),
-                    sample(start_x, start_y + 3),
-                    sample(start_x + 1, start_y),
-                    sample(start_x + 1, start_y + 1),
-                    sample(start_x + 1, start_y + 2),
-                    sample(start_x + 1, start_y + 3),
+                    m.sample(start_x, start_y),
+                    m.sample(start_x, start_y + 1),
+                    m.sample(start_x, start_y + 2),
+                    m.sample(start_x, start_y + 3),
+                    m.sample(start_x + 1, start_y),
+                    m.sample(start_x + 1, start_y + 1),
+                    m.sample(start_x + 1, start_y + 2),
+                    m.sample(start_x + 1, start_y + 3),
                 ];
 
                 start_x += 2;

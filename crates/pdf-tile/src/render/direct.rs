@@ -34,7 +34,7 @@ use hayro_interpret::{
 use kurbo::{Affine, BezPath, PathEl, Point, Rect};
 use rustc_hash::FxHashMap;
 use vello_cpu::peniko::{Fill, ImageQuality};
-use vello_cpu::{Mask, PixelMetadata, Pixmap, RenderContext, Resources};
+use vello_cpu::{PixelMetadata, Pixmap, PlacedMask, RenderContext, Resources};
 
 use super::glyph::outline_fill_run_misses_target;
 use super::image::{
@@ -408,7 +408,8 @@ struct ClipLevel {
 struct TileDevice<'a> {
     global: &'a GlobalState,
     ctx_slot: &'a mut Option<RenderContext>,
-    soft_mask_cache: FxHashMap<u128, Mask>,
+    soft_mask_cache: FxHashMap<u128, PlacedMask>,
+    soft_mask_scratch: Option<super::mask::SoftMaskScratch>,
     width: u16,
     height: u16,
     background: TileBackground,
@@ -489,6 +490,7 @@ impl<'a> TileDevice<'a> {
             global,
             ctx_slot,
             soft_mask_cache: FxHashMap::default(),
+            soft_mask_scratch: None,
             width,
             height,
             background,
@@ -805,7 +807,9 @@ impl<'a> TileDevice<'a> {
             renderer.alpha_fallback_reason = super::AlphaFallbackReason::FractionalClip;
         }
         std::mem::swap(&mut renderer.soft_mask_cache, &mut self.soft_mask_cache);
+        std::mem::swap(&mut renderer.soft_mask_scratch, &mut self.soft_mask_scratch);
         let result = f(&mut renderer);
+        std::mem::swap(&mut renderer.soft_mask_scratch, &mut self.soft_mask_scratch);
         std::mem::swap(&mut renderer.soft_mask_cache, &mut self.soft_mask_cache);
         result
     }
@@ -1831,6 +1835,30 @@ impl<'a> TileDevice<'a> {
             }
         }
     }
+
+    fn push_transparency_group_inner(
+        &mut self,
+        opacity: f32,
+        mask: Option<SoftMask<'_>>,
+        blend_mode: BlendMode,
+        object_bounds: Option<Rect>,
+    ) {
+        let is_noop = opacity == 1.0 && mask.is_none() && blend_mode == BlendMode::Normal;
+        if is_noop {
+            match &mut self.state {
+                DirectState::Clean { noop_groups } | DirectState::Captured { noop_groups, .. } => {
+                    *noop_groups += 1;
+                    return;
+                }
+                DirectState::Vello => {}
+            }
+        }
+        self.note_blend(blend_mode);
+        self.with_renderer(|renderer| {
+            renderer.push_transparency_group(opacity, mask, blend_mode, object_bounds);
+        });
+        self.vello_groups.push(is_noop);
+    }
 }
 
 impl<'a> Device<'a> for TileDevice<'_> {
@@ -1947,21 +1975,19 @@ impl<'a> Device<'a> for TileDevice<'_> {
         _: bool,
         _: bool,
     ) {
-        let is_noop = opacity == 1.0 && mask.is_none() && blend_mode == BlendMode::Normal;
-        if is_noop {
-            match &mut self.state {
-                DirectState::Clean { noop_groups } | DirectState::Captured { noop_groups, .. } => {
-                    *noop_groups += 1;
-                    return;
-                }
-                DirectState::Vello => {}
-            }
-        }
-        self.note_blend(blend_mode);
-        self.with_renderer(|renderer| {
-            renderer.push_transparency_group(opacity, mask, blend_mode);
-        });
-        self.vello_groups.push(is_noop);
+        self.push_transparency_group_inner(opacity, mask, blend_mode, None);
+    }
+
+    fn push_transparency_group_with_bbox(
+        &mut self,
+        opacity: f32,
+        mask: Option<SoftMask<'a>>,
+        blend_mode: BlendMode,
+        _: bool,
+        _: bool,
+        bbox: Rect,
+    ) {
+        self.push_transparency_group_inner(opacity, mask, blend_mode, Some(bbox));
     }
 
     fn pop_clip(&mut self) {

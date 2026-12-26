@@ -6,9 +6,9 @@ use crate::function::{Function, TransferFunction};
 use crate::interpret::state::State;
 use crate::util::hash128;
 use crate::{CacheKey, InterpreterSettings};
+use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::Name;
 use hayro_syntax::object::Stream;
-use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::{Dict, Object};
 use hayro_syntax::page::Resources;
 use hayro_syntax::xref::XRef;
@@ -162,5 +162,25 @@ impl<'a> SoftMask<'a> {
     /// Return the transfer function that should be used for the mask.
     pub fn transfer_function(&self) -> Option<&TransferFunction> {
         self.0.transfer_function.as_ref()
+    }
+
+    /// EVB: conservative device-space bounding box of the soft mask's group `/BBox`.
+    pub fn group_device_bbox(&self) -> kurbo::Rect {
+        let b = self.0.group.bbox;
+        let rect = kurbo::Rect::new(b[0] as f64, b[1] as f64, b[2] as f64, b[3] as f64).abs();
+        (self.0.root_transform * self.0.group.matrix).transform_rect_bbox(rect)
+    }
+
+    /// EVB: whether the soft mask group has no drawing instructions or a zero-area `/BBox`.
+    pub fn is_empty(&self) -> bool {
+        let b = self.0.group.bbox;
+        b[0] == b[2]
+            || b[1] == b[3]
+            || self
+                .0
+                .group
+                .decoded
+                .iter()
+                .all(|byte| byte.is_ascii_whitespace())
     }
 }

@@ -27,6 +27,18 @@ pub trait Device<'a> {
         isolated: bool,
         knockout: bool,
     );
+    /// Push a new transparency group whose contents are clipped to `bbox` in device space.
+    fn push_transparency_group_with_bbox(
+        &mut self,
+        opacity: f32,
+        mask: Option<SoftMask<'a>>,
+        blend_mode: BlendMode,
+        isolated: bool,
+        knockout: bool,
+        _bbox: Rect,
+    ) {
+        self.push_transparency_group(opacity, mask, blend_mode, isolated, knockout);
+    }
     /// Draw a run of positioned glyphs.
     fn draw_glyph_run(
         &mut self,
