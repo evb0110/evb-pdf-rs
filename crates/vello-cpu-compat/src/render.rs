@@ -5,8 +5,6 @@
 
 use crate::RenderMode;
 use crate::dispatch::Dispatcher;
-#[cfg(feature = "multithreading")]
-use crate::dispatch::multi_threaded::MultiThreadedDispatcher;
 #[cfg(feature = "text")]
 use crate::text::{GlyphAtlasResources, GlyphRunBuilder};
 #[cfg(feature = "text")]
@@ -152,8 +150,7 @@ pub struct RenderContext {
 pub struct RenderSettings {
     /// The SIMD level that should be used for rendering operations.
     pub level: Level,
-    /// The number of worker threads that should be used for rendering. Only has an effect
-    /// if the `multithreading` feature is active.
+    /// Retained for API compatibility; this vendored build always renders single-threaded.
     pub num_threads: u16,
 }
 
@@ -161,13 +158,6 @@ impl Default for RenderSettings {
     fn default() -> Self {
         Self {
             level: Level::try_detect().unwrap_or(Level::baseline()),
-            #[cfg(feature = "multithreading")]
-            num_threads: (std::thread::available_parallelism()
-                .unwrap()
-                .get()
-                .saturating_sub(1) as u16)
-                .min(8),
-            #[cfg(not(feature = "multithreading"))]
             num_threads: 0,
         }
     }
@@ -181,21 +171,8 @@ impl RenderContext {
 
     /// Create a new render context with specific settings.
     pub fn new_with(width: u16, height: u16, settings: RenderSettings) -> Self {
-        #[cfg(feature = "multithreading")]
-        let dispatcher: Box<dyn Dispatcher> = if settings.num_threads == 0 {
-            Box::new(SingleThreadedDispatcher::new(width, height, settings.level))
-        } else {
-            Box::new(MultiThreadedDispatcher::new(
-                width,
-                height,
-                settings.num_threads,
-                settings.level,
-            ))
-        };
-
-        #[cfg(not(feature = "multithreading"))]
         let dispatcher: Box<dyn Dispatcher> =
-            { Box::new(SingleThreadedDispatcher::new(width, height, settings.level)) };
+            Box::new(SingleThreadedDispatcher::new(width, height, settings.level));
 
         let encoded_paints = vec![];
         let temp_path = BezPath::new();
@@ -598,40 +575,65 @@ impl RenderContext {
         let blend_mode = blend_mode.unwrap_or_default();
         let opacity = opacity.unwrap_or(1.0).clamp(0.0, 1.0);
 
-        let finite = [
-            work_bounds.x0,
-            work_bounds.y0,
-            work_bounds.x1,
-            work_bounds.y1,
-        ]
-        .iter()
-        .all(|v| v.is_finite());
+        let width = work_bounds.x1 - work_bounds.x0;
+        let height = work_bounds.y1 - work_bounds.y0;
+        let valid_area = work_bounds.x0.is_finite()
+            && work_bounds.y0.is_finite()
+            && work_bounds.x1.is_finite()
+            && work_bounds.y1.is_finite()
+            && width.is_finite()
+            && height.is_finite()
+            && width > 0.0
+            && height > 0.0;
+        let root_is_identity = self.root_transforms.root_transform() == Affine::IDENTITY;
+        self.root_transforms.push_root(Affine::IDENTITY);
 
-        if !finite || self.root_transforms.root_transform() != Affine::IDENTITY {
-            self.root_transforms.push_root(Affine::IDENTITY);
-            self.dispatcher.push_layer(
-                None,
-                self.state.fill_rule,
-                Affine::IDENTITY,
-                blend_mode,
-                opacity,
-                self.aliasing_threshold,
-                mask,
-                None,
-            );
+        if !valid_area {
+            self.dispatcher
+                .push_layer_with_work_bounds(RectU16::ZERO, blend_mode, opacity, mask);
             return;
         }
 
-        self.root_transforms.push_root(Affine::IDENTITY);
+        if !root_is_identity {
+            if !blend_mode.is_destructive() {
+                self.dispatcher.push_layer(
+                    None,
+                    self.state.fill_rule,
+                    Affine::IDENTITY,
+                    blend_mode,
+                    opacity,
+                    self.aliasing_threshold,
+                    mask,
+                    None,
+                );
+            } else {
+                debug_assert!(
+                    root_is_identity,
+                    "push_layer_with_work_bounds requires identity root transform for destructive blend modes"
+                );
+                self.dispatcher.push_layer_with_work_bounds(
+                    RectU16::ZERO,
+                    blend_mode,
+                    opacity,
+                    mask,
+                );
+            }
+            return;
+        }
+
         let max_x = f64::from(self.width);
         let max_y = f64::from(self.height);
-        let x0 = work_bounds.x0.clamp(0.0, max_x).floor() as u16;
-        let y0 = work_bounds.y0.clamp(0.0, max_y).floor() as u16;
-        let x1 = work_bounds.x1.clamp(0.0, max_x).ceil() as u16;
-        let y1 = work_bounds.y1.clamp(0.0, max_y).ceil() as u16;
-        let bounds = if x0 >= x1 || y0 >= y1 {
+        let clamped_x0 = work_bounds.x0.max(0.0);
+        let clamped_y0 = work_bounds.y0.max(0.0);
+        let clamped_x1 = work_bounds.x1.min(max_x);
+        let clamped_y1 = work_bounds.y1.min(max_y);
+        let bounds = if clamped_x0 >= clamped_x1 || clamped_y0 >= clamped_y1 {
             RectU16::ZERO
         } else {
+            let x0 = clamped_x0.floor() as u16;
+            let y0 = clamped_y0.floor() as u16;
+            let x1 = clamped_x1.ceil() as u16;
+            let y1 = clamped_y1.ceil() as u16;
             RectU16::new(x0, y0, x1, y1).snap_to_tile_coordinates()
         };
 
@@ -1383,126 +1385,6 @@ mod tests {
 
         assert!(pixmap.may_have_transparency());
         assert_eq!(pixmap.sample(0, 0), clear_color.premultiply().to_rgba8());
-    }
-
-    #[cfg(feature = "multithreading")]
-    #[test]
-    fn multithreaded_crash_after_reset() {
-        use crate::{Level, RasterizerSettings, RenderMode, RenderSettings};
-
-        let mut pixmap = Pixmap::new(200, 200);
-        let settings = RenderSettings {
-            level: Level::try_detect().unwrap_or(Level::baseline()),
-            num_threads: 1,
-        };
-        let rasterizer_settings = RasterizerSettings {
-            render_mode: RenderMode::OptimizeQuality,
-            ..Default::default()
-        };
-
-        let mut resources = Resources::new();
-        let mut ctx = RenderContext::new_with(200, 200, settings);
-        ctx.reset();
-        ctx.fill_path(&Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1));
-        ctx.flush();
-        ctx.render_with(&mut pixmap, &mut resources, rasterizer_settings);
-        ctx.flush();
-        ctx.render_with(&mut pixmap, &mut resources, rasterizer_settings);
-    }
-
-    #[cfg(feature = "multithreading")]
-    #[test]
-    fn multithreaded_render_empty_frame_after_reset() {
-        use crate::RenderSettings;
-
-        let mut ctx = RenderContext::new_with(
-            100,
-            100,
-            RenderSettings {
-                num_threads: 4,
-                ..Default::default()
-            },
-        );
-        let mut resources = Resources::new();
-        let mut pixmap = Pixmap::new(100, 100);
-
-        ctx.fill_rect(&Rect::new(0.0, 0.0, 100.0, 100.0));
-        ctx.flush();
-        ctx.render(&mut pixmap, &mut resources);
-
-        ctx.reset();
-        ctx.flush();
-        ctx.render(&mut pixmap, &mut resources);
-    }
-
-    #[cfg(feature = "multithreading")]
-    #[test]
-    fn multithreaded_push_clip_path_before_draw() {
-        use crate::RenderSettings;
-
-        let mut ctx = RenderContext::new_with(
-            100,
-            100,
-            RenderSettings {
-                num_threads: 1,
-                ..Default::default()
-            },
-        );
-        let clip = Rect::new(0.0, 0.0, 50.0, 50.0).to_path(0.1);
-
-        // Just make sure we don't panic.
-        ctx.push_clip_path(&clip);
-        ctx.flush();
-        ctx.pop_clip();
-        ctx.flush();
-    }
-
-    #[cfg(feature = "multithreading")]
-    #[test]
-    fn multithreaded_reset_with_pending_tasks() {
-        use crate::RenderSettings;
-
-        let mut ctx = RenderContext::new_with(
-            100,
-            100,
-            RenderSettings {
-                num_threads: 4,
-                ..Default::default()
-            },
-        );
-
-        // Note: This test only works if we draw enough rectangles
-        // to trigger a batch send.
-        for _ in 0..300 {
-            ctx.fill_rect(&Rect::new(0.0, 0.0, 100., 100.0));
-        }
-
-        ctx.reset();
-    }
-
-    #[cfg(feature = "multithreading")]
-    #[test]
-    fn multithreaded_drop_with_pending_tasks() {
-        use crate::RenderSettings;
-
-        for _ in 0..10 {
-            let mut ctx = RenderContext::new_with(
-                100,
-                100,
-                RenderSettings {
-                    num_threads: 4,
-                    ..Default::default()
-                },
-            );
-
-            // Note: This test only works if we draw enough rectangles
-            // to trigger a batch send.
-            for _ in 0..300 {
-                ctx.fill_rect(&Rect::new(0.0, 0.0, 100., 100.0));
-            }
-
-            drop(ctx);
-        }
     }
 
     #[cfg(feature = "text")]

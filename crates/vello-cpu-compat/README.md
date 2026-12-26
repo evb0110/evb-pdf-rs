@@ -1,6 +1,7 @@
 # vello_cpu (EVB compat)
 
-Vendored from upstream `vello_cpu 0.4.0` (`Apache-2.0 OR MIT`; see
+Vendored from upstream `vello_cpu 0.4.0` (commit
+`b7e8f523b45c07a5edb806bb7241ef5afe34a882`, `Apache-2.0 OR MIT`; see
 `LICENSE-APACHE` and `LICENSE-MIT`).
 
 ## EVB local changes
@@ -13,7 +14,13 @@ Vendored from upstream `vello_cpu 0.4.0` (`Apache-2.0 OR MIT`; see
    skipping empty rows on `TargetInit::SrcOver` (`src/fine/mod.rs`).
 3. Bounds-only layer work limit (`RenderContext::push_layer_with_work_bounds` in
    `src/render.rs`, `src/dispatch/`, `src/coarse/bucketer.rs`) limiting layer
-   rows and horizontal spans without applying a second clipping coverage mask.
+   rows and horizontal spans without applying a second clipping coverage mask,
+   checking for zero/negative/non-finite area before rounding outward and
+   disallowing silent unbounded fallback for destructive layers.
+4. Removed the unused `multithreading` feature, `src/dispatch/multi_threaded*`,
+   and its optional dependencies (`rayon`, `crossbeam-channel`,
+   `ordered-channel`, `thread_local`); `Dispatcher::push_layer_with_work_bounds`
+   is a required method with no silent unbounded fallback.
 
 ---
 
@@ -134,7 +141,6 @@ more complete demonstrations of Vello CPU's API.
 - `libm`: Use floating point implementations from [libm][].
 - `png`(enabled by default): Allow loading [`Pixmap`]s from PNG images. Also
   required for rendering glyphs with an embedded PNG. Implies `std`.
-- `multithreading`: Enable multi-threaded rendering. Implies `std`.
 - `text` (enabled by default): Enables glyph rendering
   ([`glyph_run`][RenderContext::glyph_run]).
 - `u8_pipeline` (enabled by default): Enable the u8 pipeline, for speed focused

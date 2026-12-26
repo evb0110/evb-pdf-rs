@@ -514,3 +514,380 @@ fn k3d_per_level_integral_clip_avoids_stack_walks_and_preserves_bytes() {
         }
     }
 }
+
+#[test]
+fn k3_direct_renderer_layer_spans_and_empty_work_bounds() {
+    use kurbo::{Affine, Rect};
+    use vello_cpu::color::AlphaColor;
+    use vello_cpu::peniko::{BlendMode, Compose, Mix};
+    use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
+
+    const W: u16 = 37;
+    const H: u16 = 19;
+    const ALL_COMPOSE: [Compose; 14] = [
+        Compose::Clear,
+        Compose::Copy,
+        Compose::Dest,
+        Compose::SrcOver,
+        Compose::DestOver,
+        Compose::SrcIn,
+        Compose::DestIn,
+        Compose::SrcOut,
+        Compose::DestOut,
+        Compose::SrcAtop,
+        Compose::DestAtop,
+        Compose::Xor,
+        Compose::Plus,
+        Compose::PlusLighter,
+    ];
+
+    fn make_checker_pixmap(w: u16, h: u16) -> Pixmap {
+        let mut ctx = RenderContext::new(w, h);
+        ctx.set_paint(AlphaColor::from_rgba8(35, 90, 150, 210));
+        ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
+        ctx.set_paint(AlphaColor::from_rgba8(180, 60, 40, 255));
+        ctx.fill_rect(&Rect::new(4.0, 2.0, 20.0, 14.0));
+        ctx.flush();
+        let mut pixmap = Pixmap::new(w, h);
+        ctx.render(&mut pixmap, &mut Resources::new());
+        pixmap
+    }
+
+    fn record_scene(ctx: &mut RenderContext, compose: Compose, variant: u8) {
+        let (c0, c1, c2, c3) = if variant == 0 {
+            (
+                AlphaColor::from_rgba8(220, 60, 40, 200),
+                AlphaColor::from_rgba8(40, 180, 80, 190),
+                AlphaColor::from_rgba8(50, 90, 230, 180),
+                AlphaColor::from_rgba8(210, 170, 30, 220),
+            )
+        } else {
+            (
+                AlphaColor::from_rgba8(30, 190, 210, 210),
+                AlphaColor::from_rgba8(170, 50, 210, 175),
+                AlphaColor::from_rgba8(120, 210, 50, 205),
+                AlphaColor::from_rgba8(240, 110, 160, 185),
+            )
+        };
+
+        // Base backdrop inside the scene (in variant 1, leave row 1 y=4..8 empty
+        // so empty-row SrcOver skip is also exercised on the reused context).
+        ctx.set_paint(c0);
+        if variant == 0 {
+            ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(W), f64::from(H)));
+        } else {
+            ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(W), 4.0));
+            ctx.fill_rect(&Rect::new(0.0, 8.0, f64::from(W), f64::from(H)));
+        }
+
+        // Alternating narrow layers on opposite ends of consecutive 4-pixel rows,
+        // including partial last column (x=36) and partial last row (y=16..19).
+        let bands: [(f64, f64, f64, f64, AlphaColor<vello_cpu::color::Srgb>); 5] = if variant == 0 {
+            [
+                (1.0, 0.0, 5.0, 4.0, c1),
+                (31.0, 4.0, 37.0, 8.0, c2),
+                (2.0, 8.0, 6.0, 12.0, c3),
+                (29.0, 12.0, 36.0, 16.0, c1),
+                (3.0, 16.0, 11.0, 19.0, c2),
+            ]
+        } else {
+            [
+                (30.0, 0.0, 37.0, 4.0, c2),
+                (0.0, 0.0, 0.0, 0.0, c1),
+                (28.0, 8.0, 37.0, 12.0, c3),
+                (1.0, 12.0, 7.0, 16.0, c1),
+                (31.0, 16.0, 37.0, 19.0, c2),
+            ]
+        };
+
+        for (x0, y0, x1, y1, color) in bands {
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            ctx.push_layer(
+                None,
+                Some(BlendMode::new(Mix::Normal, compose)),
+                Some(0.8),
+                None,
+                None,
+            );
+            ctx.set_paint(color);
+            ctx.fill_rect(&Rect::new(x0, y0, x1, y1));
+            ctx.pop_layer();
+        }
+
+        if variant == 0 {
+            // Non-destructive parent containing an empty destructive nested child.
+            ctx.push_layer(None, None, Some(0.75), None, None);
+            ctx.set_paint(c3);
+            ctx.fill_rect(&Rect::new(10.0, 2.0, 18.0, 17.0));
+            ctx.push_layer(
+                None,
+                Some(BlendMode::new(Mix::Normal, Compose::DestIn)),
+                None,
+                None,
+                None,
+            );
+            ctx.pop_layer();
+            ctx.pop_layer();
+
+            // Work-bounded nested child alongside a valid partial-edge work bound.
+            ctx.push_layer(None, None, Some(0.9), None, None);
+            ctx.set_paint(c1);
+            ctx.fill_rect(&Rect::new(20.0, 1.0, 37.0, 19.0));
+            ctx.push_layer_with_work_bounds(
+                Rect::new(22.0, 3.0, 37.0, 19.0),
+                Some(BlendMode::new(Mix::Normal, compose)),
+                Some(0.85),
+                None,
+            );
+            ctx.set_paint(c2);
+            ctx.fill_rect(&Rect::new(24.0, 5.0, 35.0, 18.0));
+            ctx.pop_layer();
+            ctx.pop_layer();
+        } else {
+            // Work-bounded nested child on rows 2..4 only, keeping row 1 empty.
+            ctx.push_layer(None, None, Some(0.9), None, None);
+            ctx.set_paint(c1);
+            ctx.fill_rect(&Rect::new(8.0, 9.0, 25.0, 19.0));
+            ctx.push_layer_with_work_bounds(
+                Rect::new(10.0, 10.0, 23.0, 19.0),
+                Some(BlendMode::new(Mix::Normal, compose)),
+                Some(0.85),
+                None,
+            );
+            ctx.set_paint(c2);
+            ctx.fill_rect(&Rect::new(12.0, 11.0, 22.0, 18.0));
+            ctx.pop_layer();
+            ctx.pop_layer();
+        }
+    }
+
+    fn run_pass(
+        compose: Compose,
+        target_init: TargetInit,
+        prefilled: bool,
+        offset: (i32, i32),
+        legacy: bool,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let _guard =
+            LegacyLayerSpansGuard(vello_cpu::perf_counters::set_legacy_layer_spans(legacy));
+        let mut ctx = RenderContext::new(W, H);
+        let mut resources = Resources::new();
+        let settings = RasterizerSettings {
+            target_init,
+            offset,
+            ..Default::default()
+        };
+
+        // Scene 1
+        record_scene(&mut ctx, compose, 0);
+        ctx.flush();
+        let mut pix1 = if prefilled {
+            make_checker_pixmap(W, H)
+        } else {
+            Pixmap::new(W, H)
+        };
+        ctx.render_with(&mut pix1, &mut resources, settings);
+
+        // Reuse the exact same context for Scene 2 with different colors/spans.
+        ctx.reset();
+        record_scene(&mut ctx, compose, 1);
+        ctx.flush();
+        let mut pix2 = if prefilled {
+            make_checker_pixmap(W, H)
+        } else {
+            Pixmap::new(W, H)
+        };
+        ctx.render_with(&mut pix2, &mut resources, settings);
+
+        (
+            pix1.data_as_u8_slice().to_vec(),
+            pix2.data_as_u8_slice().to_vec(),
+        )
+    }
+
+    let targets = [
+        (
+            "transparent_clear",
+            TargetInit::Clear(AlphaColor::TRANSPARENT),
+            false,
+        ),
+        (
+            "opaque_clear",
+            TargetInit::Clear(AlphaColor::from_rgba8(240, 235, 220, 255)),
+            false,
+        ),
+        ("prefilled_srcover", TargetInit::SrcOver, true),
+        ("transparent_srcover", TargetInit::SrcOver, false),
+    ];
+
+    for compose in ALL_COMPOSE {
+        for &(target_name, target_init, prefilled) in &targets {
+            for offset in [(0, 0), (3, 2), (-5, -3)] {
+                let (new1, new2) = run_pass(compose, target_init, prefilled, offset, false);
+                let (old1, old2) = run_pass(compose, target_init, prefilled, offset, true);
+                assert_eq!(
+                    new1, old1,
+                    "scene1 compose={compose:?} target={target_name} offset={offset:?}"
+                );
+                assert_eq!(
+                    new2, old2,
+                    "scene2 compose={compose:?} target={target_name} offset={offset:?}"
+                );
+            }
+        }
+    }
+
+    // Empty fractional, inverted, non-finite, and off-target work bounds must never
+    // acquire a destructive area or erase any pixel of a pre-painted parent.
+    let blue = AlphaColor::from_rgba8(20, 70, 210, 255);
+    let mut base_ctx = RenderContext::new(W, H);
+    base_ctx.set_paint(blue);
+    base_ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(W), f64::from(H)));
+    base_ctx.flush();
+    let mut expected = Pixmap::new(W, H);
+    base_ctx.render(&mut expected, &mut Resources::new());
+
+    let empty_or_invalid_bounds = [
+        Rect::new(5.25, 0.0, 5.25, 8.0),
+        Rect::new(5.75, 0.0, 5.25, 8.0),
+        Rect::new(2.0, 6.5, 10.0, 6.5),
+        Rect::new(2.0, 6.75, 10.0, 6.25),
+        Rect::new(f64::NAN, 0.0, 10.0, 8.0),
+        Rect::new(0.0, f64::INFINITY, 10.0, 8.0),
+        Rect::new(-1e308, 0.0, 1e308, 8.0),
+        Rect::new(-10.0, 0.0, -0.25, 8.0),
+        Rect::new(f64::from(W) + 0.25, 0.0, f64::from(W) + 5.0, 8.0),
+    ];
+
+    for bad_rect in empty_or_invalid_bounds {
+        for compose in [
+            Compose::Clear,
+            Compose::DestIn,
+            Compose::SrcIn,
+            Compose::Copy,
+        ] {
+            let mut ctx = RenderContext::new(W, H);
+            ctx.set_transform(Affine::IDENTITY);
+            ctx.set_paint(blue);
+            ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(W), f64::from(H)));
+            ctx.push_layer_with_work_bounds(
+                bad_rect,
+                Some(BlendMode::new(Mix::Normal, compose)),
+                None,
+                None,
+            );
+            ctx.set_paint(AlphaColor::from_rgba8(255, 0, 0, 255));
+            ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(W), f64::from(H)));
+            ctx.pop_layer();
+            ctx.flush();
+
+            let mut actual = Pixmap::new(W, H);
+            ctx.render(&mut actual, &mut Resources::new());
+            assert_eq!(
+                actual.data_as_u8_slice(),
+                expected.data_as_u8_slice(),
+                "bad_rect={bad_rect:?} compose={compose:?} must not alter parent"
+            );
+        }
+    }
+}
+
+#[test]
+fn k3c_rotated_masked_picture_across_two_tile_edges_and_degenerate_transforms() {
+    let mask: Vec<u8> = (0..16).map(|i| ((i * 53 + 29) & 255) as u8).collect();
+    let img = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 \
+         /ColorSpace [/Indexed /DeviceRGB 1 <ee44221199dd>] /SMask 2 0 R",
+        &[0, 1, 1, 0],
+    );
+    let smask = stream(
+        "/Type /XObject /Subtype /Image /Width 4 /Height 4 /BitsPerComponent 8 \
+         /ColorSpace /DeviceGray /Interpolate true",
+        &mask,
+    );
+
+    // Nonzero CropBox [20 30 220 230] (200x200 pt) inside MediaBox [0 0 300 300].
+    // Rotated masked picture centered across the vertical (x=100) and horizontal (y=100)
+    // tile seams under a fractional clip, plus singular/zero-area transforms and large
+    // negative translations.
+    let content = "\
+        0.95 0.94 0.91 rg 20 30 200 200 re f \
+        q 25.3 35.7 188.4 188.4 re W n \
+          q 52 30 -24 42 104 106 cm /Im Do Q \
+          q 0 0 0 20 60 60 cm /Im Do Q \
+          q 20 0 0 0 60 60 cm /Im Do Q \
+          q 14 0 0 10 -10000 -10000 cm /Im Do Q \
+          q 14 0 0 10 -1000000000 -1000000000 cm /Im Do Q \
+        Q";
+    let objects = vec![
+        img,
+        smask,
+        stream("", content.as_bytes()),
+        b"<< /Type /Page /Parent 5 0 R /MediaBox [0 0 300 300] /CropBox [20 30 220 230] \
+           /Resources << /XObject << /Im 1 0 R >> >> /Contents 3 0 R >>"
+            .to_vec(),
+        b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Catalog /Pages 5 0 R >>".to_vec(),
+    ];
+    let pdf = build_pdf(&objects);
+
+    let full_w: u32 = 200;
+    let full_h: u32 = 200;
+    let tile_w: u32 = 100;
+    let tile_h: u32 = 100;
+    // Map CropBox [20, 220] x [30, 230] -> [0, 200] x [0, 200] with y flipped.
+    let full_matrix = [1.0, 0.0, 0.0, -1.0, -20.0, 230.0];
+
+    for bg in [TileBackground::OpaqueWhite, TileBackground::Transparent] {
+        let mut slice = SinglePageSlice::open(pdf.clone()).expect("open rotated crop pdf");
+        let full = slice
+            .render_tile(full_w, full_h, bg, full_matrix)
+            .and_then(super::Rendered::complete)
+            .expect("render full crop");
+
+        // Compare bounded vs unbounded on the full render.
+        let _ub = UnboundedAlphaGuard(crate::render::force_unbounded_alpha(true));
+        let mut ub_slice = SinglePageSlice::open(pdf.clone()).expect("open rotated crop pdf");
+        let full_ub = ub_slice
+            .render_tile(full_w, full_h, bg, full_matrix)
+            .and_then(super::Rendered::complete)
+            .expect("render full crop unbounded");
+        drop(_ub);
+        assert_eq!(full, full_ub, "full render bounded vs unbounded bg={bg:?}");
+
+        // Render four 100x100 tiles covering the 2x2 grid (the rotated masked picture crosses
+        // both the x=100 and y=100 tile seams) and stitch them into a 200x200 image.
+        let mut stitched = vec![0u8; (full_w * full_h * 4) as usize];
+        for ty in 0..2u32 {
+            for tx in 0..2u32 {
+                let ox = tx * tile_w;
+                let oy = ty * tile_h;
+                let tile_matrix = [
+                    full_matrix[0],
+                    full_matrix[1],
+                    full_matrix[2],
+                    full_matrix[3],
+                    full_matrix[4] - f64::from(ox),
+                    full_matrix[5] - f64::from(oy),
+                ];
+                let tile = slice
+                    .render_tile(tile_w, tile_h, bg, tile_matrix)
+                    .and_then(super::Rendered::complete)
+                    .expect("render quadrant tile");
+                for row in 0..tile_h {
+                    let dst_off = (((oy + row) * full_w + ox) * 4) as usize;
+                    let src_off = (row * tile_w * 4) as usize;
+                    let row_bytes = (tile_w * 4) as usize;
+                    stitched[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&tile[src_off..src_off + row_bytes]);
+                }
+            }
+        }
+        assert_eq!(
+            stitched, full,
+            "stitched 2x2 tiles across seams must match single larger render bg={bg:?}"
+        );
+    }
+}

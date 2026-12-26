@@ -1,8 +1,6 @@
 // Copyright 2025 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-#[cfg(feature = "multithreading")]
-pub(crate) mod multi_threaded;
 pub(crate) mod single_threaded;
 
 use crate::RasterizerSettings;
@@ -72,19 +70,7 @@ pub(crate) trait Dispatcher: Debug + Send {
         blend_mode: BlendMode,
         opacity: f32,
         mask: Option<Mask>,
-    ) {
-        let _ = work_bounds;
-        self.push_layer(
-            None,
-            Fill::NonZero,
-            Affine::IDENTITY,
-            blend_mode,
-            opacity,
-            None,
-            mask,
-            None,
-        );
-    }
+    );
     fn pop_layer(&mut self);
     fn reset(&mut self, width: u16, height: u16);
     fn flush(&mut self);

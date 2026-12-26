@@ -197,13 +197,6 @@ impl<'a> Regions<'a> {
     pub(crate) fn update(&mut self, func: impl FnMut(&mut Region<'_>)) {
         self.regions.iter_mut().for_each(func);
     }
-
-    #[cfg(feature = "multithreading")]
-    pub(crate) fn update_par(&mut self, func: impl Fn(&mut Region<'_>) + Send + Sync) {
-        use rayon::iter::{IntoParallelRefMutIterator, ParallelIterator};
-
-        self.regions.par_iter_mut().for_each(func);
-    }
 }
 
 #[cfg(test)]
