@@ -878,6 +878,32 @@ fn preload_inherited_page_keys<S: ByteSource + ?Sized>(
 const MAX_SCAN_STREAMS: usize = 32;
 const MAX_SCAN_BYTES: usize = 256 * 1024;
 
+/// A graphics state can select another program through a font or a soft mask.
+fn check_scan_states(
+    resources: &Dictionary,
+    mut resolve: impl FnMut(&Object) -> Option<Object>,
+) -> Option<()> {
+    if let Ok(states) = resources.get(b"ExtGState") {
+        let states = resolve(states)?;
+        let states = states.as_dict().ok()?;
+        if states.len() > 256 {
+            return None;
+        }
+        for (_, state) in states {
+            let state = resolve(state)?;
+            let state = state.as_dict().ok()?;
+            let masks = match state.get(b"SMask") {
+                Ok(mask) => !matches!(resolve(mask)?, Object::Name(name) if name == b"None"),
+                Err(_) => false,
+            };
+            if masks || state.has(b"Font") {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
 /// A book of scans may put all of its images in one inherited dictionary.
 /// Only narrow the page-local copy if every possible Do is accounted for.
 /// Declining this optimization leaves the original graph walk in charge.
@@ -931,25 +957,7 @@ fn scan_image_resources<S: ByteSource + ?Sized>(
             return None;
         }
     }
-    if let Ok(states) = resources.get(b"ExtGState") {
-        let states = resolve(states)?;
-        let states = states.as_dict().ok()?;
-        if states.len() > 256 {
-            return None;
-        }
-        for (_, state) in states {
-            let state = resolve(state)?;
-            let state = state.as_dict().ok()?;
-            // A font or a soft mask can lead to pictures of its own.
-            let masks = match state.get(b"SMask") {
-                Ok(mask) => !matches!(resolve(mask)?, Object::Name(name) if name == b"None"),
-                Err(_) => false,
-            };
-            if masks || state.has(b"Font") {
-                return None;
-            }
-        }
-    }
+    check_scan_states(&resources, &mut resolve)?;
     for key in [b"Pattern".as_slice(), b"Shading"] {
         if let Ok(value) = resources.get(key) {
             if !resolve(value)?.as_dict().ok()?.is_empty() {
@@ -1106,7 +1114,7 @@ fn painted_image_names<S: ByteSource + ?Sized>(
         .iter()
         .enumerate()
         .map(|(i, id)| (id, i + 1 == streams.len(), true));
-    // The states of the page are checked, those an appearance brings are not.
+    // The page states were checked above. Check each appearance separately.
     let appearances = appearances.iter().map(|id| (id, true, false));
     for (id, ends_stream, allow_states) in page_streams.chain(appearances) {
         let (offset, length) = *target.loader.streams.get(id)?;
@@ -1120,6 +1128,18 @@ fn painted_image_names<S: ByteSource + ?Sized>(
             .ok()?
             .dict
             .clone();
+        // A highlight can set its blend mode without drawing the inherited scan.
+        // Limit this proof to local, direct states with no further resource graph.
+        let allow_states = allow_states
+            || dict
+                .get(b"Resources")
+                .and_then(Object::as_dict)
+                .is_ok_and(|resources| {
+                    resources
+                        .iter()
+                        .all(|(key, _)| matches!(key.as_slice(), b"ExtGState" | b"ProcSet"))
+                        && check_scan_states(resources, |value| Some(value.clone())).is_some()
+                });
         if dict.has(b"F") {
             return None;
         }
