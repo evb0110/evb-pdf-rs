@@ -1235,9 +1235,8 @@ fn validate_page_contents<S: ByteSource + ?Sized>(
     if kept.len() != count {
         page_dict.set("Contents", kept);
     }
-    if count > MAX_SCAN_STREAMS {
-        streams.clear();
-    }
+    // scan_image_resources checks the stream limit. An empty list means a
+    // genuinely blank page and must never stand for an over-limit array.
     Ok(streams)
 }
 
