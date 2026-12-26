@@ -14,24 +14,15 @@ use crate::validate::too_large;
 /// of smaller pictures also assumes.
 pub(crate) fn data<'a>(stream: &Stream<'a>, layout: Layout) -> Cow<'a, [u8]> {
     let mut data = stream.raw_data();
-    let mut at = 2;
-    while let Some(&[0xff, marker, high, low]) = data.get(at..at + 4) {
-        match marker {
-            0xff => at += 1,
-            0xc0..=0xc2 => {
-                let word = |at: usize| {
-                    data.get(at..at + 2)
-                        .map(|pair| u32::from(u16::from_be_bytes([pair[0], pair[1]])))
-                };
-                if word(at + 7) == Some(layout.width)
-                    && word(at + 5).is_some_and(|rows| rows > layout.height)
-                {
-                    let rows = (layout.height as u16).to_be_bytes();
-                    data.to_mut()[at + 5..at + 7].copy_from_slice(&rows);
-                }
-                break;
-            }
-            _ => at += 2 + usize::from(u16::from_be_bytes([high, low])),
+    if let Some(frame) = hayro_interpret::jpeg::jpeg_headers(&data) {
+        let at = frame.frame;
+        let rows = u16::from_be_bytes([data[at + 5], data[at + 6]]);
+        let width = u16::from_be_bytes([data[at + 7], data[at + 8]]);
+        if rows == 0 {
+            // An unresolved frame is refused by decoder's dimension check.
+            let _ = frame.resolve_height(&mut data, layout.width, layout.height);
+        } else if u32::from(width) == layout.width && u32::from(rows) > layout.height {
+            data.to_mut()[at + 5..at + 7].copy_from_slice(&(layout.height as u16).to_be_bytes());
         }
     }
     data

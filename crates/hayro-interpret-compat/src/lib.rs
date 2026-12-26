@@ -48,6 +48,7 @@ pub mod color;
 pub mod encode;
 pub mod font;
 pub mod gradient;
+pub mod jpeg;
 pub mod pattern;
 pub mod shading;
 pub mod util;
