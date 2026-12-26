@@ -1434,10 +1434,20 @@ fn validate_stream_decompression(
                 }
                 return Ok(0);
             }
-            StreamFilter::Dct
-            | StreamFilter::Jpx
-            | StreamFilter::CcittFax
-            | StreamFilter::Crypt => {
+            StreamFilter::Dct => {
+                let (width, height) = image_dimensions(dict);
+                if is_image
+                    && hayro_interpret::jpeg::jpeg_headers(&data).is_some_and(|frame| {
+                        frame.resolve_height(&mut data, width, height).is_none()
+                    })
+                {
+                    return Err(invalid_request(
+                        "JPEG with deferred height does not match the PDF image dimensions",
+                    ));
+                }
+                return Ok(0);
+            }
+            StreamFilter::Jpx | StreamFilter::CcittFax | StreamFilter::Crypt => {
                 return Ok(0);
             }
         }

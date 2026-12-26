@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 
 use hayro_interpret::hayro_syntax::object::{Dict, Object, Stream};
+use hayro_interpret::jpeg::{jpeg_headers, JpegHeaders};
 use hayro_interpret::Stop;
 use zune_jpeg::zune_core::{bytestream::ZCursor, options::DecoderOptions};
 use zune_jpeg::JpegDecoder;
@@ -257,47 +258,6 @@ fn u32_at(data: &[u8], at: usize) -> Option<usize> {
     usize::try_from(u32::from_be_bytes(*bytes)).ok()
 }
 
-struct JpegHeaders {
-    /// The offset of the frame header.
-    frame: usize,
-    /// The offset of the first scan header.
-    scan: usize,
-    /// Markers inside the compressed data: restarts, or further scans, which
-    /// also follow a first scan without all components.
-    has_inner_markers: bool,
-}
-
-fn jpeg_headers(data: &[u8]) -> Option<JpegHeaders> {
-    let mut at = data.windows(2).position(|pair| pair == [0xff, 0xd8])? + 2;
-    let mut frame = None;
-    let mut has_inner_markers = false;
-    loop {
-        at += data.get(at..)?.iter().position(|byte| *byte == 0xff)?;
-        match data.get(at + 1)? {
-            0xff => at += 1,
-            0x00 | 0x01 | 0xd0..=0xd8 => at += 2,
-            0xd9 => return None,
-            0xda => {
-                let frame = frame?;
-                has_inner_markers |= data.get(at + 4)? < data.get(frame + 9)?;
-                return Some(JpegHeaders {
-                    frame,
-                    scan: at,
-                    has_inner_markers,
-                });
-            }
-            marker => {
-                has_inner_markers |= *marker == 0xc2;
-                has_inner_markers |= *marker == 0xdd && u16_at(data, at + 4)? > 0;
-                if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
-                    frame = Some(at);
-                }
-                at += 2 + u16_at(data, at + 2)?;
-            }
-        }
-    }
-}
-
 /// What a JPEG with an end marker lacks in front of it.
 enum JpegLoss {
     Nothing,
@@ -364,11 +324,13 @@ fn is_progressive(data: &[u8], frame: usize) -> bool {
 
 fn jpeg_is_cut(data: &[u8], width: u32, height: u32, budget: &ImageBudget) -> bool {
     // Without a scan nothing can be drawn, which the interpreter reports.
-    let Some(JpegHeaders {
-        frame,
-        scan,
-        has_inner_markers,
-    }) = jpeg_headers(data)
+    let Some(
+        headers @ JpegHeaders {
+            frame,
+            scan,
+            has_inner_markers,
+        },
+    ) = jpeg_headers(data)
     else {
         return false;
     };
@@ -405,16 +367,13 @@ fn jpeg_is_cut(data: &[u8], width: u32, height: u32, budget: &ImageBudget) -> bo
     }
     // Only the end marker may be missing. With it in place, the decoder knows
     // whether it had all the data it needed.
-    let mut data = data.to_vec();
+    let mut data = Cow::Borrowed(data);
+    if headers.prepare(&mut data, width, height).is_none() {
+        return true;
+    }
+    let mut data = data.into_owned();
     if !has_end {
         data.extend_from_slice(&[0xff, 0xd9]);
-    }
-    // The interpreter corrects a frame larger than the dictionary says.
-    if let (Some(rows), Some(columns)) = (u16_at(&data, frame + 5), u16_at(&data, frame + 7)) {
-        if rows as u64 * columns as u64 > u64::from(width) * u64::from(height) {
-            data[frame + 5..frame + 7].copy_from_slice(&(height as u16).to_be_bytes());
-            data[frame + 7..frame + 9].copy_from_slice(&(width as u16).to_be_bytes());
-        }
     }
     let options = DecoderOptions::default()
         .set_max_width(usize::from(u16::MAX))

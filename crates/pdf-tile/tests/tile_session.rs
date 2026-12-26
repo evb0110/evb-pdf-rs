@@ -2491,6 +2491,69 @@ fn direct_scan(dict: &str, data: &[u8], draw: &str) -> Vec<u8> {
 }
 
 #[test]
+fn a_jpeg_with_deferred_height_must_fit_its_image_dictionary_before_decoding() {
+    let frame = b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x00\xff\x01\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x00\xff\xd9";
+    let dict =
+        "/Width 128 /Height 128 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode";
+    for budget in [
+        ImageBudget::new(128 << 20, || false),
+        ImageBudget::for_job(),
+    ] {
+        let error =
+            SinglePageSlice::open_with_image_budget(direct_scan(dict, frame, SCAN_DRAW), budget)
+                .unwrap_err();
+        assert_eq!(error.code, NativeErrorCode::InvalidRequest);
+        assert!(error.message.contains("JPEG"));
+    }
+}
+
+#[test]
+fn a_jpeg_with_deferred_height_draws_every_row_of_a_real_picture() {
+    let original = include_bytes!("fixtures/red-blue-interleaved.jpg");
+    let frame = original
+        .windows(2)
+        .position(|pair| pair == [0xff, 0xc0])
+        .unwrap();
+    let mut deferred = original.to_vec();
+    deferred[frame + 5..frame + 7].fill(0);
+    let dict = "/Width 43 /Height 49 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode";
+    let render = |bytes: &[u8], budget| {
+        let mut page =
+            SinglePageSlice::open_with_image_budget(direct_scan(dict, bytes, SCAN_DRAW), budget)
+                .unwrap();
+        page.render_tile(
+            100,
+            100,
+            TileBackground::OpaqueWhite,
+            [1., 0., 0., -1., 0., 100.],
+        )
+        .and_then(Rendered::complete)
+        .unwrap()
+    };
+    let reference = render(original, ImageBudget::for_job());
+    assert!(pixel_at(&reference, 100, 50, 5)[0] > 200);
+    assert!(pixel_at(&reference, 100, 50, 98)[2] > 200);
+    for dnl in [true, false] {
+        let mut data = deferred.clone();
+        if dnl {
+            data.splice(data.len() - 2..data.len() - 2, [0xff, 0xdc, 0, 4, 0, 49]);
+        }
+        for budget in [
+            ImageBudget::new(128 << 20, || false),
+            ImageBudget::for_job(),
+        ] {
+            let actual = render(&data, budget);
+            assert!(actual == reference, "DNL present: {dnl}");
+        }
+    }
+    let mut inconsistent = deferred;
+    let end = inconsistent.len() - 2;
+    inconsistent.splice(end..end, [0xff, 0xdc, 0, 4, 0, 50]);
+    let error = SinglePageSlice::open(direct_scan(dict, &inconsistent, SCAN_DRAW)).unwrap_err();
+    assert_eq!(error.code, NativeErrorCode::InvalidRequest);
+}
+
+#[test]
 fn desktop_direct_scans_decode_oversized_pages_in_rows() {
     use evb_pdf_tile::ImageBudget;
     for (w, h, cs, bits, value, expected) in [
