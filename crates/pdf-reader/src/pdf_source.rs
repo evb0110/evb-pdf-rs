@@ -2917,7 +2917,13 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
     /// The offset the last `startxref` in the file's tail names.
     fn terminal_start(&self) -> Result<u64> {
         const MAX_TAIL_BYTES: usize = 1024 * 1024;
-        for window in [TAIL_BYTES, MAX_TAIL_BYTES] {
+        // A normal report needs only the terminal revision. Widen the
+        // search for trailing data without reading a whole short PDF first.
+        for window in [
+            QPDF_STARTXREF_SEARCH_BYTES as usize,
+            TAIL_BYTES,
+            MAX_TAIL_BYTES,
+        ] {
             let tail_start = self.len.saturating_sub(window as u64);
             let tail = Self::read(self.bytes, self.len, tail_start, window)?;
             if let Some(offset) = qpdf_terminal_xref(&tail, 0, 0) {
