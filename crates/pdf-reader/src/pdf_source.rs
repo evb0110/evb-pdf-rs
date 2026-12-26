@@ -215,8 +215,9 @@ enum OpenMode {
     /// guard so append admission and page-tree repair can inspect damaged trees
     /// (including L-26 sole invalid kids).
     AppendBaseRaw,
-    /// Read-only structural inspection retaining only the page tree. May recover
-    /// stream lengths since this open cannot be used to append.
+    /// Read-only structural inspection retaining only the page tree while
+    /// checking every reachable object under append stream rules so damaged
+    /// stream boundaries route to repair instead of failing after admission.
     AppendAdmission,
 }
 
@@ -691,7 +692,10 @@ impl<S: ByteSource> SourcePdf<S> {
         SOURCE_PDF_OPEN_COUNT.with(|count| count.set(count.get().saturating_add(1)));
         let mut reader = Reader::new(&bytes, len)?;
         reader.strict = matches!(mode, OpenMode::StrictVerify);
-        reader.append = matches!(mode, OpenMode::AppendBase | OpenMode::AppendBaseRaw);
+        reader.append = matches!(
+            mode,
+            OpenMode::AppendBase | OpenMode::AppendBaseRaw | OpenMode::AppendAdmission
+        );
         reader.conformance = matches!(mode, OpenMode::Conformance);
         reader.track_reals = !matches!(
             mode,
@@ -743,9 +747,11 @@ impl<S: ByteSource> SourcePdf<S> {
         let mut target = TargetedLoader::new(&reader, &index);
         if matches!(mode, OpenMode::AppendAdmission) {
             // Loading the tree first keeps its indirect Kids arrays and even
-            // malformed nodes available to the repair planner. Resources and
-            // other non-tree objects only need to live for one iteration.
-            target.load_page_tree_all(false)?;
+            // malformed nodes available to the repair planner. `walk_reachable`
+            // below checks every reachable stream (including page contents,
+            // resources, and appearances) under append rules without retaining
+            // non-tree objects.
+            target.load_page_tree_inner(false, false)?;
             target.walk_reachable(&[], false)?;
             return Ok(Self::from_targeted_parts(target.into_parts(), bytes, len));
         }
@@ -1380,8 +1386,8 @@ pub fn verify_written<'a, S: ByteSource + 'a, O: ByteSource>(
             return Err(corrupt("The written PDF has a compressed object"));
         };
         let id = (number, generation);
-        let (_, object, data, _) = reader.indirect_object(offset, Some(id))?;
-        if let (Object::Dictionary(dictionary), Some(data)) = (&object, data) {
+        let indirect = reader.indirect_object(offset, Some(id))?;
+        if let (Object::Dictionary(dictionary), Some(data)) = (&indirect.object, indirect.data) {
             let start = reader.base + data;
             let declared = dictionary
                 .get(b"Length")
@@ -1415,7 +1421,7 @@ pub fn verify_written<'a, S: ByteSource + 'a, O: ByteSource>(
                 }
             }
         }
-        written.objects.insert(id, object);
+        written.objects.insert(id, indirect.object);
     }
     if let Some(id) = document
         .objects
@@ -1791,16 +1797,24 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
 
     /// Loads catalog + every `/Pages` and `/Page` node in the page tree, and
     /// optionally their inherited geometry keys. Append bases also check
-    /// page stream boundaries without retaining the streams. Never follows
-    /// `/Resources`, `/Annots`, `/StructTreeRoot`, or `/Outlines`.
+    /// painting stream boundaries without retaining the streams or following
+    /// unrelated document trees (`/StructTreeRoot`, `/Outlines`).
     pub fn load_page_tree_all(&mut self, with_geometry: bool) -> Result<()> {
+        self.load_page_tree_inner(with_geometry, self.loader.reader.append)
+    }
+
+    fn load_page_tree_inner(
+        &mut self,
+        with_geometry: bool,
+        check_painting_streams: bool,
+    ) -> Result<()> {
         let keys: &[&[u8]] = if with_geometry {
             PAGE_GEOMETRY_KEYS
         } else {
             &[b"Pages", b"Kids", b"Count", b"Type"]
         };
         let mut pending = Vec::new();
-        let mut contents = Vec::new();
+        let mut paint_work = Vec::new();
         if let Ok(root) = self.document.trailer.get(b"Root") {
             collect_object_references(root, &mut pending);
         }
@@ -1813,9 +1827,17 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
             if let Some(object) = self.document.objects.get(&id) {
                 match object {
                     Object::Dictionary(node) => {
-                        if self.loader.reader.append {
-                            if let Ok(value) = node.get(b"Contents") {
-                                collect_object_references(value, &mut contents);
+                        if check_painting_streams
+                            && node.get(b"Type").and_then(Object::as_name).ok() != Some(b"Catalog")
+                        {
+                            for (key, role) in [
+                                (b"Contents".as_slice(), PaintRole::Contents),
+                                (b"Resources".as_slice(), PaintRole::Resources),
+                                (b"Annots".as_slice(), PaintRole::Annots),
+                            ] {
+                                if let Ok(value) = node.get(key) {
+                                    paint_work.push((role, value.clone()));
+                                }
                             }
                         }
                         for &key in keys {
@@ -1831,15 +1853,237 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                 }
             }
         }
-        // A stream on *any* page can extend over the new revision. Follow
-        // aliases and arrays once, dropping each header after its check.
-        let mut checked = HashSet::new();
-        while let Some(id) = contents.pop() {
-            if checked.insert(id) {
-                let header = self.loader.unretained(id, true)?;
-                if matches!(header, Object::Array(_) | Object::Reference(_)) {
-                    collect_object_references(&header, &mut contents);
+        if check_painting_streams && !paint_work.is_empty() {
+            self.check_append_painting_streams(paint_work)?;
+        }
+        Ok(())
+    }
+
+    /// Checks every stream that can paint a page (contents, XObjects, patterns,
+    /// shadings, soft masks, Type 3 glyphs, embedded fonts, ICC profiles, and
+    /// annotation appearances) under append stream rules without retaining them.
+    fn check_append_painting_streams(&mut self, mut work: Vec<(PaintRole, Object)>) -> Result<()> {
+        let mut seen: HashSet<(u8, ObjectId)> = HashSet::new();
+        while let Some((role, value)) = work.pop() {
+            let object = match value {
+                Object::Reference(id) => {
+                    if !seen.insert((role as u8, id)) {
+                        continue;
+                    }
+                    if seen.len() > MAX_PDF_OBJECTS {
+                        return Err(object_ceiling_error());
+                    }
+                    if let Some(existing) = self.document.objects.get(&id) {
+                        existing.clone()
+                    } else {
+                        self.loader.unretained(id, true)?
+                    }
                 }
+                direct => direct,
+            };
+            if let Object::Reference(id) = object {
+                work.push((role, Object::Reference(id)));
+                continue;
+            }
+            match role {
+                PaintRole::Contents => {
+                    if let Object::Array(items) = object {
+                        for item in items {
+                            work.push((PaintRole::Contents, item));
+                        }
+                    }
+                }
+                PaintRole::Resources => {
+                    if let Object::Dictionary(dict) = object {
+                        for key in [b"XObject".as_slice(), b"Pattern", b"Shading"] {
+                            if let Ok(entry) = dict.get(key) {
+                                work.push((PaintRole::StreamMap, entry.clone()));
+                            }
+                        }
+                        if let Ok(entry) = dict.get(b"ExtGState") {
+                            work.push((PaintRole::ExtGStateDict, entry.clone()));
+                        }
+                        if let Ok(entry) = dict.get(b"Font") {
+                            work.push((PaintRole::FontDict, entry.clone()));
+                        }
+                        if let Ok(entry) = dict.get(b"ColorSpace") {
+                            work.push((PaintRole::ColorSpaceDict, entry.clone()));
+                        }
+                    }
+                }
+                PaintRole::StreamMap => {
+                    if let Object::Dictionary(dict) = object {
+                        for (_, entry) in dict.iter() {
+                            work.push((PaintRole::PaintingStream, entry.clone()));
+                        }
+                    }
+                }
+                PaintRole::PaintingStream => match object {
+                    Object::Stream(stream) => {
+                        if let Ok(resources) = stream.dict.get(b"Resources") {
+                            work.push((PaintRole::Resources, resources.clone()));
+                        }
+                        for key in [b"SMask".as_slice(), b"Mask"] {
+                            if let Ok(mask) = stream.dict.get(key) {
+                                work.push((PaintRole::PaintingStream, mask.clone()));
+                            }
+                        }
+                        if let Ok(cs) = stream.dict.get(b"ColorSpace") {
+                            work.push((PaintRole::ColorSpace, cs.clone()));
+                        }
+                    }
+                    Object::Dictionary(dict) => {
+                        if let Ok(shading) = dict.get(b"Shading") {
+                            work.push((PaintRole::PaintingStream, shading.clone()));
+                        }
+                        if let Ok(cs) = dict.get(b"ColorSpace") {
+                            work.push((PaintRole::ColorSpace, cs.clone()));
+                        }
+                    }
+                    _ => {}
+                },
+                PaintRole::ExtGStateDict => {
+                    if let Object::Dictionary(dict) = object {
+                        for (_, entry) in dict.iter() {
+                            work.push((PaintRole::ExtGState, entry.clone()));
+                        }
+                    }
+                }
+                PaintRole::ExtGState => {
+                    if let Object::Dictionary(dict) = object {
+                        if let Ok(smask) = dict.get(b"SMask") {
+                            work.push((PaintRole::SoftMask, smask.clone()));
+                        }
+                    }
+                }
+                PaintRole::SoftMask => {
+                    if let Object::Dictionary(dict) = object {
+                        if let Ok(group) = dict.get(b"G") {
+                            work.push((PaintRole::PaintingStream, group.clone()));
+                        }
+                    }
+                }
+                PaintRole::FontDict => {
+                    if let Object::Dictionary(dict) = object {
+                        for (_, entry) in dict.iter() {
+                            work.push((PaintRole::Font, entry.clone()));
+                        }
+                    }
+                }
+                PaintRole::Font => {
+                    if let Object::Dictionary(dict) = object {
+                        if let Ok(char_procs) = dict.get(b"CharProcs") {
+                            work.push((PaintRole::StreamMap, char_procs.clone()));
+                        }
+                        if let Ok(resources) = dict.get(b"Resources") {
+                            work.push((PaintRole::Resources, resources.clone()));
+                        }
+                        if let Ok(descendants) = dict.get(b"DescendantFonts") {
+                            work.push((PaintRole::FontList, descendants.clone()));
+                        }
+                        if let Ok(descriptor) = dict.get(b"FontDescriptor") {
+                            work.push((PaintRole::FontDescriptor, descriptor.clone()));
+                        }
+                        if let Ok(to_unicode) = dict.get(b"ToUnicode") {
+                            work.push((PaintRole::PaintingStream, to_unicode.clone()));
+                        }
+                    }
+                }
+                PaintRole::FontList => {
+                    if let Object::Array(items) = object {
+                        for item in items {
+                            work.push((PaintRole::Font, item));
+                        }
+                    }
+                }
+                PaintRole::FontDescriptor => {
+                    if let Object::Dictionary(dict) = object {
+                        for key in [b"FontFile".as_slice(), b"FontFile2", b"FontFile3"] {
+                            if let Ok(file) = dict.get(key) {
+                                work.push((PaintRole::PaintingStream, file.clone()));
+                            }
+                        }
+                    }
+                }
+                PaintRole::ColorSpaceDict => {
+                    if let Object::Dictionary(dict) = object {
+                        for (_, entry) in dict.iter() {
+                            work.push((PaintRole::ColorSpace, entry.clone()));
+                        }
+                    }
+                }
+                PaintRole::ColorSpace => {
+                    if let Object::Array(items) = object {
+                        let kind = items.first().and_then(|item| item.as_name().ok());
+                        match kind {
+                            Some(b"ICCBased") => {
+                                if let Some(profile) = items.get(1) {
+                                    work.push((PaintRole::PaintingStream, profile.clone()));
+                                }
+                            }
+                            Some(b"Indexed") => {
+                                if let Some(base) = items.get(1) {
+                                    work.push((PaintRole::ColorSpace, base.clone()));
+                                }
+                                if let Some(lookup) = items.get(3) {
+                                    work.push((PaintRole::PaintingStream, lookup.clone()));
+                                }
+                            }
+                            Some(b"Separation" | b"DeviceN") => {
+                                if let Some(alt) = items.get(2) {
+                                    work.push((PaintRole::ColorSpace, alt.clone()));
+                                }
+                            }
+                            Some(b"Pattern") => {
+                                if let Some(underlying) = items.get(1) {
+                                    work.push((PaintRole::ColorSpace, underlying.clone()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                PaintRole::Annots => {
+                    if let Object::Array(items) = object {
+                        for item in items {
+                            work.push((PaintRole::Annot, item));
+                        }
+                    }
+                }
+                PaintRole::Annot => {
+                    if let Object::Dictionary(dict) = object {
+                        if let Ok(ap) = dict.get(b"AP") {
+                            work.push((PaintRole::AppearanceDict, ap.clone()));
+                        }
+                    }
+                }
+                PaintRole::AppearanceDict => {
+                    if let Object::Dictionary(dict) = object {
+                        for key in [b"N".as_slice(), b"R", b"D"] {
+                            if let Ok(entry) = dict.get(key) {
+                                work.push((PaintRole::AppearanceEntry, entry.clone()));
+                            }
+                        }
+                    }
+                }
+                PaintRole::AppearanceEntry => match object {
+                    Object::Stream(stream) => {
+                        if let Ok(resources) = stream.dict.get(b"Resources") {
+                            work.push((PaintRole::Resources, resources.clone()));
+                        }
+                        for key in [b"SMask".as_slice(), b"Mask"] {
+                            if let Ok(mask) = stream.dict.get(key) {
+                                work.push((PaintRole::PaintingStream, mask.clone()));
+                            }
+                        }
+                    }
+                    Object::Dictionary(states) => {
+                        for (_, entry) in states.iter() {
+                            work.push((PaintRole::PaintingStream, entry.clone()));
+                        }
+                    }
+                    _ => {}
+                },
             }
         }
         Ok(())
@@ -2876,6 +3120,7 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
             match parse(&mut Cursor {
                 bytes: &cached,
                 strict: self.strict,
+                append: self.append,
                 track_reals: self.track_reals,
                 ..Cursor::default()
             }) {
@@ -2894,6 +3139,7 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
             match parse(&mut Cursor {
                 bytes: &bytes,
                 strict: self.strict,
+                append: self.append,
                 track_reals: self.track_reals,
                 ..Cursor::default()
             }) {
@@ -3148,8 +3394,9 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
         if let Some((entries, trailer)) = classic {
             return Ok((entries, trailer, XrefType::CrossReferenceTable));
         }
-        let (_, dictionary, data, _) = self.indirect_object(offset, None)?;
-        let dictionary = dictionary
+        let indirect = self.indirect_object(offset, None)?;
+        let dictionary = indirect
+            .object
             .as_dict()
             .map_err(|_| corrupt("Invalid xref stream"))?;
         if dictionary.get(b"Type").and_then(Object::as_name).ok() != Some(b"XRef") {
@@ -3161,8 +3408,23 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
             Ok(Object::Integer(length)) => u64::try_from(*length).ok(),
             _ => None,
         };
+        if self.append {
+            for extra in &indirect.extra_lengths {
+                let extra_len = match extra {
+                    Object::Integer(length) => u64::try_from(*length).ok(),
+                    _ => None,
+                };
+                if extra_len.is_none() || extra_len != length {
+                    return Err(corrupt(
+                        "PDF stream has contradicting duplicate /Length entries",
+                    ));
+                }
+            }
+        }
         let (data_start, data_len) = self.stream_extent(
-            data.ok_or_else(|| corrupt("Xref stream has no data"))?,
+            indirect
+                .data
+                .ok_or_else(|| corrupt("Xref stream has no data"))?,
             length,
             None,
         )?;
@@ -3258,13 +3520,10 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
         .unwrap_or(false)
     }
 
-    /// The object at `offset`, its number, where its stream data starts when
-    /// it is a stream, and the reals it spells beyond `f32`.
-    fn indirect_object(
-        &self,
-        offset: u64,
-        expected: Option<ObjectId>,
-    ) -> Result<(ObjectId, Object, Option<u64>, RealSpellings)> {
+    /// The object at `offset`, where its stream data starts when it is a
+    /// stream, the reals it spells beyond `f32`, and any earlier duplicate
+    /// `/Length` entries seen on a top-level dictionary in append mode.
+    fn indirect_object(&self, offset: u64, expected: Option<ObjectId>) -> Result<IndirectObject> {
         let viewer = self.object_headers == ObjectHeaders::Viewer;
         // One lost byte can leave a mix of exact and one-byte-late xref
         // entries. Include two bytes in the same read to recognize a digit
@@ -3273,7 +3532,7 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
         let check_line =
             viewer && expected.is_some() && (2..self.len - self.base).contains(&offset);
         let start = if check_line { offset - 2 } else { offset };
-        let (id, object, data, reals) = self.parse_at(start, |cursor| {
+        let (id, object, data, reals, extra_lengths) = self.parse_at(start, |cursor| {
             if check_line {
                 cursor.pos = match cursor.bytes {
                     [b'\n' | b'\r', b'0'..=b'9', ..] => 1,
@@ -3319,6 +3578,7 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
                 object,
                 data,
                 std::mem::take(&mut cursor.reals),
+                std::mem::take(&mut cursor.extra_lengths),
             ))
         })?;
         if expected.is_some_and(|expected| expected != id) {
@@ -3327,7 +3587,12 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
                 id.0, id.1
             )));
         }
-        Ok((id, object, data.map(|data| start + data), reals))
+        Ok(IndirectObject {
+            object,
+            data: data.map(|data| start + data),
+            reals,
+            extra_lengths,
+        })
     }
 
     /// The data range of a stream starting at `data` (counted from the
@@ -3350,13 +3615,7 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
                 return Ok((start, len));
             }
         }
-        if self.append {
-            return Err(domain_error(
-                NativeErrorCode::InvalidRequest,
-                "Cannot save changes because a PDF stream length is incorrect. Repair the file first.",
-            ));
-        }
-        if self.strict {
+        if self.append || self.strict {
             return Err(corrupt("PDF stream /Length does not end at endstream"));
         }
         const ENDSTREAM: &[u8] = b"endstream";
@@ -3748,10 +4007,26 @@ impl<'r, 'a, S: ByteSource + ?Sized> Loader<'r, 'a, S> {
         })
     }
 
+    /// Resolves a direct or indirect `/Length` value to a non-negative byte count.
+    fn declared_length(&mut self, value: &Object) -> Result<Option<u64>> {
+        let length = match value {
+            Object::Reference(length) => match self.length(*length) {
+                Err(error)
+                    if self.reader.strict || self.reader.append || !is_corrupt(error.as_ref()) =>
+                {
+                    return Err(error);
+                }
+                length => length.unwrap_or_default(),
+            },
+            length => length.as_i64().ok(),
+        };
+        Ok(length.and_then(|length| u64::try_from(length).ok()))
+    }
+
     /// The object at `offset`, a stream as its dictionary with an empty
     /// body, with its reals and, for a stream, its data's range.
     fn direct(&mut self, id: ObjectId, offset: u64) -> Result<DirectObject> {
-        let (_, object, data, reals) = match self.reader.indirect_object(offset, Some(id)) {
+        let indirect = match self.reader.indirect_object(offset, Some(id)) {
             // An object elsewhere is a fault of the index, which a repair mends.
             Err(error)
                 if self.skip_malformed
@@ -3763,21 +4038,24 @@ impl<'r, 'a, S: ByteSource + ?Sized> Loader<'r, 'a, S> {
             }
             read => read?,
         };
-        let (data, mut dict) = match (data, object) {
+        let (data, mut dict) = match (indirect.data, indirect.object) {
             (Some(data), Object::Dictionary(dict)) => (data, dict),
-            (_, object) => return Ok((object, reals, None)),
+            (_, object) => return Ok((object, indirect.reals, None)),
         };
         let declared = match dict.get(b"Length") {
-            Ok(Object::Reference(length)) => match self.length(*length) {
-                Err(error) if self.reader.strict || !is_corrupt(error.as_ref()) => {
-                    return Err(error)
-                }
-                length => length.unwrap_or_default(),
-            },
-            Ok(length) => length.as_i64().ok(),
+            Ok(value) => self.declared_length(value)?,
             Err(_) => None,
+        };
+        if self.reader.append {
+            for extra in &indirect.extra_lengths {
+                let extra_len = self.declared_length(extra)?;
+                if extra_len.is_none() || extra_len != declared {
+                    return Err(corrupt(
+                        "PDF stream has contradicting duplicate /Length entries",
+                    ));
+                }
+            }
         }
-        .and_then(|length| u64::try_from(length).ok());
         let bound = self.index.next_offset(offset);
         let (start, len) = self.reader.stream_extent(data, declared, bound)?;
         dict.set("Length", i64::try_from(len)?);
@@ -3787,7 +4065,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> Loader<'r, 'a, S> {
             allows_compression: false,
             start_position: None,
         });
-        Ok((stream, reals, Some((start, len))))
+        Ok((stream, indirect.reals, Some((start, len))))
     }
 
     /// An indirect `/Length`: read without following it as a stream.
@@ -3803,7 +4081,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> Loader<'r, 'a, S> {
                 if check_stream {
                     self.direct(id, offset)?.0
                 } else {
-                    self.reader.indirect_object(offset, Some(id))?.1
+                    self.reader.indirect_object(offset, Some(id))?.object
                 }
             }
             Some(XrefEntry::InStream { container, index }) if id.1 == 0 => self
@@ -4317,6 +4595,35 @@ pub fn decimal(text: &str) -> (bool, &str, &str) {
     )
 }
 
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum PaintRole {
+    Contents = 0,
+    Resources = 1,
+    StreamMap = 2,
+    PaintingStream = 3,
+    ExtGStateDict = 4,
+    ExtGState = 5,
+    SoftMask = 6,
+    FontDict = 7,
+    Font = 8,
+    FontList = 9,
+    FontDescriptor = 10,
+    ColorSpaceDict = 11,
+    ColorSpace = 12,
+    Annots = 13,
+    Annot = 14,
+    AppearanceDict = 15,
+    AppearanceEntry = 16,
+}
+
+struct IndirectObject {
+    object: Object,
+    data: Option<u64>,
+    reals: RealSpellings,
+    extra_lengths: Vec<Object>,
+}
+
 /// A PDF object parser over a window of the file, with lopdf's value rules.
 /// It keeps the spelling of each real `f32` does not print back exactly.
 #[derive(Default)]
@@ -4325,8 +4632,10 @@ struct Cursor<'a> {
     pos: usize,
     path: Vec<u8>,
     reals: RealSpellings,
+    extra_lengths: Vec<Object>,
     elements: usize,
     strict: bool,
+    append: bool,
     track_reals: bool,
 }
 
@@ -4443,6 +4752,11 @@ impl<'a> Cursor<'a> {
                                 return Err(DuplicateKey(
                                     String::from_utf8_lossy(&key).into_owned(),
                                 ));
+                            }
+                            if repeated && self.append && depth == 0 && key == b"Length" {
+                                if let Ok(previous) = dictionary.get(b"Length") {
+                                    self.extra_lengths.push(previous.clone());
+                                }
                             }
                             let value = if self.track_reals {
                                 let mark = self.path.len();
