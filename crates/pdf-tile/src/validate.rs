@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::MutexGuard;
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
+use hayro_interpret::hayro_syntax::content::UntypedIter;
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
 use hayro_interpret::hayro_syntax::page::{Page, Resources};
 use kurbo::Affine;
@@ -342,8 +343,47 @@ fn sibling_pixels(dict: &Dict<'_>) -> Option<u64> {
     (total <= MAX_LARGE_SCAN_SIBLING_PIXELS).then_some(total)
 }
 
-// Large faxes remain standalone. A streamed scan may share a page with small
-// images. Charge by object identity, including aliases and repeated draws.
+// An annotation can paint paths over a scan, but it must not invoke the
+// picture again, even through a fallback to the page's resources. Use the
+// interpreter's own instruction reader. Only plain appearance streams qualify.
+fn scan_appearance(stream: &Stream<'_>) -> Option<usize> {
+    let dict = stream.dict();
+    if dict.contains_key(b"Group") || !stream.filters().is_empty() {
+        return None;
+    }
+    if dict.contains_key(b"Resources") {
+        let resources = dict.get::<Dict<'_>>(b"Resources")?;
+        if !resources
+            .keys()
+            .all(|key| matches!(key.as_ref(), b"ExtGState" | b"ProcSet"))
+        {
+            return None;
+        }
+        if resources.contains_key(b"ExtGState") {
+            let states = resources.get::<Dict<'_>>(b"ExtGState")?;
+            for name in states.keys() {
+                if !simple_scan_state(&states.get::<Dict<'_>>(name)?) {
+                    return None;
+                }
+            }
+        }
+    }
+    let bytes = stream.raw_data();
+    let mut ops = UntypedIter::new(&bytes);
+    while let Some(op) = ops.next() {
+        match &**op.operator {
+            b"q" | b"Q" | b"cm" | b"gs" | b"w" | b"J" | b"j" | b"M" | b"d" | b"G" | b"g"
+            | b"RG" | b"rg" | b"K" | b"k" | b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re"
+            | b"W" | b"W*" | b"n" | b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b"
+            | b"b*" => {}
+            _ => return None,
+        }
+    }
+    Some(bytes.len())
+}
+
+// Large faxes remain standalone. Charge each draw of a small image or
+// vector appearance alongside a streamed scan, including aliases.
 fn bounded_scan_draws(page: &Page<'_>, scan: Option<ObjectIdentifier>) -> bool {
     let res = page.resources();
     if !res.patterns.is_empty()
@@ -383,15 +423,24 @@ fn bounded_scan_draws(page: &Page<'_>, scan: Option<ObjectIdentifier>) -> bool {
         let Some(id) = dict.obj_id() else {
             return false;
         };
-        if scan.is_some_and(|scan| scan != id) {
-            let Some(cost) = sibling_pixels(dict) else {
-                return false;
+        if scan.is_some_and(|scan| scan != id) && !siblings.contains_key(&id) {
+            let cost = if dict.get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Form") {
+                let Some(bytes) = scan_appearance(&stream) else {
+                    return false;
+                };
+                (0, bytes)
+            } else {
+                let Some(pixels) = sibling_pixels(dict) else {
+                    return false;
+                };
+                (pixels, 0)
             };
             siblings.insert(id, cost);
         }
     }
     let mut painted = false;
     let mut remaining = MAX_LARGE_SCAN_SIBLING_PIXELS;
+    let mut paint_left = MAX_CONTENT_STREAM_BYTES;
     let mut ops = page.operations();
     while let Some(op) = ops.next() {
         match &**op.operator {
@@ -407,11 +456,12 @@ fn bounded_scan_draws(page: &Page<'_>, scan: Option<ObjectIdentifier>) -> bool {
                 let Some(id) = stream.dict().obj_id() else {
                     return false;
                 };
-                if let Some(&cost) = siblings.get(&id) {
-                    let Some(left) = remaining.checked_sub(cost) else {
+                if let Some(&(pixels, bytes)) = siblings.get(&id) {
+                    if pixels > remaining || bytes > paint_left {
                         return false;
-                    };
-                    remaining = left;
+                    }
+                    remaining -= pixels;
+                    paint_left -= bytes;
                 } else if painted {
                     return false;
                 } else {

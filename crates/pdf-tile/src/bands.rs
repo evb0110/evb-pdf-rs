@@ -102,6 +102,9 @@ impl ImageBudget {
     pub fn for_job() -> Self {
         Self {
             job: true,
+            // Large scans are read a row at a time, as on the desktop.
+            max_bytes: 128 << 20,
+            scan_bytes: 320 << 20,
             ..Self::default().with_content_bytes(256 << 20)
         }
     }
