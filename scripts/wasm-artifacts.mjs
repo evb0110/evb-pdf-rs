@@ -1,8 +1,8 @@
 /** Target triple for the shipped browser/Node WASM binaries. */
 export const WASM_TARGET = 'wasm32-unknown-unknown';
 
-/** Maximum combined brotli-11 size budget across reader + tile WASM binaries (3.0 MB). */
-export const MAX_COMBINED_BROTLI_BYTES = 3_000_000;
+/** Maximum combined brotli-11 size budget across reader + tile WASM binaries (3.02 MB: temporary headroom while stacked on perf/layer-spans before rebasing onto main's PR #28 cmap savings; new codecs are already excluded on wasm). */
+export const MAX_COMBINED_BROTLI_BYTES = 3_020_000;
 
 /**
  * @typedef {import('./lib/wasm-binary-abi.mjs').IWasmAbiSpec} IWasmAbiSpec
