@@ -323,27 +323,49 @@ fn unfilter_png_row(mut filter: u8, bpp: usize, previous: &[u8], current: &mut [
             }
         }
         4 => {
-            for i in 0..head {
+            let done = match bpp {
+                1 => paeth_row::<1>(previous, current),
+                2 => paeth_row::<2>(previous, current),
+                3 => paeth_row::<3>(previous, current),
+                4 => paeth_row::<4>(previous, current),
+                6 => paeth_row::<6>(previous, current),
+                8 => paeth_row::<8>(previous, current),
+                _ => 0,
+            };
+            for i in done..current.len() {
+                let left = i.checked_sub(bpp).map_or(0, |j| current[j]);
                 let above = previous.get(i).copied().unwrap_or(0);
-                current[i] = current[i].wrapping_add(paeth(0, i16::from(above), 0));
-            }
-            let fast_end = current.len().min(previous.len());
-            for i in head..fast_end {
-                let p = paeth(
-                    i16::from(current[i - bpp]),
-                    i16::from(previous[i]),
-                    i16::from(previous[i - bpp]),
-                );
-                current[i] = current[i].wrapping_add(p);
-            }
-            for i in fast_end.max(head)..current.len() {
-                let ul = previous.get(i - bpp).copied().unwrap_or(0);
-                let p = paeth(i16::from(current[i - bpp]), 0, i16::from(ul));
-                current[i] = current[i].wrapping_add(p);
+                let ul = i
+                    .checked_sub(bpp)
+                    .and_then(|j| previous.get(j))
+                    .copied()
+                    .unwrap_or(0);
+                current[i] = current[i].wrapping_add(paeth(
+                    i16::from(left),
+                    i16::from(above),
+                    i16::from(ul),
+                ));
             }
         }
         _ => {}
     }
+}
+
+fn paeth_row<const BPP: usize>(previous: &[u8], current: &mut [u8]) -> usize {
+    let (mut a, mut c, mut done) = ([0_u8; BPP], [0_u8; BPP], 0);
+    for (cur, prev) in current
+        .chunks_exact_mut(BPP)
+        .zip(previous.chunks_exact(BPP))
+    {
+        for j in 0..BPP {
+            let p = paeth(i16::from(a[j]), i16::from(prev[j]), i16::from(c[j]));
+            cur[j] = cur[j].wrapping_add(p);
+            a[j] = cur[j];
+            c[j] = prev[j];
+        }
+        done += BPP;
+    }
+    done
 }
 
 #[inline]
@@ -778,74 +800,37 @@ fn maybe_patch_jpeg_dimensions<'a>(
     data: &'a [u8],
     image_params: &ImageDecodeParams,
 ) -> Option<Cow<'a, [u8]>> {
-    let sof_offset = find_sof_marker(data)?;
-
-    let height_offset = sof_offset.checked_add(5)?;
-    let width_offset = sof_offset.checked_add(7)?;
-
-    let jpeg_height = u16::from_be_bytes([
-        *data.get(height_offset)?,
-        *data.get(height_offset.checked_add(1)?)?,
-    ]);
-    let jpeg_width = u16::from_be_bytes([
-        *data.get(width_offset)?,
-        *data.get(width_offset.checked_add(1)?)?,
-    ]);
-
-    let jpeg_area = (jpeg_width as usize).checked_mul(jpeg_height as usize)?;
-    let image_area = (image_params.width as usize).checked_mul(image_params.height as usize)?;
-    let need_patch = jpeg_area > image_area;
-
-    if !need_patch {
+    let sof = find_sof_marker(data)?;
+    let (ho, wo) = (sof.checked_add(5)?, sof.checked_add(7)?);
+    let jh = u16::from_be_bytes([*data.get(ho)?, *data.get(ho + 1)?]);
+    let jw = u16::from_be_bytes([*data.get(wo)?, *data.get(wo + 1)?]);
+    if (jw as usize).checked_mul(jh as usize)?
+        <= (image_params.width as usize).checked_mul(image_params.height as usize)?
+    {
         return Some(Cow::Borrowed(data));
     }
-
-    let target_w = (image_params.width as u16).to_be_bytes();
-    let target_h = (image_params.height as u16).to_be_bytes();
-
     let mut patched = data.to_vec();
-    patched[height_offset..height_offset.checked_add(2)?].copy_from_slice(&target_h);
-    patched[width_offset..width_offset.checked_add(2)?].copy_from_slice(&target_w);
-
+    patched[ho..ho + 2].copy_from_slice(&(image_params.height as u16).to_be_bytes());
+    patched[wo..wo + 2].copy_from_slice(&(image_params.width as u16).to_be_bytes());
     Some(Cow::Owned(patched))
 }
 
 fn find_sof_marker(data: &[u8]) -> Option<usize> {
     let mut i = 0_usize;
-
-    while i.checked_add(1).is_some_and(|next| next < data.len()) {
+    while i + 1 < data.len() {
         if data[i] != 0xFF {
             i += 1;
             continue;
         }
-
-        let marker = data[i + 1];
-
-        match marker {
-            // SOF0–SOF15, excluding DHT, JPG and DAC.
-            0xC0..=0xCF if marker != 0xC4 && marker != 0xC8 && marker != 0xCC => {
-                return Some(i);
-            }
-            0xFF => {
-                i += 1;
-
-                continue;
-            }
-            0xD8 | 0xD9 | 0x01 | 0x00 => {
-                i += 2;
-
-                continue;
-            }
+        match data[i + 1] {
+            0xC0..=0xCF if !matches!(data[i + 1], 0xC4 | 0xC8 | 0xCC) => return Some(i),
+            0xFF => i += 1,
+            0xD8 | 0xD9 | 0x01 | 0x00 => i += 2,
             _ => {
-                let len_start = i.checked_add(2)?;
-                let len_end = i.checked_add(3)?;
-                let seg_len =
-                    u16::from_be_bytes([*data.get(len_start)?, *data.get(len_end)?]) as usize;
-
-                i = i.checked_add(2)?.checked_add(seg_len)?;
+                let len = u16::from_be_bytes([*data.get(i + 2)?, *data.get(i + 3)?]) as usize;
+                i = i.checked_add(2)?.checked_add(len)?;
             }
         }
     }
-
     None
 }
