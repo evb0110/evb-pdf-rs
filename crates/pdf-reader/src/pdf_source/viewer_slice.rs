@@ -271,8 +271,15 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
 
         // Copy only direct non-inheritable paint-relevant page keys (never
         // clone the full page dictionary, which may carry a large inline /Annots).
+        // Preserve an existing `/EVBPartial true` marker through any re-slicing.
         {
             let source_page = target.document.get_dictionary(resolved_page_id)?;
+            if matches!(
+                source_page.get(PARTIAL_PAGE.as_bytes()),
+                Ok(Object::Boolean(true))
+            ) {
+                partial = true;
+            }
             for &key in DIRECT_PAINT_PAGE_KEYS {
                 if let Ok(value) = source_page.get(key) {
                     if !matches!(value, Object::Null) {
@@ -439,7 +446,8 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
             }
         }
 
-        partial |= target.loader.skipped;
+        partial |=
+            target.loader.skipped || target.loader.unverified_extent || index.unverified_extent;
         (
             catalog_dict,
             page_dict,

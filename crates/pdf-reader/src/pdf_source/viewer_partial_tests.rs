@@ -121,9 +121,25 @@ fn a_page_opens_without_the_parts_that_cannot_be_read() {
 }
 
 #[test]
-fn a_file_cannot_say_that_its_own_page_is_partial() {
+fn display_only_endobj_stream_recovery_marks_slice_partial() {
+    let bytes = pdf("/Contents 4 0 R", &["<< /Length 999 >>\nstream\n0 0 m"]);
+    let doc = slice(&bytes).expect("Display slice recovers sole-endobj stream");
+    let (content, partial) = shown(&doc);
+    assert!(content.starts_with(b"0 0 m"), "surviving prefix is kept");
+    assert!(
+        partial,
+        "Display-only sole-endobj stream recovery must mark /EVBPartial true"
+    );
+}
+
+#[test]
+fn existing_partial_marker_survives_reslicing() {
     let bytes = pdf("/Contents 4 0 R /EVBPartial true", &[DRAW]);
-    assert!(!shown(&slice(&bytes).unwrap()).1);
+    let (_, partial) = shown(&slice(&bytes).unwrap());
+    assert!(partial, "existing /EVBPartial true must survive re-slicing");
+    // Non-true `/EVBPartial` values do not falsely mark a complete page partial.
+    let bytes_false = pdf("/Contents 4 0 R /EVBPartial false", &[DRAW]);
+    assert!(!shown(&slice(&bytes_false).unwrap()).1);
 }
 
 #[test]
