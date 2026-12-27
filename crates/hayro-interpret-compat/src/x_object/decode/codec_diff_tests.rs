@@ -87,6 +87,30 @@ fn stream_from_objects(objects: &[Vec<u8>], obj_index: usize) -> (Pdf, ObjectIde
     (pdf, ObjectIdentifier::new((obj_index + 3) as u32, 0))
 }
 
+fn cs_tag(cs: Option<ImageColorSpace>) -> (u8, u8) {
+    match cs {
+        None => (0, 0),
+        Some(ImageColorSpace::Gray) => (1, 1),
+        Some(ImageColorSpace::Rgb) => (2, 3),
+        Some(ImageColorSpace::Cmyk) => (3, 4),
+        Some(ImageColorSpace::Unknown(n)) => (4, n),
+    }
+}
+
+fn meta_summary(meta: Option<&hayro_syntax::object::stream::ImageData>) -> String {
+    match meta {
+        None => "None".to_owned(),
+        Some(m) => format!(
+            "Some({}x{}, bpc={}, cs={:?}, alpha={})",
+            m.width,
+            m.height,
+            m.bits_per_component,
+            cs_tag(m.color_space),
+            m.alpha.as_ref().map_or(0, Vec::len),
+        ),
+    }
+}
+
 fn compare_results(
     label: &str,
     old: Option<FilterResult<'_>>,
@@ -95,14 +119,14 @@ fn compare_results(
     match (old, new) {
         (None, None) => false,
         (Some(o), None) => panic!(
-            "{label}: DIFF old=Some(len={}, meta={:?}) vs new=None",
+            "{label}: DIFF old=Some(len={}, meta={}) vs new=None",
             o.data.len(),
-            o.image_data
+            meta_summary(o.image_data.as_ref())
         ),
         (None, Some(n)) => panic!(
-            "{label}: DIFF old=None vs new=Some(len={}, meta={:?})",
+            "{label}: DIFF old=None vs new=Some(len={}, meta={})",
             n.data.len(),
-            n.image_data
+            meta_summary(n.image_data.as_ref())
         ),
         (Some(o), Some(n)) => {
             assert_eq!(
@@ -135,10 +159,18 @@ fn compare_results(
                         oi.bits_per_component, ni.bits_per_component,
                         "{label}: DIFF bits_per_component"
                     );
-                    assert_eq!(oi.color_space, ni.color_space, "{label}: DIFF color_space");
+                    assert_eq!(
+                        cs_tag(oi.color_space),
+                        cs_tag(ni.color_space),
+                        "{label}: DIFF color_space"
+                    );
                     assert_eq!(oi.alpha, ni.alpha, "{label}: DIFF alpha");
                 }
-                (oi, ni) => panic!("{label}: DIFF image_data presence old={oi:?} vs new={ni:?}"),
+                (oi, ni) => panic!(
+                    "{label}: DIFF image_data presence old={} vs new={}",
+                    meta_summary(oi.as_ref()),
+                    meta_summary(ni.as_ref())
+                ),
             }
             true
         }
@@ -973,10 +1005,10 @@ fn diff_jpx_palette_alpha_16bit_and_reduced_size() {
                 ..ImageDecodeParams::default()
             })
             .expect("palette JP2 must decode validly");
-        assert_eq!(
+        assert!(matches!(
             res.image_data.as_ref().unwrap().color_space,
             Some(ImageColorSpace::Rgb)
-        );
+        ));
     }
     {
         let objs = vec![make_stream_obj("/Filter /JPXDecode", &alpha_jp2)];
