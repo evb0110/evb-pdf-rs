@@ -4181,23 +4181,20 @@ impl<'a> IndirectStreamEnds<'a> {
                 let rest = &body[at..];
                 let before_ok =
                     at == 0 || is_pdf_whitespace(body[at - 1]) || is_pdf_delimiter(body[at - 1]);
-                if before_ok && rest.starts_with(ENDSTREAM) {
-                    if rest
-                        .get(ENDSTREAM.len())
-                        .is_none_or(|&byte| is_pdf_whitespace(byte) || is_pdf_delimiter(byte))
-                    {
-                        break (Ok(at as u64), at + ENDSTREAM.len());
-                    }
-                } else if before_ok && rest.starts_with(ENDOBJ) {
-                    if rest
-                        .get(ENDOBJ.len())
-                        .is_none_or(|&byte| is_pdf_whitespace(byte) || is_pdf_delimiter(byte))
-                    {
-                        break (
-                            Err(corrupt("PDF stream has no endstream")),
-                            at + ENDOBJ.len(),
-                        );
-                    }
+                let is_token = |word: &[u8]| {
+                    before_ok
+                        && rest.starts_with(word)
+                        && rest
+                            .get(word.len())
+                            .is_none_or(|&byte| is_pdf_whitespace(byte) || is_pdf_delimiter(byte))
+                };
+                if is_token(ENDSTREAM) {
+                    break (Ok(at as u64), at + ENDSTREAM.len());
+                } else if is_token(ENDOBJ) {
+                    break (
+                        Err(corrupt("PDF stream has no endstream")),
+                        at + ENDOBJ.len(),
+                    );
                 }
                 pos = at + 3;
                 if pos > self.scan_budget {
