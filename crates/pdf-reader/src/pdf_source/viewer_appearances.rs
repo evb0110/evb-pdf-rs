@@ -61,6 +61,10 @@ pub trait SliceHooks {
         false
     }
 
+    fn prior_complete(&self) -> bool {
+        true
+    }
+
     fn layer_config(&self) -> layers::LayerConfig;
 
     fn select<S: ByteSource + ?Sized>(
@@ -107,6 +111,8 @@ pub struct ReaderSliceOptions {
     pub layer_intent: Option<layers::LayerIntent>,
     #[serde(default)]
     pub password: Option<String>,
+    #[serde(skip)]
+    pub prior_incomplete: bool,
 }
 
 pub fn flags_visible(flags: i64, print: bool) -> bool {
@@ -228,6 +234,10 @@ pub fn build_untouched_appearance<S: ByteSource + ?Sized>(
 }
 
 impl SliceHooks for ReaderSliceOptions {
+    fn prior_complete(&self) -> bool {
+        !self.prior_incomplete
+    }
+
     fn print(&self) -> bool {
         self.intent == Intent::Print
     }
@@ -363,6 +373,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
             prefix_len,
             &options,
         )
+        .map(|s| s.bytes)
     }
 
     /// Runs `slice::read_selected_page_slice` with custom EVB slice hooks
@@ -386,6 +397,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
             prefix_len,
             hooks,
         )
+        .map(|s| s.bytes)
     }
 }
 
@@ -591,4 +603,5 @@ pub fn read_selected_page_slice_pub<B: ByteSource + ?Sized>(
         prefix_len,
         hooks,
     )
+    .map(|s| s.bytes)
 }

@@ -144,6 +144,12 @@ fn slice_too_large(max_bytes: usize) -> Box<dyn Error> {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageSlice {
+    pub bytes: Vec<u8>,
+    pub complete: bool,
+}
+
 /// Extracts 1-based `page_number` from `source` (`len` bytes) into a
 /// self-contained single-page PDF byte vector bounded by `max_bytes`.
 pub fn read_viewer_page_slice<S: ByteSource>(
@@ -162,6 +168,7 @@ pub fn read_viewer_page_slice<S: ByteSource>(
         0,
         &appearances::ReaderSliceOptions::default(),
     )
+    .map(|s| s.bytes)
 }
 
 /// Byte range for the one image omitted from a desktop render-only slice.
@@ -192,7 +199,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
     max_bytes: usize,
     prefix_len: usize,
     options: &impl appearances::SliceHooks,
-) -> Result<Vec<u8>> {
+) -> Result<PageSlice> {
     if max_bytes == 0 {
         return Err(slice_too_large(max_bytes));
     }
@@ -207,7 +214,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
     }
     let mut candidate = None;
     // Whether something the page needs is unreadable and left out of the slice.
-    let mut partial = false;
+    let mut partial = !options.prior_complete();
     let (catalog_dict, mut page_dict, admitted, alias_map, forbidden_ids, parts) = {
         let page_tree = indexes.page_tree_cache();
         let (reader, index, object_streams) = indexes.reader(source, len, ReadPolicy::Display)?;
@@ -270,16 +277,10 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
         }
 
         // Copy only direct non-inheritable paint-relevant page keys (never
-        // clone the full page dictionary, which may carry a large inline /Annots).
-        // Preserve an existing `/EVBPartial true` marker through any re-slicing.
+        // clone the full page dictionary, which may carry a large inline /Annots
+        // or a foreign /EVBPartial entry).
         {
             let source_page = target.document.get_dictionary(resolved_page_id)?;
-            if matches!(
-                source_page.get(PARTIAL_PAGE.as_bytes()),
-                Ok(Object::Boolean(true))
-            ) {
-                partial = true;
-            }
             for &key in DIRECT_PAINT_PAGE_KEYS {
                 if let Ok(value) = source_page.get(key) {
                     if !matches!(value, Object::Null) {
@@ -561,17 +562,21 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
     };
     // Never divert an existing success. write_slice checks total payload
     // before allocating the output, including for incompressible scans.
+    let finish = |bytes| PageSlice {
+        bytes,
+        complete: !partial,
+    };
     let result = write(&output_streams);
     let (Some(output), Some(id)) = (file_scan, candidate.and_then(|id| id_map.get(&id))) else {
-        return result;
+        return result.map(finish);
     };
     if !matches!(&result, Err(e) if e.downcast_ref::<NativeError>()
         .is_some_and(|e| e.code == NativeErrorCode::TooLarge))
     {
-        return result;
+        return result.map(finish);
     }
     let Some((offset, len)) = output_streams.remove(id) else {
-        return result;
+        return result.map(finish);
     };
     let bytes = write(&output_streams)?;
     output.set(Some(FileScan {
@@ -579,7 +584,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
         offset,
         len,
     }));
-    Ok(bytes)
+    Ok(finish(bytes))
 }
 
 fn decoded_stream<S: ByteSource>(

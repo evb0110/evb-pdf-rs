@@ -1272,12 +1272,7 @@ impl<'a> AdmissionLexer<'a> {
 
     /// Steps over a body of `declared_length` bytes from `data`, where its
     /// stream's data starts, to a token-delimited `endstream` after it.
-    fn skip_stream_body(
-        &mut self,
-        data: usize,
-        declared_length: usize,
-        require_endobj: bool,
-    ) -> bool {
+    fn skip_stream_body(&mut self, data: usize, declared_length: usize) -> bool {
         self.cursor = data;
         let Some(stream_end) = self.cursor.checked_add(declared_length) else {
             self.cursor = self.bytes.len();
@@ -1287,7 +1282,7 @@ impl<'a> AdmissionLexer<'a> {
             self.cursor = self.bytes.len();
             return false;
         };
-        let Some(end) = stream_end_at(after, require_endobj) else {
+        let Some(end) = stream_end_at(after) else {
             return false;
         };
         self.cursor = stream_end + end;
@@ -1296,45 +1291,16 @@ impl<'a> AdmissionLexer<'a> {
 }
 
 /// If `bytes` begins with optional whitespace and a token-delimited
-/// `endstream` (and, when `require_endobj`, optional whitespace/comments and a
-/// token-delimited `endobj`), returns the offset immediately after `endstream`.
-pub(crate) fn stream_end_at(bytes: &[u8], require_endobj: bool) -> Option<usize> {
-    let mut i = bytes
+/// `endstream`, returns the offset immediately after `endstream`.
+pub(crate) fn stream_end_at(bytes: &[u8]) -> Option<usize> {
+    let i = bytes
         .iter()
         .take_while(|byte| is_pdf_whitespace(**byte))
         .count();
     let rest = bytes[i..].strip_prefix(b"endstream")?;
-    let end = i + b"endstream".len();
-    if let Some(&next) = rest.first() {
-        if !is_pdf_whitespace(next) && !is_pdf_delimiter(next) {
-            return None;
-        }
-    } else if require_endobj {
-        return None;
-    }
-    if !require_endobj {
-        return Some(end);
-    }
-    i = end;
-    loop {
-        while bytes.get(i).is_some_and(|byte| is_pdf_whitespace(*byte)) {
-            i += 1;
-        }
-        if bytes.get(i) != Some(&b'%') {
-            break;
-        }
-        while bytes
-            .get(i)
-            .is_some_and(|byte| !matches!(*byte, b'\r' | b'\n'))
-        {
-            i += 1;
-        }
-    }
-    let after_endobj = bytes[i..].strip_prefix(b"endobj")?;
-    after_endobj
-        .first()
+    rest.first()
         .is_none_or(|&byte| is_pdf_whitespace(byte) || is_pdf_delimiter(byte))
-        .then_some(end)
+        .then_some(i + b"endstream".len())
 }
 
 /// Where a stream's data starts when its `stream` keyword ends at `at`:
@@ -1715,7 +1681,7 @@ fn preflight_pdf_structure(bytes: &[u8], policy: PdfLoadPolicy) -> Result<()> {
                     // body is admitted too.
                     let recovered = match pending {
                         Some(StreamLength::Direct(length))
-                            if !lexer.skip_stream_body(data, length, true) =>
+                            if !lexer.skip_stream_body(data, length) =>
                         {
                             Some(None)
                         }
@@ -1729,7 +1695,7 @@ fn preflight_pdf_structure(bytes: &[u8], policy: PdfLoadPolicy) -> Result<()> {
                         })?;
                         // A body that ends without `endstream` must not step
                         // over an object a repair could find in it.
-                        if !lexer.skip_stream_body(data, length, false) {
+                        if !lexer.skip_stream_body(data, length) {
                             lexer.cursor = data.saturating_add(length).min(bytes.len());
                             let holds_object = bytes[data..lexer.cursor].windows(4).any(|word| {
                                 matches!(word[0], 0 | b'\t' | b'\n' | 0x0c | b'\r' | b' ')

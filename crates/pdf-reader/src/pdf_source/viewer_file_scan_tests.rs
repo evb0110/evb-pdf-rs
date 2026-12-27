@@ -66,6 +66,7 @@ fn slice(bytes: &[u8], max_bytes: usize, hooks: &impl appearances::SliceHooks) -
         0,
         hooks,
     )
+    .map(|s| s.bytes)
 }
 
 #[test]
