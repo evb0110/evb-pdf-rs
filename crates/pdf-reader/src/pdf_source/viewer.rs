@@ -10,7 +10,7 @@
 //! unread byte-range skeletons).
 
 use super::{
-    check_page_count_ceiling, corrupt, propagate_native_error, ByteSource, ObjectHeaders, Reader,
+    check_page_count_ceiling, corrupt, propagate_native_error, ByteSource, ReadPolicy, Reader,
     SourcePdf, TargetedLoader, TargetedParts, XrefIndex,
 };
 use crate::types::{
@@ -195,11 +195,11 @@ pub enum PageRead<'a> {
 pub fn viewer_index<S: ByteSource + ?Sized>(
     bytes: &S,
     len: u64,
-    headers: ObjectHeaders,
+    policy: ReadPolicy,
 ) -> Result<(Reader<'_, S>, XrefIndex)> {
     let mut reader = Reader::new(bytes, len)?;
     reader.track_reals = false;
-    reader.object_headers = headers;
+    reader.policy = policy;
     let index = reader.index()?;
     if index
         .trailer
@@ -313,14 +313,12 @@ fn read_page<B: ByteSource + ?Sized>(
 ) -> Result<(TargetedParts, ObjectId)> {
     let max_annotations = indexes.limits.max_annotations;
     let (parts, verified_page_id) = {
-        let headers = match purpose {
-            PageRead::Geometry | PageRead::SourceDpi | PageRead::Text { .. } => {
-                ObjectHeaders::Viewer
-            }
-            PageRead::Paint | PageRead::Image(_) => ObjectHeaders::Standard,
+        let policy = match purpose {
+            PageRead::Geometry | PageRead::SourceDpi | PageRead::Text { .. } => ReadPolicy::Display,
+            PageRead::Paint | PageRead::Image(_) => ReadPolicy::Write,
         };
         let page_tree = indexes.page_tree_cache();
-        let (reader, index, object_streams) = indexes.reader(bytes, len, headers)?;
+        let (reader, index, object_streams) = indexes.reader(bytes, len, policy)?;
         let mut target = TargetedLoader::sharing_object_streams(&reader, index, object_streams);
         let (verified_page_id, ancestors) =
             target.load_verified_viewer_page_branch(page_number, &page_tree)?;

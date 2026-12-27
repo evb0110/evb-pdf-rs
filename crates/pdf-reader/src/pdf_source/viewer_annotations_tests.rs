@@ -3,7 +3,7 @@ use super::{
     MAX_LINK_TEXT_RANGE_BYTES, MAX_RANGE_BYTES,
 };
 use crate::pdf_source::viewer::{read_viewer_data, ViewerIndexes, ViewerSourceSession};
-use crate::pdf_source::{ByteSource, ObjectHeaders, RangeCacheSource, FIRST_WINDOW_BYTES};
+use crate::pdf_source::{ByteSource, RangeCacheSource, ReadPolicy, FIRST_WINDOW_BYTES};
 use crate::types::Result;
 use crate::viewer_text::MAX_OUTPUT_JSON_BYTES;
 use lopdf::{Dictionary, Document, Object, ObjectId};
@@ -21,7 +21,7 @@ fn read_annotations_inner<S: ByteSource + ?Sized>(
     link_text_range_budget: u64,
 ) -> Result<Value> {
     let mut indexes = ViewerIndexes::new(source.inner, len)?;
-    indexes.ensure(source.inner, len, ObjectHeaders::Viewer)?;
+    indexes.ensure(source.inner, len, ReadPolicy::Display)?;
     super::read_annotations_inner(
         source,
         len,

@@ -10,7 +10,7 @@ use crate::outline::read_pdf_outline;
 use crate::page_geometry::{resolve_page_rotation, resolve_page_user_unit, resolve_page_view};
 use crate::pdf_source::{
     check_indexed_page_count, collect_object_references, index_has_object, written_real,
-    ByteSource, ObjectHeaders, TargetedLoader,
+    ByteSource, ReadPolicy, TargetedLoader,
 };
 use crate::pdf_writer::BoundedPdfWriter;
 use crate::types::{
@@ -198,7 +198,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
                 include_link_text,
                 start_index,
             } => {
-                self.prepare_backing(ObjectHeaders::Viewer, password)?;
+                self.prepare_backing(ReadPolicy::Display, password)?;
                 let (source, len, indexes) = self.active_backing();
                 annotations::read_annotations(
                     &source,
@@ -211,7 +211,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
                 )?
             }
             ReaderQuery::Structure { page_number } => {
-                self.prepare_backing(ObjectHeaders::Viewer, password)?;
+                self.prepare_backing(ReadPolicy::Display, password)?;
                 let (source, len, indexes) = self.active_backing();
                 structure::read_structure(&source, len, indexes, page_number)?
             }
@@ -219,7 +219,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
                 page_number,
                 options,
             } => {
-                self.prepare_backing(ObjectHeaders::Viewer, password)?;
+                self.prepare_backing(ReadPolicy::Display, password)?;
                 let (pdf, id, text_fonts) =
                     self.page_for_text(page_number, options.include_annotation_text)?;
                 let content =
@@ -236,7 +236,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
                 );
             }
             ReaderQuery::Page { page_number } => {
-                self.prepare_backing(ObjectHeaders::Viewer, password)?;
+                self.prepare_backing(ReadPolicy::Display, password)?;
                 let (pdf, id) = self.page(page_number, PageRead::Geometry)?;
                 let rect = resolve_page_view(&pdf, id)?;
                 let doc = &pdf.document;
@@ -301,11 +301,11 @@ impl<S: ByteSource> ViewerSourceSession<S> {
                 return Ok(out.bytes);
             }
             operation => {
-                self.prepare_backing(ObjectHeaders::Viewer, password)?;
+                self.prepare_backing(ReadPolicy::Display, password)?;
                 let is_encrypted = self.was_encrypted();
                 let (source, len, indexes) = self.active_backing();
                 let (reader, index, object_streams) =
-                    indexes.reader(&source, len, ObjectHeaders::Viewer)?;
+                    indexes.reader(&source, len, ReadPolicy::Display)?;
                 let mut target =
                     TargetedLoader::sharing_object_streams(&reader, index, object_streams);
                 match operation {
