@@ -320,7 +320,7 @@ fn parse_xref_dictionary(
     let mut array_depth = 0_usize;
     // A revision's direct /DecodeParms (dictionary or array of dictionaries),
     // read here because the structural scan can stop before it reaches this stream.
-    let mut decode_parms: Option<(AdmissionPredictorParms, Option<AdmissionKey>)> = None;
+    let mut decode_parms: Option<AdmissionDictionary> = None;
     let mut in_decode_parms_array = false;
 
     while let Some(token) = lexer.next_token() {
@@ -328,13 +328,14 @@ fn parse_xref_dictionary(
             AdmissionToken::DictionaryStart => {
                 if dictionary_depth == 1
                     && ((array_depth == 0
-                        && dictionary
-                            .pending_key
-                            .take_if(|key| *key == AdmissionKey::DecodeParms)
-                            .is_some())
+                        && dictionary.pending_key.take() == Some(AdmissionKey::DecodeParms))
                         || (array_depth == 1 && in_decode_parms_array))
                 {
-                    decode_parms = Some((AdmissionPredictorParms::default(), None));
+                    decode_parms = Some(AdmissionDictionary::default());
+                } else if dictionary_depth == 2 {
+                    if let Some(parms) = decode_parms.as_mut() {
+                        parms.pending_key = None;
+                    }
                 }
                 dictionary_depth = dictionary_depth.saturating_add(1);
                 enforce_structural_nesting(dictionary_depth, array_depth, policy)?;
@@ -342,8 +343,8 @@ fn parse_xref_dictionary(
             AdmissionToken::DictionaryEnd => {
                 dictionary_depth = dictionary_depth.saturating_sub(1);
                 if dictionary_depth == 1 {
-                    if let Some((parms, _)) = decode_parms.take() {
-                        dictionary.decode_parms.push(parms);
+                    if let Some(parms) = decode_parms.take() {
+                        dictionary.decode_parms.push(parms.predictor_parms);
                     }
                 }
                 if dictionary_depth == 0 {
@@ -458,24 +459,31 @@ fn parse_xref_dictionary(
                 if dictionary_depth == 2
                     && (array_depth == 0 || (array_depth == 1 && in_decode_parms_array)) =>
             {
-                if let Some((_, key)) = decode_parms.as_mut() {
-                    *key = admission_key(name);
+                if let Some(parms) = decode_parms.as_mut() {
+                    parms.expect_value_of(name);
                 }
             }
             AdmissionToken::Integer(value)
                 if dictionary_depth == 2
                     && (array_depth == 0 || (array_depth == 1 && in_decode_parms_array)) =>
             {
-                if let Some((parms, key)) = decode_parms.as_mut() {
-                    match key.take() {
-                        Some(AdmissionKey::Predictor) => parms.predictor = Some(value),
-                        Some(AdmissionKey::Columns) => parms.columns = Some(value),
-                        Some(AdmissionKey::Colors) => parms.colors = Some(value),
+                if let Some(parms) = decode_parms.as_mut() {
+                    match parms.pending_key.take() {
+                        Some(AdmissionKey::Predictor) => {
+                            parms.predictor_parms.predictor = Some(value)
+                        }
+                        Some(AdmissionKey::Columns) => parms.predictor_parms.columns = Some(value),
+                        Some(AdmissionKey::Colors) => parms.predictor_parms.colors = Some(value),
                         Some(AdmissionKey::BitsPerComponent) => {
-                            parms.bits_per_component = Some(value)
+                            parms.predictor_parms.bits_per_component = Some(value)
                         }
                         _ => {}
                     }
+                }
+            }
+            AdmissionToken::Keyword(_) | AdmissionToken::ArrayStart if dictionary_depth == 2 => {
+                if let Some(parms) = decode_parms.as_mut() {
+                    parms.pending_key = None;
                 }
             }
             _ => {}

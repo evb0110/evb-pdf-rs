@@ -1064,7 +1064,7 @@ struct AdmissionDictionary {
     size: Option<u64>,
     xref_stm: Option<u64>,
     index_total: Option<u64>,
-    length_seen: bool,
+    seen_keys: u16,
     length: Option<u64>,
     /// Present when `length` is the object number of an indirect `/Length`.
     length_generation: Option<u64>,
@@ -1075,17 +1075,16 @@ struct AdmissionDictionary {
 }
 
 impl AdmissionDictionary {
-    /// Reads the value that follows key `name`. The first `/Length` counts,
-    /// matching the indexed reader.
+    /// Reads the value that follows key `name`. The first occurrence of every
+    /// admission key counts (after PDF name `#XX` decoding), matching the
+    /// indexed reader.
     fn expect_value_of(&mut self, name: &[u8]) {
-        self.pending_key = admission_key(name);
-        if matches!(self.pending_key, Some(AdmissionKey::Length)) {
-            if self.length_seen {
-                self.pending_key = None;
-            } else {
-                self.length_seen = true;
-            }
-        }
+        self.pending_key = admission_key(name).filter(|&key| {
+            let bit = 1_u16 << (key as u8);
+            let first = self.seen_keys & bit == 0;
+            self.seen_keys |= bit;
+            first
+        });
     }
 }
 
@@ -1272,26 +1271,70 @@ impl<'a> AdmissionLexer<'a> {
     }
 
     /// Steps over a body of `declared_length` bytes from `data`, where its
-    /// stream's data starts, to the `endstream` after it.
-    fn skip_stream_body(&mut self, data: usize, declared_length: usize) -> bool {
+    /// stream's data starts, to a token-delimited `endstream` after it.
+    fn skip_stream_body(
+        &mut self,
+        data: usize,
+        declared_length: usize,
+        require_endobj: bool,
+    ) -> bool {
         self.cursor = data;
         let Some(stream_end) = self.cursor.checked_add(declared_length) else {
             self.cursor = self.bytes.len();
             return false;
         };
-        if stream_end > self.bytes.len() {
+        let Some(after) = self.bytes.get(stream_end..) else {
             self.cursor = self.bytes.len();
             return false;
-        }
-        self.cursor = stream_end;
-        self.skip_whitespace_and_comments();
-        let marker_end = self.cursor.saturating_add(b"endstream".len());
-        if self.bytes.get(self.cursor..marker_end) != Some(b"endstream") {
+        };
+        let Some(end) = stream_end_at(after, require_endobj) else {
             return false;
-        }
-        self.cursor = marker_end;
+        };
+        self.cursor = stream_end + end;
         true
     }
+}
+
+/// If `bytes` begins with optional whitespace and a token-delimited
+/// `endstream` (and, when `require_endobj`, optional whitespace/comments and a
+/// token-delimited `endobj`), returns the offset immediately after `endstream`.
+pub(crate) fn stream_end_at(bytes: &[u8], require_endobj: bool) -> Option<usize> {
+    let mut i = bytes
+        .iter()
+        .take_while(|byte| is_pdf_whitespace(**byte))
+        .count();
+    let rest = bytes[i..].strip_prefix(b"endstream")?;
+    let end = i + b"endstream".len();
+    if let Some(&next) = rest.first() {
+        if !is_pdf_whitespace(next) && !is_pdf_delimiter(next) {
+            return None;
+        }
+    } else if require_endobj {
+        return None;
+    }
+    if !require_endobj {
+        return Some(end);
+    }
+    i = end;
+    loop {
+        while bytes.get(i).is_some_and(|byte| is_pdf_whitespace(*byte)) {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'%') {
+            break;
+        }
+        while bytes
+            .get(i)
+            .is_some_and(|byte| !matches!(*byte, b'\r' | b'\n'))
+        {
+            i += 1;
+        }
+    }
+    let after_endobj = bytes[i..].strip_prefix(b"endobj")?;
+    after_endobj
+        .first()
+        .is_none_or(|&byte| is_pdf_whitespace(byte) || is_pdf_delimiter(byte))
+        .then_some(end)
 }
 
 /// Where a stream's data starts when its `stream` keyword ends at `at`:
@@ -1506,10 +1549,7 @@ fn preflight_pdf_structure(bytes: &[u8], policy: PdfLoadPolicy) -> Result<()> {
             AdmissionToken::DictionaryStart => {
                 pending_stream = None;
                 let is_decode_parms = dictionaries.last_mut().is_some_and(|parent| {
-                    parent
-                        .pending_key
-                        .take_if(|key| *key == AdmissionKey::DecodeParms)
-                        .is_some()
+                    parent.pending_key.take() == Some(AdmissionKey::DecodeParms)
                         || parent.decode_parms_array_depth == Some(array_depth)
                 });
                 dictionaries.push(AdmissionDictionary {
@@ -1675,7 +1715,7 @@ fn preflight_pdf_structure(bytes: &[u8], policy: PdfLoadPolicy) -> Result<()> {
                     // body is admitted too.
                     let recovered = match pending {
                         Some(StreamLength::Direct(length))
-                            if !lexer.skip_stream_body(data, length) =>
+                            if !lexer.skip_stream_body(data, length, true) =>
                         {
                             Some(None)
                         }
@@ -1689,7 +1729,7 @@ fn preflight_pdf_structure(bytes: &[u8], policy: PdfLoadPolicy) -> Result<()> {
                         })?;
                         // A body that ends without `endstream` must not step
                         // over an object a repair could find in it.
-                        if !lexer.skip_stream_body(data, length) {
+                        if !lexer.skip_stream_body(data, length, false) {
                             lexer.cursor = data.saturating_add(length).min(bytes.len());
                             let holds_object = bytes[data..lexer.cursor].windows(4).any(|word| {
                                 matches!(word[0], 0 | b'\t' | b'\n' | 0x0c | b'\r' | b' ')
@@ -2905,6 +2945,75 @@ mod tests {
         let bytes =
             b"%PDF-1.7\n1 0 obj << /Length 4 /Length 999999 >>\nstream\nAAAA\nendstream\nendobj\n";
         preflight_pdf_structure(bytes, policy(bytes.len(), 1_024, 10, 2)).unwrap();
+    }
+
+    #[test]
+    fn preflight_uses_first_occurrence_for_all_admission_keys_and_escaped_names() {
+        let p = |len: usize| policy(len, 1_024, 10, 2);
+        // Valid first /Count with huge hex-escaped duplicate /Coun#74 must be admitted.
+        let dup_count = b"%PDF-1.7\n1 0 obj << /Type /Pages /Count 1 /Coun#74 9999999 >> endobj\n";
+        preflight_pdf_structure(dup_count, p(dup_count.len()))
+            .expect("first /Count 1 must win over duplicate /Coun#74");
+
+        // Huge first /Count with small second /Count must be refused.
+        let huge_first_count =
+            b"%PDF-1.7\n1 0 obj << /Type /Pages /Count 9999999 /Count 1 >> endobj\n";
+        assert!(
+            preflight_pdf_structure(huge_first_count, p(huge_first_count.len())).is_err(),
+            "huge first /Count must not be overwritten by second /Count"
+        );
+
+        // Valid first /Type /Pages with duplicate /Typ#65 /ObjStm and huge /N must be admitted.
+        let dup_type =
+            b"%PDF-1.7\n1 0 obj << /Type /Pages /Count 1 /Typ#65 /ObjStm /N 9999999 >> endobj\n";
+        preflight_pdf_structure(dup_type, p(dup_type.len()))
+            .expect("first /Type /Pages must win over duplicate /Typ#65 /ObjStm");
+
+        // Valid first /N with huge hex-escaped duplicate /#4E must be admitted.
+        let dup_n = b"%PDF-1.7\n1 0 obj << /Type /ObjStm /N 1 /First 4 /#4E 9999999 /Length 4 >>\nstream\nAAAA\nendstream\nendobj\n";
+        preflight_pdf_structure(dup_n, p(dup_n.len()))
+            .expect("first /N 1 must win over duplicate /#4E");
+
+        // Valid first /W, /Index, /Size, and /DecodeParms with huge duplicates (incl. escaped keys)
+        // must be admitted in both structural preflight and xref chain admission.
+        let dup_xref = b"%PDF-1.7\n1 0 obj << /Type /XRef /Size 2 /Siz#65 9999999 /W [1 1 0] /W [1 999999 0] /Index [0 2] /Index [0 9999999] /DecodeParms << /Predictor 12 /Columns 2 /Colum#6Es 9999999 >> /DecodeParms << /Predictor 12 /Columns 9999999 >> /Length 4 >>\nstream\n\x00\x00\x01\x09\nendstream\nendobj\nstartxref\n9\n%%EOF\n";
+        preflight_pdf_structure(dup_xref, p(dup_xref.len()))
+            .expect("first xref admission keys and predictor parms must win over duplicates");
+
+        // Huge first predictor /Columns with small duplicate must be refused in xref admission too.
+        let huge_first_pred = b"%PDF-1.7\n1 0 obj << /Type /XRef /Size 2 /W [1 1 0] /Index [0 2] /DecodeParms << /Predictor 12 /Columns 9999999 /Columns 2 >> /Length 4 >>\nstream\n\x00\x00\x01\x09\nendstream\nendobj\nstartxref\n9\n%%EOF\n";
+        assert!(
+            preflight_pdf_structure(huge_first_pred, p(huge_first_pred.len())).is_err(),
+            "huge first predictor /Columns must not be overwritten by second /Columns"
+        );
+
+        // Strict verification must still refuse duplicate keys.
+        let mut strict_dup = b"%PDF-1.7\n".to_vec();
+        append_revision(
+            &mut strict_dup,
+            &[
+                (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+                (
+                    2,
+                    "<< /Type /Pages /Kids [3 0 R] /Count 1 /Coun#74 1 >>".into(),
+                ),
+                (
+                    3,
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] >>".into(),
+                ),
+            ],
+            &[],
+            None,
+            4,
+        );
+        assert!(
+            crate::pdf_source::SourcePdf::open_strict_verify(
+                strict_dup.as_slice(),
+                strict_dup.len() as u64
+            )
+            .is_err(),
+            "strict verification must still reject duplicate dictionary keys"
+        );
     }
 
     #[test]
