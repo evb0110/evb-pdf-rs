@@ -29,7 +29,7 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 const INFLATE_PART: usize = 1024 * 1024;
 const ZLIB_WINDOW_SIZE: usize = 32 * 1024;
 
-pub(super) fn decode<'a>(
+pub(crate) fn decode<'a>(
     stream: &Stream<'a>,
     params: &ImageDecodeParams,
     stop: &Stop,
