@@ -1064,6 +1064,7 @@ struct AdmissionDictionary {
     size: Option<u64>,
     xref_stm: Option<u64>,
     index_total: Option<u64>,
+    length_seen: bool,
     length: Option<u64>,
     /// Present when `length` is the object number of an indirect `/Length`.
     length_generation: Option<u64>,
@@ -1074,13 +1075,16 @@ struct AdmissionDictionary {
 }
 
 impl AdmissionDictionary {
-    /// Reads the value that follows key `name`. A `/Length` met again forgets
-    /// the one before: the last counts, as the indexed reader reads it.
+    /// Reads the value that follows key `name`. The first `/Length` counts,
+    /// matching the indexed reader.
     fn expect_value_of(&mut self, name: &[u8]) {
         self.pending_key = admission_key(name);
         if matches!(self.pending_key, Some(AdmissionKey::Length)) {
-            self.length = None;
-            self.length_generation = None;
+            if self.length_seen {
+                self.pending_key = None;
+            } else {
+                self.length_seen = true;
+            }
         }
     }
 }
@@ -2838,21 +2842,26 @@ mod tests {
     #[test]
     fn preflight_measures_an_indirect_length_without_an_index() {
         // A repair reads a file without startxref; the scan still admits
-        // every object after the body.
-        for end in ["\nendstream\nendobj", "\nendobj"] {
-            let mut bytes = b"%PDF-1.7\n1 0 obj << /Length 2 0 R >>\nstream\n<<ab".to_vec();
-            bytes.extend_from_slice(end.as_bytes());
-            bytes.extend_from_slice(b"\n2 0 obj 2 endobj\n");
-            preflight_pdf_structure(&bytes, policy(bytes.len() + 99, 1_024, 3, 2)).unwrap();
-            bytes.extend_from_slice(b"3 0 obj << /Type /ObjStm /N 999 >> endobj\n");
-            assert_too_large(
-                preflight_pdf_structure(&bytes, policy(bytes.len(), 1_024, 3, 2)).unwrap_err(),
-            );
-        }
+        // every object after a body with a real `endstream`, and refuses a
+        // body missing `endstream` so repair cannot swallow following objects.
+        let mut bytes =
+            b"%PDF-1.7\n1 0 obj << /Length 2 0 R >>\nstream\n<<ab\nendstream\nendobj\n2 0 obj 2 endobj\n"
+                .to_vec();
+        preflight_pdf_structure(&bytes, policy(bytes.len() + 99, 1_024, 3, 2)).unwrap();
+        bytes.extend_from_slice(b"3 0 obj << /Type /ObjStm /N 999 >> endobj\n");
+        assert_too_large(
+            preflight_pdf_structure(&bytes, policy(bytes.len(), 1_024, 3, 2)).unwrap_err(),
+        );
+
+        let missing =
+            b"%PDF-1.7\n1 0 obj << /Length 2 0 R >>\nstream\n<<ab\nendobj\n2 0 obj 2 endobj\n";
+        assert_corrupt_xref(
+            preflight_pdf_structure(missing, policy(missing.len(), 1_024, 3, 2)).unwrap_err(),
+        );
     }
 
     #[test]
-    fn preflight_admits_a_stream_without_its_end_word() {
+    fn preflight_and_write_open_refuse_streams_without_endstream_while_keeping_unique_endstream() {
         let pdf = |end: &str, length: &str| {
             let mut bytes = b"%PDF-1.7\n".to_vec();
             let mut objects = page_objects();
@@ -2866,30 +2875,35 @@ mod tests {
         };
         for (end, length) in [("", "13"), ("", "99999"), ("endstrem", "13"), ("", "5 0 R")] {
             let bytes = pdf(end, length);
-            preflight_pdf_structure(&bytes, policy(bytes.len(), 1_024, 10, 2)).unwrap();
-            let source =
-                crate::pdf_source::SourcePdf::open(&bytes[..], bytes.len() as u64).unwrap();
-            let len = source.stream_range((4, 0)).unwrap().2;
-            assert!((13..=22).contains(&len), "{end:?} {length}: {len}");
-        }
-        // An attached part of a PDF holds such words. The only `endstream` wins.
-        let bytes = pdf("endobj\nx\nendobj\nendstream", "99999");
-        let source = crate::pdf_source::SourcePdf::open(&bytes[..], bytes.len() as u64).unwrap();
-        assert_eq!(source.stream_range((4, 0)).unwrap().2, 29);
-        // What a repair could still find in such a body is not stepped over.
-        for space in [" ", "\n", "\r\n", "\t", "\0", "\x0c", " % a comment\n"] {
-            let bytes = pdf(&format!("8 0{space}obj << /Type /ObjStm /N 999 >>"), "13");
-            assert_too_large(
+            assert_corrupt_xref(
                 preflight_pdf_structure(&bytes, policy(bytes.len(), 1_024, 10, 2)).unwrap_err(),
             );
+            assert!(
+                crate::pdf_source::SourcePdf::open(&bytes[..], bytes.len() as u64).is_err(),
+                "Write policy must refuse missing endstream for ({end:?}, {length})"
+            );
         }
+        // Unindexed stream missing endstream with `endobject` + real `endobj` before next object must be refused.
+        let unindexed_swallow = b"%PDF-1.4\n1 0 obj\n<< /Length 49 >>\nstream\n(line1\nendobject line2) Tj\n0 0 m 9 9 l S\nendstrem\nendobj\n2 0 obj\n<< /Length 4 >>\nstream\nAAAA\nendstream\nendobj\n";
+        assert_corrupt_xref(
+            preflight_pdf_structure(
+                unindexed_swallow,
+                policy(unindexed_swallow.len(), 1_024, 10, 2),
+            )
+            .unwrap_err(),
+        );
+        // An attached part of a PDF holds `endobj` words inside the body, but the only `endstream` wins.
+        let bytes = pdf("endobj\nx\nendobj\nendstream", "99999");
+        preflight_pdf_structure(&bytes, policy(bytes.len(), 1_024, 10, 2)).unwrap();
+        let source = crate::pdf_source::SourcePdf::open(&bytes[..], bytes.len() as u64).unwrap();
+        assert_eq!(source.stream_range((4, 0)).unwrap().2, 29);
     }
 
     #[test]
-    fn preflight_takes_the_last_of_duplicate_lengths() {
-        // As the indexed reader reads the dictionary: 4, not the 999999 before.
+    fn preflight_takes_the_first_of_duplicate_lengths() {
+        // As the indexed reader reads the dictionary: 4, not the 999999 after.
         let bytes =
-            b"%PDF-1.7\n1 0 obj << /Length 999999 /Length 4 >>\nstream\nAAAA\nendstream\nendobj\n";
+            b"%PDF-1.7\n1 0 obj << /Length 4 /Length 999999 >>\nstream\nAAAA\nendstream\nendobj\n";
         preflight_pdf_structure(bytes, policy(bytes.len(), 1_024, 10, 2)).unwrap();
     }
 

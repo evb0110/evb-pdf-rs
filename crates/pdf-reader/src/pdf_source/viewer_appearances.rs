@@ -5,7 +5,7 @@ use super::{
     layers, slice, ViewerIndexes, ViewerSourceSession,
 };
 use crate::page_geometry::{intersect_rect, read_normalized_rect};
-use crate::pdf_source::{ByteSource, ObjectHeaders, TargetedLoader};
+use crate::pdf_source::{ByteSource, ReadPolicy, TargetedLoader};
 use crate::types::{
     annotation_print_flags, domain_error, format_pdf_object_ref, parse_default_appearance_bytes,
     parse_json_sidecar_bytes, set_print_flag, Result,
@@ -55,7 +55,9 @@ pub trait SliceHooks {
 
     fn print(&self) -> bool;
 
-    fn has_edits(&self) -> bool {
+    /// Whether live edits will append or replace annotation appearances after
+    /// resource scanning (which may omit `/Resources` and inherit page XObjects).
+    fn has_added_appearances(&self) -> bool {
         false
     }
 
@@ -350,7 +352,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
                 "Invalid viewer appearance selection",
             ));
         }
-        self.prepare_backing(ObjectHeaders::Viewer, options.password.as_deref())?;
+        self.prepare_backing(ReadPolicy::Display, options.password.as_deref())?;
         let (source, len, indexes) = self.active_backing();
         slice::read_selected_page_slice(
             &source,
@@ -373,7 +375,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
         password: Option<&str>,
         hooks: &impl SliceHooks,
     ) -> Result<Vec<u8>> {
-        self.prepare_backing(ObjectHeaders::Viewer, password)?;
+        self.prepare_backing(ReadPolicy::Display, password)?;
         let (source, len, indexes) = self.active_backing();
         slice::read_selected_page_slice(
             &source,

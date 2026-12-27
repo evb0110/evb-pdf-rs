@@ -7,7 +7,7 @@
 //! are bounded by the session (1 MiB by default).
 use super::ViewerIndexes;
 use crate::pdf_source::{
-    check_page_count_ceiling, written_real, ByteSource, ObjectHeaders, TargetedLoader,
+    check_page_count_ceiling, written_real, ByteSource, ReadPolicy, TargetedLoader,
 };
 use crate::types::format_pdf_object_ref;
 use crate::types::pdf_string_to_text;
@@ -58,7 +58,7 @@ pub fn read_structure<B: ByteSource + ?Sized>(
     page_number: u32,
 ) -> Result<Value> {
     let limits = indexes.limits;
-    let (reader, index, object_streams) = indexes.reader(source, len, ObjectHeaders::Viewer)?;
+    let (reader, index, object_streams) = indexes.reader(source, len, ReadPolicy::Display)?;
     let mut target = TargetedLoader::sharing_object_streams(&reader, index, object_streams);
     let (sparse_page_id, _ancestors) = target.load_viewer_page_branch(page_number)?;
 

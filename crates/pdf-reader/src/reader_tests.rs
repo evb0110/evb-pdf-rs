@@ -1251,15 +1251,15 @@ fn a_bookmark_of_a_tagged_document_does_not_read_its_structure() {
 }
 
 #[test]
-fn the_last_of_a_repeated_key_counts() {
+fn the_first_of_a_repeated_key_counts() {
     use crate::pdf_source::SourcePdf;
     let mut bytes = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
     for (index, body) in [
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200.0000001 100] /MediaBox [0 0 300 400] \
-         /Rotate 90 /Rotate 0 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /MediaBox [0 0 200.0000001 100] \
+         /Rotate 0 /Rotate 90 >>",
     ]
     .iter()
     .enumerate()
@@ -1285,7 +1285,7 @@ fn the_last_of_a_repeated_key_counts() {
         .collect();
     assert_eq!(media, [0, 0, 300, 400]);
     assert_eq!(page.get(b"Rotate").unwrap().as_i64().unwrap(), 0);
-    // The spelling of the number that no longer counts is gone with it.
+    // The spelling of the number in the ignored duplicate key is not recorded.
     assert!(pdf.reals().values().all(|reals| reals.is_empty()));
 }
 

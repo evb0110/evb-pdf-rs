@@ -11,7 +11,7 @@ use super::ViewerSourceSession;
 use super::{appearances, layers, ViewerIndexes};
 use crate::load_policy::{MAX_PDF_OBJECTS, MAX_PDF_STRUCTURAL_NESTING};
 use crate::page_geometry::materialize_inherited_page_properties;
-use crate::pdf_source::{corrupt, ByteSource, ObjectHeaders, TargetedLoader};
+use crate::pdf_source::{corrupt, ByteSource, ReadPolicy, TargetedLoader};
 use crate::pdf_writer::write_document;
 use crate::pdf_writer::BoundedPdfWriter;
 use crate::types::{domain_error, PdfObjectSource, Result, PDF_REFERENCE_LIMIT};
@@ -210,7 +210,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
     let mut partial = false;
     let (catalog_dict, mut page_dict, admitted, alias_map, forbidden_ids, parts) = {
         let page_tree = indexes.page_tree_cache();
-        let (reader, index, object_streams) = indexes.reader(source, len, ObjectHeaders::Viewer)?;
+        let (reader, index, object_streams) = indexes.reader(source, len, ReadPolicy::Display)?;
         let mut target = TargetedLoader::sharing_object_streams(&reader, index, object_streams);
         let (verified_page_id, raw_ancestors) =
             target.load_verified_viewer_page_branch(page_number, &page_tree)?;
@@ -305,15 +305,15 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
             &forbidden_ids,
             &mut partial,
         )?;
-        // A single-annotation slice has no page content. An edit removes
-        // annotations or adds an appearance from a document of its own, which
-        // names none of the page's pictures. Selected appearances that inherit
-        // page resources are scanned with the page content.
+        // A single-annotation slice has no page content. Delete-only edits
+        // remove annotations before scanning so unused shared images can be
+        // pruned; append/replace edits import writer appearances afterward
+        // that may inherit page resources, so keep every page XObject then.
         let inherited = !target
             .document
             .get_dictionary(resolved_page_id)?
             .has(b"Resources");
-        if !streams.is_empty() || (inherited && !partial) {
+        if !options.has_added_appearances() && (!streams.is_empty() || (inherited && !partial)) {
             if let Some(resources) = scan_image_resources(
                 &mut target,
                 &page_dict,

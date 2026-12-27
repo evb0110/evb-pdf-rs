@@ -1183,7 +1183,7 @@ impl<S: ByteSource> ScanCleanupSourceSession<S> {
                 strict: false,
                 conformance: false,
                 track_reals: false,
-                object_headers: ObjectHeaders::Standard,
+                policy: ReadPolicy::Write,
             };
             let mut target = TargetedLoader::new(&reader, &index);
             target.load_page_tree_all(true)?;
@@ -1276,7 +1276,7 @@ impl<S: ByteSource> ScanCleanupSourceSession<S> {
             strict: false,
             conformance: false,
             track_reals: false,
-            object_headers: ObjectHeaders::Standard,
+            policy: ReadPolicy::Write,
         };
         let mut loader = Loader::new(&reader, index);
         loader.object_streams = std::mem::take(&mut self.object_streams);
@@ -1618,7 +1618,7 @@ pub fn open_report_index<'a, S: ByteSource>(
     len: u64,
 ) -> Result<(Reader<'a, S>, XrefIndex)> {
     let mut reader = Reader::new(bytes, len)?;
-    reader.object_headers = ObjectHeaders::Viewer;
+    reader.policy = ReadPolicy::Display;
     let index = reader.index()?;
     if index.trailer.has(b"Encrypt") {
         return Err(unlock_encrypted_error());
@@ -2764,12 +2764,13 @@ fn map_parse_at_error(offset: u64, error: ParseFailure) -> Box<dyn Error> {
     }
 }
 
-/// Only the viewer metadata and slice readers accept noncanonical headers.
-/// Opening, inspecting, validating or rewriting a PDF keeps standard syntax.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ObjectHeaders {
-    Standard,
-    Viewer,
+/// Single policy owner for tolerant display reading versus conservative writer
+/// reading. Ordinary writers, structural checks, append/extract/merge/rewrite
+/// and optimize use `Write`; display, metadata and slice readers use `Display`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadPolicy {
+    Write,
+    Display,
 }
 
 pub struct Reader<'a, S: ?Sized> {
@@ -2781,7 +2782,7 @@ pub struct Reader<'a, S: ?Sized> {
     strict: bool,
     conformance: bool,
     track_reals: bool,
-    object_headers: ObjectHeaders,
+    policy: ReadPolicy,
 }
 
 impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
@@ -2804,14 +2805,14 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
             strict: false,
             conformance: false,
             track_reals: true,
-            object_headers: ObjectHeaders::Standard,
+            policy: ReadPolicy::Write,
         })
     }
 
     fn xref_offset_entry(&self, offset: u64, generation: u64) -> Option<XrefEntry> {
         // Byte zero is the PDF header. For viewing this shadows older
         // revisions like a free entry, whose generation is unused.
-        if self.object_headers == ObjectHeaders::Viewer && offset == 0 {
+        if self.policy == ReadPolicy::Display && offset == 0 {
             return Some(XrefEntry::Free);
         }
         Some(XrefEntry::Offset {
@@ -2925,10 +2926,7 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
     // A few files point at the 'r' of a classic xref in both startxref and
     // /Prev. Only after a parse failure, check that one exact line boundary.
     fn viewer_table_one_byte_before(&self, offset: u64) -> Result<bool> {
-        if self.object_headers != ObjectHeaders::Viewer
-            || offset < 2
-            || offset >= self.len - self.base
-        {
+        if self.policy != ReadPolicy::Display || offset < 2 || offset >= self.len - self.base {
             return Ok(false);
         }
         let marker = Self::read(self.bytes, self.len, self.base + offset - 2, 6)?;
@@ -3233,7 +3231,7 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
         offset: u64,
         expected: Option<ObjectId>,
     ) -> Result<(ObjectId, Object, Option<u64>, RealSpellings)> {
-        let viewer = self.object_headers == ObjectHeaders::Viewer;
+        let viewer = self.policy == ReadPolicy::Display;
         // One lost byte can leave a mix of exact and one-byte-late xref
         // entries. Include two bytes in the same read to recognize a digit
         // immediately after EOL. Never accept a suffix of a different object
@@ -3336,29 +3334,45 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
                 let word = &chunk[search + hit..];
                 let at = position + (search + hit) as u64;
                 search += hit + 1;
-                let ends_object = word.starts_with(ENDOBJ);
+                let ends_object = self.policy == ReadPolicy::Display && word.starts_with(ENDOBJ);
                 if !ends_object && !word.starts_with(ENDSTREAM) {
                     continue;
                 }
-                let around = Self::read(self.bytes, self.len, at.saturating_sub(2), 64)?;
-                let eol = match &around[..2.min(around.len())] {
+                let before_at = at.saturating_sub(2);
+                let prefix_len = (at - before_at) as usize;
+                let around = Self::read(self.bytes, self.len, before_at, 64)?;
+                let eol = match &around[..prefix_len.min(around.len())] {
                     [b'\r', b'\n'] => 2,
-                    [_, b'\n' | b'\r'] => 1,
+                    [_, b'\n' | b'\r'] | [b'\n' | b'\r'] => 1,
                     _ => continue,
                 };
                 if ends_object {
+                    let after_endobj = &around[(prefix_len + ENDOBJ.len()).min(around.len())..];
+                    if !after_endobj
+                        .first()
+                        .is_none_or(|&byte| is_pdf_whitespace(byte) || is_pdf_delimiter(byte))
+                    {
+                        continue;
+                    }
                     // Chunks overlap, so one end can be found twice.
                     let candidate = Some(at.saturating_sub(eol).max(start));
                     several |= object_end.is_some_and(|_| object_end != candidate);
                     object_end = object_end.or(candidate);
                     continue;
                 }
-                let after = &around[(2 + ENDSTREAM.len()).min(around.len())..];
+                let after = &around[(prefix_len + ENDSTREAM.len()).min(around.len())..];
                 let skipped = after
                     .iter()
                     .take_while(|byte| is_pdf_whitespace(**byte))
                     .count();
-                if at - eol < start || !after[skipped..].starts_with(ENDOBJ) {
+                let Some(after_endobj) = after[skipped..].strip_prefix(ENDOBJ) else {
+                    continue;
+                };
+                if at - eol < start
+                    || !after_endobj
+                        .first()
+                        .is_none_or(|&byte| is_pdf_whitespace(byte) || is_pdf_delimiter(byte))
+                {
                     continue;
                 }
                 if found.is_some() {
@@ -3731,7 +3745,11 @@ impl<'r, 'a, S: ByteSource + ?Sized> Loader<'r, 'a, S> {
         };
         let declared = match dict.get(b"Length") {
             Ok(Object::Reference(length)) => match self.length(*length) {
-                Err(error) if self.reader.strict || !is_corrupt(error.as_ref()) => {
+                Err(error)
+                    if self.reader.policy == ReadPolicy::Write
+                        || self.reader.strict
+                        || !is_corrupt(error.as_ref()) =>
+                {
                     return Err(error)
                 }
                 length => length.unwrap_or_default(),
@@ -4072,6 +4090,23 @@ impl XrefView for RevisionView<'_> {
     }
 }
 
+fn find_endobj_token(bytes: &[u8]) -> Option<usize> {
+    let mut pos = 0;
+    while let Some(hit) = find_bytes(&bytes[pos..], b"endobj") {
+        let at = pos + hit;
+        let before_ok =
+            at == 0 || is_pdf_whitespace(bytes[at - 1]) || is_pdf_delimiter(bytes[at - 1]);
+        let after_ok = bytes
+            .get(at + 6)
+            .is_none_or(|&byte| is_pdf_whitespace(byte) || is_pdf_delimiter(byte));
+        if before_ok && after_ok {
+            return Some(at);
+        }
+        pos = at + 1;
+    }
+    None
+}
+
 impl<'a> IndirectStreamEnds<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
         Self {
@@ -4155,14 +4190,14 @@ impl<'a> IndirectStreamEnds<'a> {
         }
         if self.unindexed {
             // The scan goes on after the end found, so each byte is searched
-            // a fixed number of times.
+            // a fixed number of times. Write preflight requires a real
+            // `endstream` before the next token-delimited `endobj`.
             let body = usize::try_from(data)
                 .ok()
                 .and_then(|data| self.bytes.get(data..))
                 .unwrap_or_default();
-            let object = find_bytes(body, b"endobj");
+            let object = find_endobj_token(body);
             return find_bytes(&body[..object.unwrap_or(body.len())], b"endstream")
-                .or(object)
                 .map(|len| len as u64)
                 .ok_or_else(|| corrupt("PDF stream has no endstream"));
         }
@@ -4388,8 +4423,8 @@ impl<'a> Cursor<'a> {
                         }
                         b'/' => {
                             let key = self.name()?;
-                            // The last of duplicate keys counts, as other
-                            // viewers read it. Strict verification refuses
+                            // The first of duplicate keys counts for both
+                            // viewer and writer. Strict verification refuses
                             // duplicate keys just as strict qpdf exit 0 does.
                             let repeated = dictionary.has(&key);
                             if repeated && self.strict {
@@ -4397,20 +4432,22 @@ impl<'a> Cursor<'a> {
                                     String::from_utf8_lossy(&key).into_owned(),
                                 ));
                             }
-                            let value = if self.track_reals {
+                            let value = if self.track_reals && !repeated {
                                 let mark = self.path.len();
                                 path_key(&mut self.path, &key);
-                                if repeated {
-                                    let path = &self.path;
-                                    self.reals.retain(|real, _| !real.starts_with(path));
-                                }
                                 let value = self.object(depth + 1)?;
                                 self.path.truncate(mark);
                                 value
                             } else {
-                                self.object(depth + 1)?
+                                let track = self.track_reals;
+                                self.track_reals = false;
+                                let value = self.object(depth + 1);
+                                self.track_reals = track;
+                                value?
                             };
-                            dictionary.set(key, value);
+                            if !repeated {
+                                dictionary.set(key, value);
+                            }
                         }
                         _ => return Err(Invalid),
                     }
@@ -5268,11 +5305,20 @@ mod tests {
         let shallow = chain(MAX_OBJECT_STREAM_NESTING);
         let source = SourcePdf::open(&shallow[..], shallow.len() as u64).unwrap();
         assert_eq!(member_value(&source.document, 0, 0), 1_000);
-        // At the ceiling the declared length is given up. The end of the data
-        // is then found as for any other wrong length.
+        // At the ceiling Write refuses (preserving strict indirect /Length errors),
+        // while Display gives up the declared length and finds the unique endstream.
         let deep = chain(200);
-        let source = SourcePdf::open(&deep[..], deep.len() as u64).unwrap();
-        assert_eq!(member_value(&source.document, 0, 0), 1_000);
+        let error = SourcePdf::open(&deep[..], deep.len() as u64).err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<NativeError>().unwrap().code,
+            NativeErrorCode::CorruptXref
+        );
+        let mut reader = Reader::new(&deep[..], deep.len() as u64).unwrap();
+        reader.policy = super::ReadPolicy::Display;
+        let index = reader.index().unwrap();
+        let mut loader = Loader::new(&reader, &index);
+        let page = loader.load((1, 0)).unwrap();
+        assert!(page.as_dict().is_ok());
     }
 
     #[test]
@@ -5638,5 +5684,222 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(p1_bytes, expected_json);
+    }
+
+    #[test]
+    fn read_policy_keeps_first_of_duplicate_keys_and_separates_write_from_display_stream_recovery()
+    {
+        let build = |objects: &[(u32, String)]| -> Vec<u8> {
+            let max_id = objects.iter().map(|(id, _)| *id).max().unwrap_or(0);
+            let mut offsets = vec![None; (max_id as usize) + 1];
+            let mut pdf = b"%PDF-1.4\n".to_vec();
+            for (id, body) in objects {
+                offsets[*id as usize] = Some(pdf.len());
+                pdf.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+            }
+            let xref = pdf.len();
+            pdf.extend_from_slice(
+                format!("xref\n0 {}\n0000000000 65535 f \n", max_id + 1).as_bytes(),
+            );
+            for offset in offsets.iter().skip(1) {
+                if let Some(off) = offset {
+                    pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+                } else {
+                    pdf.extend_from_slice(b"0000000000 65535 f \n");
+                }
+            }
+            pdf.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                    max_id + 1
+                )
+                .as_bytes(),
+            );
+            pdf
+        };
+
+        // 1. Both Write (SourcePdf::open) and Display (viewer slice) take the FIRST duplicate key.
+        let dup_pdf = build(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Contents 5 0 R /Resources << >> >>".into(),
+            ),
+            (4, "<< /Length 13 >>\nstream\n0 0 m 9 9 l S\nendstream".into()),
+            (5, "<< /Length 0 >>\nstream\n\nendstream".into()),
+        ]);
+        let src = SourcePdf::open(dup_pdf.as_slice(), dup_pdf.len() as u64).unwrap();
+        let page = src.document.get_dictionary((3, 0)).unwrap();
+        assert_eq!(
+            page.get(b"Contents").unwrap().as_reference().unwrap(),
+            (4, 0)
+        );
+        let slice = super::viewer::slice::read_viewer_page_slice(
+            dup_pdf.as_slice(),
+            dup_pdf.len() as u64,
+            1,
+            1024 * 1024,
+        )
+        .unwrap();
+        let slice_doc = Document::load_mem(&slice).unwrap();
+        let slice_page = *slice_doc.get_pages().get(&1).unwrap();
+        assert_eq!(slice_doc.get_page_content(slice_page), b"0 0 m 9 9 l S\n");
+
+        // 2. Missing `endstream` terminated by sole `endobj`: refused by Write, accepted by Display.
+        let missing_endstream = build(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << >> >>".into(),
+            ),
+            (4, "<< /Length 13 >>\nstream\n0 0 m 9 9 l S".into()),
+        ]);
+        assert!(
+            SourcePdf::open(missing_endstream.as_slice(), missing_endstream.len() as u64).is_err()
+        );
+        let slice = super::viewer::slice::read_viewer_page_slice(
+            missing_endstream.as_slice(),
+            missing_endstream.len() as u64,
+            1,
+            1024 * 1024,
+        )
+        .unwrap();
+        let slice_doc = Document::load_mem(&slice).unwrap();
+        let slice_page = *slice_doc.get_pages().get(&1).unwrap();
+        assert_eq!(slice_doc.get_page_content(slice_page), b"0 0 m 9 9 l S\n");
+
+        // 3. `endobject` prefix inside stream with damaged `endstream`:
+        //    - When real `endobj` is intact, Display ignores `endobject` (token boundary) and reads the full stream; Write refuses.
+        //    - When real `endobj` is ALSO damaged (`endobx`), BOTH Write and Display refuse (no truncation at `endobject`).
+        let body = "(line1\nendobject line2) Tj\n0 0 m 9 9 l S\nendstrem";
+        let endobject_with_real_endobj = build(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << >> >>".into(),
+            ),
+            (4, format!("<< /Length {} >>\nstream\n{body}", body.len())),
+        ]);
+        assert!(SourcePdf::open(
+            endobject_with_real_endobj.as_slice(),
+            endobject_with_real_endobj.len() as u64
+        )
+        .is_err());
+        let display_slice = super::viewer::slice::read_viewer_page_slice(
+            endobject_with_real_endobj.as_slice(),
+            endobject_with_real_endobj.len() as u64,
+            1,
+            1024 * 1024,
+        )
+        .unwrap();
+        let display_doc = Document::load_mem(&display_slice).unwrap();
+        let display_page = *display_doc.get_pages().get(&1).unwrap();
+        assert_eq!(
+            display_doc.get_page_content(display_page),
+            format!("{body}\n").as_bytes()
+        );
+
+        let mut endobject_no_real_endobj = endobject_with_real_endobj.clone();
+        let needle = b"endstrem\nendobj";
+        let pos = endobject_no_real_endobj
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap();
+        endobject_no_real_endobj[pos + 9..pos + 15].copy_from_slice(b"endobx");
+        assert!(SourcePdf::open(
+            endobject_no_real_endobj.as_slice(),
+            endobject_no_real_endobj.len() as u64
+        )
+        .is_err());
+        assert!(super::viewer::slice::read_viewer_page_slice(
+            endobject_no_real_endobj.as_slice(),
+            endobject_no_real_endobj.len() as u64,
+            1,
+            1024 * 1024,
+        )
+        .is_err());
+
+        // 4. Corrupt indirect `/Length`: refused by Write, recovered by Display.
+        let corrupt_len = build(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << >> >>".into(),
+            ),
+            (4, "<< /Length 5 0 R >>\nstream\n0 0 m 9 9 l S\nendstream".into()),
+            (5, "bad_token_(".into()),
+        ]);
+        assert!(SourcePdf::open(corrupt_len.as_slice(), corrupt_len.len() as u64).is_err());
+        assert!(super::viewer::slice::read_viewer_page_slice(
+            corrupt_len.as_slice(),
+            corrupt_len.len() as u64,
+            1,
+            1024 * 1024,
+        )
+        .is_ok());
+
+        // 5. Bug 1B: SliceHooks::has_added_appearances keeps shared page XObjects;
+        //    delete-only / no added appearances still prunes unused `/Back`.
+        let shared = build(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (
+                2,
+                "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 100 100] /Resources 5 0 R >>".into(),
+            ),
+            (3, "<< /Type /Page /Parent 2 0 R /Contents 8 0 R >>".into()),
+            (4, "<< /Type /Page /Parent 2 0 R /Contents 9 0 R >>".into()),
+            (5, "<< /XObject << /Front 6 0 R /Back 7 0 R >> >>".into()),
+            (
+                6,
+                "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\nRRR\nendstream".into(),
+            ),
+            (
+                7,
+                "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\nBBB\nendstream".into(),
+            ),
+            (8, "<< /Length 9 >>\nstream\n/Front Do\nendstream".into()),
+            (9, "<< /Length 8 >>\nstream\n/Back Do\nendstream".into()),
+        ]);
+        struct Hook(bool);
+        impl super::viewer::appearances::SliceHooks for Hook {
+            fn print(&self) -> bool {
+                false
+            }
+            fn has_added_appearances(&self) -> bool {
+                self.0
+            }
+            fn layer_config(&self) -> super::viewer::layers::LayerConfig {
+                super::viewer::layers::LayerConfig::default()
+            }
+            fn select<S: ByteSource + ?Sized>(
+                &self,
+                _target: &mut super::TargetedLoader<'_, '_, S>,
+                _page_id: ObjectId,
+                _page_number: u32,
+                _page: &mut Dictionary,
+            ) -> crate::types::Result<()> {
+                Ok(())
+            }
+        }
+        let mut session =
+            ViewerSourceSession::request(shared.as_slice(), shared.len() as u64).unwrap();
+        let pruned = session
+            .read_viewer_slice_with_hooks(1, 1024 * 1024, 0, None, &Hook(false))
+            .unwrap();
+        assert!(
+            crate::types::find_bytes(&pruned, b"BBB").is_none(),
+            "delete/plain slice prunes unused Back"
+        );
+        let kept = session
+            .read_viewer_slice_with_hooks(1, 1024 * 1024, 0, None, &Hook(true))
+            .unwrap();
+        assert!(
+            crate::types::find_bytes(&kept, b"BBB").is_some(),
+            "added/replaced live appearance keeps Back"
+        );
     }
 }
