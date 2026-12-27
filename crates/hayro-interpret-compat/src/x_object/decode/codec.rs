@@ -4,6 +4,10 @@
 
 use super::PART_PIXELS;
 use crate::Stop;
+use hayro_ccitt::{
+    CancelHandle as CcittCancel, DecodeSettings as CcittSettings, Decoder as CcittDecoder,
+    EncodingMode,
+};
 use hayro_jpeg2000::{CancelHandle, ColorSpace as JpxSpace, DecodeSettings as JpxSettings};
 use hayro_syntax::Filter;
 use hayro_syntax::bit_reader::BitWriter;
@@ -18,10 +22,12 @@ use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
-/// Chunk size (256 KiB) between cooperative stop polls during Flate inflation
-/// and outer stream filter decoding.
-const INFLATE_PART: usize = 256 * 1024;
+/// Chunk size (1 MiB) between cooperative stop polls during Flate inflation
+/// and outer stream filter decoding. Large enough to amortize `zlib-rs` 32 KiB
+/// sliding-window transitions while still stopping within a few milliseconds.
+const INFLATE_PART: usize = 1024 * 1024;
 const ZLIB_WINDOW_SIZE: usize = 32 * 1024;
+const MAX_INITIAL_RESERVE: usize = 32 * 1024 * 1024;
 
 pub(super) fn decode<'a>(
     stream: &Stream<'a>,
@@ -37,7 +43,11 @@ pub(super) fn decode<'a>(
     };
     if !matches!(
         last_filter,
-        Filter::DctDecode | Filter::JpxDecode | Filter::Jbig2Decode
+        Filter::DctDecode
+            | Filter::JpxDecode
+            | Filter::Jbig2Decode
+            | Filter::CcittFaxDecode
+            | Filter::FlateDecode
     ) {
         return stream.decoded_image(params).ok();
     }
@@ -70,6 +80,13 @@ pub(super) fn decode<'a>(
         Filter::DctDecode => jpeg(&stage_data, last_params, params, stop),
         Filter::JpxDecode => jpx(&stage_data, params, stop),
         Filter::Jbig2Decode => jbig2(&stage_data, last_params, params, stop),
+        Filter::CcittFaxDecode => ccitt(&stage_data, last_params, params, stop),
+        Filter::FlateDecode => {
+            flate_decode(&stage_data, last_params, stop).map(|buf| FilterResult {
+                data: Cow::Owned(buf),
+                image_data: None,
+            })
+        }
         _ => unreachable!(),
     }
 }
@@ -179,27 +196,32 @@ fn zlib_body(data: &[u8]) -> Option<&[u8]> {
 fn inflate_chunked(mut data: &[u8], zero_window: bool, stop: &Stop) -> Result<Vec<u8>, Vec<u8>> {
     static ZEROS: [u8; ZLIB_WINDOW_SIZE] = [0; ZLIB_WINDOW_SIZE];
 
+    if stop.wanted() {
+        return Err(Vec::new());
+    }
     let mut inflate = Inflate::new(false, 15);
     if zero_window {
         inflate.set_dictionary(&ZEROS).ok();
     }
-    let mut out = Vec::new();
+    let initial = if data.len() >= INFLATE_PART {
+        data.len()
+            .saturating_add(data.len() / 8)
+            .min(MAX_INITIAL_RESERVE)
+    } else {
+        data.len().clamp(512, ZLIB_WINDOW_SIZE)
+    };
+    let mut out = vec![0_u8; initial];
     let mut written = 0_usize;
-    let initial = data.len().clamp(512, ZLIB_WINDOW_SIZE);
 
     loop {
         if stop.wanted() {
             return Err(Vec::new());
         }
-        let chunk = if written == 0 {
-            initial
-        } else {
-            written.clamp(initial, INFLATE_PART)
-        };
-        let limit = written.checked_add(chunk).ok_or_else(Vec::new)?;
-        if out.len() < limit {
-            out.resize(limit, 0);
+        if written == out.len() {
+            let next = out.len().checked_mul(2).ok_or_else(Vec::new)?;
+            out.resize(next, 0);
         }
+        let limit = written.saturating_add(INFLATE_PART).min(out.len());
 
         let (total_in, total_out) = (inflate.total_in(), inflate.total_out());
         let result = inflate.decompress(data, &mut out[written..limit], InflateFlush::NoFlush);
@@ -285,7 +307,8 @@ fn unfilter_predictor(mut data: Vec<u8>, params: &Dict<'_>, stop: &Stop) -> Opti
                     16 => {
                         let distance = 2 * colors;
                         for i in (distance..row.len().saturating_sub(1)).step_by(2) {
-                            let left = u16::from_be_bytes([row[i - distance], row[i - distance + 1]]);
+                            let left =
+                                u16::from_be_bytes([row[i - distance], row[i - distance + 1]]);
                             let value = u16::from_be_bytes([row[i], row[i + 1]]).wrapping_add(left);
                             row[i..i + 2].copy_from_slice(&value.to_be_bytes());
                         }
@@ -336,72 +359,135 @@ fn unfilter_predictor(mut data: Vec<u8>, params: &Dict<'_>, stop: &Stop) -> Opti
     }
 }
 
-fn unfilter_png_row(filter: u8, bpp: usize, previous: &[u8], current: &mut [u8]) {
+fn unfilter_png_row(mut filter: u8, bpp: usize, previous: &[u8], current: &mut [u8]) {
+    if previous.is_empty() {
+        if filter == 4 {
+            filter = 1;
+        } else if filter == 2 {
+            filter = 0;
+        }
+    }
+    let mut aligned = if matches!(bpp, 1 | 2 | 3 | 4 | 6 | 8) {
+        current.len() - current.len() % bpp
+    } else {
+        0
+    };
+    if !previous.is_empty() && previous.len() < aligned {
+        aligned = previous.len() - previous.len() % bpp;
+    }
+    let head_cur = &mut current[..aligned];
+    let head_prev = previous.get(..aligned).unwrap_or(previous);
+
+    macro_rules! dispatch_bpp {
+        ($fn_name:ident, $($arg:expr),*) => {
+            match bpp {
+                1 => $fn_name::<1>($($arg),*),
+                2 => $fn_name::<2>($($arg),*),
+                3 => $fn_name::<3>($($arg),*),
+                4 => $fn_name::<4>($($arg),*),
+                6 => $fn_name::<6>($($arg),*),
+                8 => $fn_name::<8>($($arg),*),
+                _ => {}
+            }
+        };
+    }
+
     match filter {
         0 => {}
-        1 => {
-            for i in bpp..current.len() {
-                current[i] = current[i].wrapping_add(current[i - bpp]);
-            }
-        }
+        1 => dispatch_bpp!(unfilter_sub, head_cur),
         2 => {
-            for (c, &p) in current.iter_mut().zip(previous.iter()) {
+            for (c, &p) in head_cur.iter_mut().zip(head_prev.iter()) {
                 *c = c.wrapping_add(p);
             }
         }
-        3 => {
-            if previous.is_empty() {
-                for i in bpp..current.len() {
-                    current[i] = current[i].wrapping_add(current[i - bpp] / 2);
-                }
-            } else {
-                let head = bpp.min(current.len()).min(previous.len());
-                for i in 0..head {
-                    current[i] = current[i].wrapping_add(previous[i] / 2);
-                }
-                for i in head..current.len().min(previous.len()) {
-                    let avg = ((u16::from(current[i - bpp]) + u16::from(previous[i])) / 2) as u8;
-                    current[i] = current[i].wrapping_add(avg);
-                }
-            }
+        3 if head_prev.is_empty() => dispatch_bpp!(unfilter_avg_first, head_cur),
+        3 => dispatch_bpp!(unfilter_avg, head_prev, head_cur),
+        4 => dispatch_bpp!(unfilter_paeth, head_prev, head_cur),
+        _ => return,
+    }
+
+    for i in aligned..current.len() {
+        let left = i.checked_sub(bpp).map_or(0, |j| current[j]);
+        let above = previous.get(i).copied().unwrap_or(0);
+        let above_left = i
+            .checked_sub(bpp)
+            .and_then(|j| previous.get(j))
+            .copied()
+            .unwrap_or(0);
+        let pred = match filter {
+            0 => 0,
+            1 => left,
+            2 => above,
+            3 => ((u16::from(left) + u16::from(above)) / 2) as u8,
+            4 => paeth(i16::from(left), i16::from(above), i16::from(above_left)),
+            _ => 0,
+        };
+        current[i] = current[i].wrapping_add(pred);
+    }
+}
+
+fn unfilter_sub<const BPP: usize>(current: &mut [u8]) {
+    let mut prev = [0_u8; BPP];
+    for chunk in current.as_chunks_mut::<BPP>().0 {
+        for i in 0..BPP {
+            chunk[i] = chunk[i].wrapping_add(prev[i]);
         }
-        4 => {
-            let len = current.len();
-            if previous.is_empty() {
-                for i in bpp..len {
-                    current[i] = current[i].wrapping_add(current[i - bpp]);
-                }
-            } else {
-                let head = bpp.min(len).min(previous.len());
-                for i in 0..head {
-                    current[i] = current[i].wrapping_add(previous[i]);
-                }
-                for i in head..len.min(previous.len()) {
-                    let a = current[i - bpp];
-                    let b = previous[i];
-                    let c = previous[i - bpp];
-                    current[i] = current[i].wrapping_add(paeth(a, b, c));
-                }
-            }
+        prev = *chunk;
+    }
+}
+
+fn unfilter_avg_first<const BPP: usize>(current: &mut [u8]) {
+    let mut prev = [0_u8; BPP];
+    for chunk in current.as_chunks_mut::<BPP>().0 {
+        for i in 0..BPP {
+            chunk[i] = chunk[i].wrapping_add(prev[i] / 2);
         }
-        _ => {}
+        prev = *chunk;
+    }
+}
+
+fn unfilter_avg<const BPP: usize>(previous: &[u8], current: &mut [u8]) {
+    let mut prev = [0_u8; BPP];
+    for (chunk, above) in current
+        .as_chunks_mut::<BPP>()
+        .0
+        .iter_mut()
+        .zip(previous.as_chunks::<BPP>().0)
+    {
+        for i in 0..BPP {
+            chunk[i] =
+                chunk[i].wrapping_add(((u16::from(above[i]) + u16::from(prev[i])) / 2) as u8);
+        }
+        prev = *chunk;
+    }
+}
+
+fn unfilter_paeth<const BPP: usize>(previous: &[u8], current: &mut [u8]) {
+    let mut a_bpp = [0_i16; BPP];
+    let mut c_bpp = [0_i16; BPP];
+    for (c, p) in current
+        .as_chunks_mut::<BPP>()
+        .0
+        .iter_mut()
+        .zip(previous.as_chunks::<BPP>().0)
+    {
+        for i in 0..BPP {
+            let b = i16::from(p[i]);
+            c[i] = c[i].wrapping_add(paeth(a_bpp[i], b, c_bpp[i]));
+            a_bpp[i] = i16::from(c[i]);
+            c_bpp[i] = b;
+        }
     }
 }
 
 #[inline]
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
-    let (a, b, c) = (i16::from(a), i16::from(b), i16::from(c));
-    let p = a + b - c;
-    let pa = (p - a).abs();
-    let pb = (p - b).abs();
-    let pc = (p - c).abs();
-    if pa <= pb && pa <= pc {
-        a as u8
-    } else if pb <= pc {
-        b as u8
-    } else {
-        c as u8
-    }
+fn paeth(a: i16, b: i16, c: i16) -> u8 {
+    let thresh = c * 3 - (a + b);
+    let lo = a.min(b);
+    let hi = a.max(b);
+    let t0 = if hi <= thresh { lo } else { c };
+    let t1 = if thresh <= lo { hi } else { t0 };
+    t1 as u8
 }
 
 fn decode_ascii_hex(data: &[u8], stop: &Stop) -> Option<Vec<u8>> {
@@ -441,25 +527,38 @@ fn decode_ascii85(data: &[u8], stop: &Stop) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity((data.len() * 4) / 5);
     let mut tuple = [0_u8; 5];
     let mut count = 0_usize;
-    let mut saw_tilde = false;
+
+    let flush_group = |tuple: &[u8; 5], count: &mut usize, out: &mut Vec<u8>| -> Option<()> {
+        if *count == 0 {
+            return Some(());
+        }
+        if *count == 1 {
+            return None;
+        }
+        let mut padded = *tuple;
+        for slot in &mut padded[*count..] {
+            *slot = 84;
+        }
+        let mut val = 0_u64;
+        for &digit in &padded {
+            val = val * 85 + u64::from(digit);
+        }
+        let word = u32::try_from(val).ok()?;
+        out.extend_from_slice(&word.to_be_bytes()[..*count - 1]);
+        *count = 0;
+        Some(())
+    };
 
     'outer: for chunk in data.chunks(INFLATE_PART) {
         if stop.wanted() {
             return None;
         }
         for &byte in chunk {
-            if saw_tilde {
-                if byte == b'>' {
-                    break 'outer;
-                }
-                return None;
-            }
             match byte {
                 b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' | b'\0' => continue,
-                b'~' => {
-                    saw_tilde = true;
-                }
-                b'z' if count == 0 => {
+                b'~' => break 'outer,
+                b'z' => {
+                    flush_group(&tuple, &mut count, &mut out)?;
                     out.extend_from_slice(&[0; 4]);
                 }
                 b'!'..=b'u' => {
@@ -480,20 +579,7 @@ fn decode_ascii85(data: &[u8], stop: &Stop) -> Option<Vec<u8>> {
         }
     }
 
-    if count == 1 {
-        return None;
-    }
-    if count > 1 {
-        for slot in &mut tuple[count..] {
-            *slot = 84;
-        }
-        let mut val = 0_u64;
-        for &digit in &tuple {
-            val = val * 85 + u64::from(digit);
-        }
-        let word = u32::try_from(val).ok()?;
-        out.extend_from_slice(&word.to_be_bytes()[..count - 1]);
-    }
+    flush_group(&tuple, &mut count, &mut out)?;
     Some(out)
 }
 
@@ -890,6 +976,171 @@ fn jbig2(
             width: bitmap.width(),
             height: bitmap.height(),
         }),
+    })
+}
+
+fn ccitt(
+    data: &[u8],
+    params: &Dict<'_>,
+    image_params: &ImageDecodeParams,
+    stop: &Stop,
+) -> Option<FilterResult<'static>> {
+    if stop.wanted() {
+        return None;
+    }
+    let k = params.get::<i32>(K).unwrap_or(0);
+    let columns = params.get::<usize>(COLUMNS).unwrap_or(1728) as u32;
+    let rows = if image_params.height > 0 {
+        image_params.height
+    } else {
+        params.get::<u32>(ROWS).unwrap_or(0)
+    };
+    let output_len = (columns as usize).checked_mul(rows as usize)?;
+
+    let settings = CcittSettings {
+        columns,
+        rows,
+        end_of_block: params.get::<bool>(END_OF_BLOCK).unwrap_or(true),
+        end_of_line: params.get::<bool>(END_OF_LINE).unwrap_or(false),
+        rows_are_byte_aligned: params.get::<bool>(ENCODED_BYTE_ALIGN).unwrap_or(false),
+        encoding: if k < 0 {
+            EncodingMode::Group4
+        } else if k == 0 {
+            EncodingMode::Group3_1D
+        } else {
+            EncodingMode::Group3_2D
+        },
+        strict: false,
+        cancel: stop.is_possible().then(|| {
+            let cancel = stop.clone();
+            CcittCancel::new(move || cancel.wanted())
+        }),
+    };
+    let white: u8 = if params.get::<bool>(BLACK_IS_1).unwrap_or(false) {
+        0x00
+    } else {
+        0xFF
+    };
+
+    let (decoded, bpc, decoded_rows) = if image_params.is_indexed {
+        struct BitPackDecoder {
+            output: Vec<u8>,
+            columns: u32,
+            stride: usize,
+            white: u8,
+            last_byte_mask: u8,
+            decoded_rows: u32,
+        }
+
+        impl CcittDecoder for BitPackDecoder {
+            fn push_row(&mut self, changes: &[u32]) {
+                let start = self.decoded_rows as usize * self.stride;
+                let end = start + self.stride;
+                if self.output.len() < end {
+                    self.output.resize(end, self.white);
+                }
+                let row = &mut self.output[start..end];
+                for (span_start, span_end) in ccitt_black_spans(changes, self.columns) {
+                    let (first, last) = (span_start / 8, (span_end - 1) / 8);
+                    let first_mask = 0xFF_u8 >> (span_start % 8);
+                    let last_mask = 0xFF_u8 << (7 - (span_end - 1) % 8);
+                    if first == last {
+                        row[first] ^= first_mask & last_mask;
+                    } else {
+                        row[first] ^= first_mask;
+                        row[first + 1..last].fill(!self.white);
+                        row[last] ^= last_mask;
+                    }
+                }
+                if let Some(last) = row.last_mut() {
+                    *last &= self.last_byte_mask;
+                }
+                self.decoded_rows += 1;
+            }
+        }
+
+        let stride = (columns as usize).div_ceil(8);
+        let mut decoder = BitPackDecoder {
+            output: vec![white; stride.checked_mul(rows as usize)?],
+            columns,
+            stride,
+            white,
+            last_byte_mask: 0xFF_u8 << ((8 - columns % 8) % 8),
+            decoded_rows: 0,
+        };
+        let result = hayro_ccitt::decode(data, &mut decoder, &settings);
+        if stop.happened() || stop.wanted() {
+            return None;
+        }
+        if result.is_err() && decoder.decoded_rows == 0 {
+            return None;
+        }
+        decoder
+            .output
+            .truncate(decoder.decoded_rows as usize * stride);
+        (decoder.output, 1, decoder.decoded_rows)
+    } else {
+        struct Luma8Decoder {
+            output: Vec<u8>,
+            columns: u32,
+            white: u8,
+            decoded_rows: u32,
+        }
+
+        impl CcittDecoder for Luma8Decoder {
+            fn push_row(&mut self, changes: &[u32]) {
+                let start = self.decoded_rows as usize * self.columns as usize;
+                let end = start + self.columns as usize;
+                if self.output.len() < end {
+                    self.output.resize(end, self.white);
+                }
+                let row = &mut self.output[start..end];
+                for (span_start, span_end) in ccitt_black_spans(changes, self.columns) {
+                    row[span_start..span_end].fill(!self.white);
+                }
+                self.decoded_rows += 1;
+            }
+        }
+
+        let mut decoder = Luma8Decoder {
+            output: vec![white; output_len],
+            columns,
+            white,
+            decoded_rows: 0,
+        };
+        let result = hayro_ccitt::decode(data, &mut decoder, &settings);
+        if stop.happened() || stop.wanted() {
+            return None;
+        }
+        if result.is_err() && decoder.decoded_rows == 0 {
+            return None;
+        }
+        if result.is_err() || rows == 0 {
+            decoder
+                .output
+                .truncate(decoder.decoded_rows as usize * columns as usize);
+        }
+        (decoder.output, 8, decoder.decoded_rows)
+    };
+
+    Some(FilterResult {
+        data: Cow::Owned(decoded),
+        image_data: Some(ImageData {
+            alpha: None,
+            color_space: Some(ImageColorSpace::Gray),
+            bits_per_component: bpc,
+            width: columns,
+            height: if rows == 0 { decoded_rows } else { rows },
+        }),
+    })
+}
+
+fn ccitt_black_spans(changes: &[u32], columns: u32) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let limit = columns as usize;
+    changes.chunks(2).filter_map(move |span| {
+        let start = (span[0] as usize).min(limit);
+        let end = span.get(1).map_or(limit, |&v| (v as usize).min(limit));
+        (start < end).then_some((start, end))
     })
 }
 

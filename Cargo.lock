@@ -466,6 +466,7 @@ name = "hayro-interpret"
 version = "0.10.0"
 dependencies = [
  "bitflags",
+ "hayro-ccitt",
  "hayro-cmap",
  "hayro-font",
  "hayro-jbig2",

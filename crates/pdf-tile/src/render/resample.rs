@@ -236,8 +236,9 @@ pub(crate) fn try_decode_ccitt_stencil_packed(
     width: u32,
     height: u32,
     interpolate: bool,
+    stop: &Stop,
 ) -> Option<PackedBilevel> {
-    try_decode_ccitt_bilevel_packed(stream, width, height, interpolate, true)
+    try_decode_ccitt_bilevel_packed(stream, width, height, interpolate, true, stop)
 }
 
 /// Try to decode a single-filter 1-bit CCITT `DeviceGray` raster image (with no
@@ -248,6 +249,7 @@ pub(crate) fn try_decode_ccitt_raster_packed(
     width: u32,
     height: u32,
     interpolate: bool,
+    stop: &Stop,
 ) -> Option<PackedBilevel> {
     let dict = stream.dict();
     if dict.contains_key(SMASK) || dict.contains_key(MASK) {
@@ -270,7 +272,7 @@ pub(crate) fn try_decode_ccitt_raster_packed(
             _ => return None,
         }
     }
-    try_decode_ccitt_bilevel_packed(stream, width, height, interpolate, false)
+    try_decode_ccitt_bilevel_packed(stream, width, height, interpolate, false, stop)
 }
 
 fn try_decode_ccitt_bilevel_packed(
@@ -279,8 +281,9 @@ fn try_decode_ccitt_bilevel_packed(
     height: u32,
     interpolate: bool,
     invert_mask: bool,
+    stop: &Stop,
 ) -> Option<PackedBilevel> {
-    if width == 0 || height == 0 {
+    if stop.wanted() || width == 0 || height == 0 {
         return None;
     }
     let filters = stream.filters();
@@ -360,7 +363,7 @@ fn try_decode_ccitt_bilevel_packed(
             EncodingMode::Group3_2D
         },
         strict: false,
-        cancel: None,
+        cancel: crate::codec_cut::fax_cancel(stop),
     };
 
     // In hayro-syntax CCITT:
@@ -379,14 +382,13 @@ fn try_decode_ccitt_bilevel_packed(
     let total_bytes = stride.checked_mul(rows as usize)?;
 
     if settings.encoding == EncodingMode::Group4 {
-        let no_stop = Stop::default();
         if let Some(output) = try_decode_group4_packed(
             &raw,
             columns,
             rows,
             settings.rows_are_byte_aligned,
             white_byte,
-            &no_stop,
+            stop,
         ) {
             #[cfg(test)]
             FAST_CCITT_HITS.fetch_add(1, Ordering::Relaxed);
@@ -398,6 +400,9 @@ fn try_decode_ccitt_bilevel_packed(
                 interpolate,
                 scale_factors: (1.0, 1.0),
             });
+        }
+        if stop.wanted() {
+            return None;
         }
         #[cfg(test)]
         FAST_CCITT_FALLBACKS.fetch_add(1, Ordering::Relaxed);
@@ -463,9 +468,12 @@ fn try_decode_ccitt_bilevel_packed(
         last_byte_mask: 0xFFu8 << ((8 - columns % 8) % 8),
         decoded_rows: 0,
     };
+    if stop.wanted() {
+        return None;
+    }
     let mut rows_of = FaxRows(&mut |changes| decoder.push_row(changes));
     let result = hayro_ccitt::decode(&raw, &mut rows_of, &settings);
-    if result.is_err() || decoder.decoded_rows != rows {
+    if stop.happened() || stop.wanted() || result.is_err() || decoder.decoded_rows != rows {
         return None;
     }
 
@@ -2517,15 +2525,24 @@ fn has_no_flate_predictor(dict: &Dict<'_>) -> bool {
     }
 }
 
-fn inflate_exact_flate(raw: &[u8], expected_len: usize) -> Option<Vec<u8>> {
+const FLATE_PART_BYTES: usize = 1024 * 1024;
+
+fn inflate_exact_flate(raw: &[u8], expected_len: usize, stop: &Stop) -> Option<Vec<u8>> {
+    if stop.wanted() {
+        return None;
+    }
     let mut input = flate_zlib_body(raw).unwrap_or(raw);
     let mut out = vec![0u8; expected_len];
     let mut inflater = Inflate::new(false, 15);
     let mut written = 0usize;
     loop {
+        if stop.wanted() {
+            return None;
+        }
+        let limit = written.saturating_add(FLATE_PART_BYTES).min(expected_len);
         let before_in = inflater.total_in();
         let before_out = inflater.total_out();
-        let res = inflater.decompress(input, &mut out[written..], InflateFlush::NoFlush);
+        let res = inflater.decompress(input, &mut out[written..limit], InflateFlush::NoFlush);
         let consumed = (inflater.total_in() - before_in) as usize;
         let produced = (inflater.total_out() - before_out) as usize;
         written += produced;
@@ -2559,8 +2576,9 @@ pub(crate) fn try_decode_flate_stencil_packed(
     width: u32,
     height: u32,
     interpolate: bool,
+    stop: &Stop,
 ) -> Option<PackedBilevel> {
-    try_decode_flate_bilevel_packed(stream, width, height, interpolate, true)
+    try_decode_flate_bilevel_packed(stream, width, height, interpolate, true, stop)
 }
 
 /// Try to decode a single-filter `FlateDecode` 1-bit `DeviceGray` raster image
@@ -2571,6 +2589,7 @@ pub(crate) fn try_decode_flate_raster_packed(
     width: u32,
     height: u32,
     interpolate: bool,
+    stop: &Stop,
 ) -> Option<PackedBilevel> {
     let dict = stream.dict();
     if dict.contains_key(SMASK) || dict.contains_key(MASK) {
@@ -2589,7 +2608,7 @@ pub(crate) fn try_decode_flate_raster_packed(
         Object::Name(name) if matches!(name.as_ref(), b"DeviceGray" | b"G") => {}
         _ => return None,
     }
-    try_decode_flate_bilevel_packed(stream, width, height, interpolate, false)
+    try_decode_flate_bilevel_packed(stream, width, height, interpolate, false, stop)
 }
 
 fn try_decode_flate_bilevel_packed(
@@ -2598,8 +2617,9 @@ fn try_decode_flate_bilevel_packed(
     height: u32,
     interpolate: bool,
     invert_mask: bool,
+    stop: &Stop,
 ) -> Option<PackedBilevel> {
-    if width == 0 || height == 0 {
+    if stop.wanted() || width == 0 || height == 0 {
         return None;
     }
     let filters = stream.filters();
@@ -2635,7 +2655,7 @@ fn try_decode_flate_bilevel_packed(
     let stride = (width as usize).div_ceil(8);
     let total_bytes = stride.checked_mul(height as usize)?;
     let raw = stream.raw_data();
-    let mut data = inflate_exact_flate(&raw, total_bytes)?;
+    let mut data = inflate_exact_flate(&raw, total_bytes, stop)?;
 
     let xor_mask: u8 = if invert_decode ^ invert_mask {
         0xFF
@@ -2649,12 +2669,20 @@ fn try_decode_flate_bilevel_packed(
         !0u8 << (8 - tail_bits)
     };
     if xor_mask != 0 {
-        for b in &mut data {
-            *b ^= xor_mask;
+        for chunk in data.chunks_mut(FLATE_PART_BYTES) {
+            if stop.wanted() {
+                return None;
+            }
+            for b in chunk {
+                *b ^= xor_mask;
+            }
         }
     }
     if padding_mask != 0xFF {
-        for row in data.chunks_exact_mut(stride) {
+        for (row_idx, row) in data.chunks_exact_mut(stride).enumerate() {
+            if (row_idx & 255) == 0 && stop.wanted() {
+                return None;
+            }
             row[stride - 1] &= padding_mask;
         }
     }
@@ -2677,8 +2705,9 @@ pub(crate) fn try_decode_flate_u8_raster(
     width: u32,
     height: u32,
     interpolate: bool,
+    stop: &Stop,
 ) -> Option<ImageData> {
-    if width == 0 || height == 0 {
+    if stop.wanted() || width == 0 || height == 0 {
         return None;
     }
     let filters = stream.filters();
@@ -2736,10 +2765,15 @@ pub(crate) fn try_decode_flate_u8_raster(
         .checked_mul(height as usize)?
         .checked_mul(channels)?;
     let raw = stream.raw_data();
-    let mut data = inflate_exact_flate(&raw, total_bytes)?;
+    let mut data = inflate_exact_flate(&raw, total_bytes, stop)?;
     if invert_decode {
-        for b in &mut data {
-            *b = 255 - *b;
+        for chunk in data.chunks_mut(FLATE_PART_BYTES) {
+            if stop.wanted() {
+                return None;
+            }
+            for b in chunk {
+                *b = 255 - *b;
+            }
         }
     }
     if channels == 1 {
@@ -4088,12 +4122,8 @@ mod tests {
         }
         assert!(try_decode_group4_packed(&valid_g4, 0, 10, false, 0xFF, &no_stop).is_none());
         assert!(try_decode_group4_packed(&valid_g4, 10, 0, false, 0xFF, &no_stop).is_none());
-        assert!(
-            try_decode_group4_packed(&valid_g4, u32::MAX, 1, false, 0xFF, &no_stop).is_none()
-        );
-        assert!(
-            try_decode_group4_packed(&valid_g4, 200_000, 1, false, 0xFF, &no_stop).is_none()
-        );
+        assert!(try_decode_group4_packed(&valid_g4, u32::MAX, 1, false, 0xFF, &no_stop).is_none());
+        assert!(try_decode_group4_packed(&valid_g4, 200_000, 1, false, 0xFF, &no_stop).is_none());
         assert!(
             try_decode_group4_packed(&valid_g4, 65_536, 65_536, false, 0xFF, &no_stop).is_none()
         );

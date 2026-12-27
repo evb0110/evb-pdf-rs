@@ -1776,9 +1776,16 @@ pub(super) fn decode_stencil_for_cache(
     }
     let mut decoded = None;
     if global.image_cache.borrow().is_enabled() {
-        let packed = try_decode_ccitt_stencil_packed(s.stream(), s.width(), s.height(), s.interpolate())
-            .or_else(|| {
-                (!stop.wanted()).then(|| {
+        let packed = try_decode_ccitt_stencil_packed(
+            s.stream(),
+            s.width(),
+            s.height(),
+            s.interpolate(),
+            stop,
+        )
+        .or_else(|| {
+            (!stop.wanted())
+                .then(|| {
                     try_decode_jbig2_stencil_packed(
                         s.stream(),
                         s.width(),
@@ -1788,18 +1795,20 @@ pub(super) fn decode_stencil_for_cache(
                     )
                 })
                 .flatten()
-            })
-            .or_else(|| {
-                (!stop.wanted()).then(|| {
+        })
+        .or_else(|| {
+            (!stop.wanted())
+                .then(|| {
                     try_decode_flate_stencil_packed(
                         s.stream(),
                         s.width(),
                         s.height(),
                         s.interpolate(),
+                        stop,
                     )
                 })
                 .flatten()
-            });
+        });
         if stop.wanted() {
             return None;
         }
@@ -1832,9 +1841,16 @@ pub(super) fn decode_raster_for_cache(
     }
     let mut decoded = None;
     if global.image_cache.borrow().is_enabled() {
-        let fast = try_decode_ccitt_raster_packed(r.stream(), r.width(), r.height(), r.interpolate())
-            .or_else(|| {
-                (!stop.wanted()).then(|| {
+        let fast = try_decode_ccitt_raster_packed(
+            r.stream(),
+            r.width(),
+            r.height(),
+            r.interpolate(),
+            stop,
+        )
+        .or_else(|| {
+            (!stop.wanted())
+                .then(|| {
                     try_decode_jbig2_raster_packed(
                         r.stream(),
                         r.width(),
@@ -1844,26 +1860,35 @@ pub(super) fn decode_raster_for_cache(
                     )
                 })
                 .flatten()
-            })
-            .or_else(|| {
-                (!stop.wanted()).then(|| {
+        })
+        .or_else(|| {
+            (!stop.wanted())
+                .then(|| {
                     try_decode_flate_raster_packed(
                         r.stream(),
                         r.width(),
                         r.height(),
                         r.interpolate(),
+                        stop,
                     )
                 })
                 .flatten()
-            })
-            .map(DecodedRaster::PackedGray)
-            .or_else(|| {
-                (!stop.wanted()).then(|| {
-                    try_decode_flate_u8_raster(r.stream(), r.width(), r.height(), r.interpolate())
-                        .map(|image| DecodedRaster::Standard { image, alpha: None })
+        })
+        .map(DecodedRaster::PackedGray)
+        .or_else(|| {
+            (!stop.wanted())
+                .then(|| {
+                    try_decode_flate_u8_raster(
+                        r.stream(),
+                        r.width(),
+                        r.height(),
+                        r.interpolate(),
+                        stop,
+                    )
+                    .map(|image| DecodedRaster::Standard { image, alpha: None })
                 })
                 .flatten()
-            });
+        });
         if stop.wanted() {
             return None;
         }
