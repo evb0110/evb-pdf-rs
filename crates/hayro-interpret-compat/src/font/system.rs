@@ -383,12 +383,10 @@ impl SystemText {
             glyph.lend(SystemShape::NOTHING, key);
             return;
         }
-        // The built-in fonts look better with Latin text than an East Asian font does,
-        // but they cannot match the Latin half of one.
-        let latin = self.composite
-            && !self.pictures
-            && text.is_some_and(|text| is_built_in(text.character));
-        if latin && self.query.collection.is_none() {
+        // A collection identifies the region of shared characters. It does
+        // not make an already readable Latin outline a candidate for replacement.
+        if self.composite && !self.pictures && text.is_some_and(|text| is_built_in(text.character))
+        {
             return;
         }
         let shape = text
@@ -403,7 +401,12 @@ impl SystemText {
             } else {
                 1.0
             };
-        } else if !latin {
+        } else {
+            // An Identity code need not have a Unicode mapping. Leave its
+            // original outline and cache key alone if the host cannot help.
+            if self.composite && !glyph.outline().is_empty() {
+                return;
+            }
             glyph.lend(SystemShape::NOTHING, key);
             (self.warning_sink)(InterpreterWarning::TextNotDrawn);
         }

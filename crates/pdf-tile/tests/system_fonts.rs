@@ -339,8 +339,14 @@ fn a_glyph_number_is_never_taken_for_a_character() {
         ("0000", "0024"),
     ] {
         let drawn = show(to_unicode, code);
-        assert_eq!(drawn.ink, None, "{to_unicode}");
-        assert!(drawn.lacks_text, "{to_unicode}");
+        // With no usable replacement, preserve the exact ink bounds measured
+        // without a host. The raw glyph number is never a Unicode lookup.
+        let original = match code {
+            "0025" => [22, 59, 56, 106],
+            _ => [22, 59, 68, 97],
+        };
+        assert_eq!(drawn.ink, Some(original), "{to_unicode}");
+        assert!(!drawn.lacks_text, "{to_unicode}");
     }
     // The hyphen of a printer driver, which names it a soft hyphen.
     let hyphen = show("00AD", "0024");
@@ -370,4 +376,25 @@ fn the_built_in_font_has_the_latin_text_it_is_trusted_with() {
     }
     assert_eq!(lost, []);
     assert!(asked("LatinTest").is_empty());
+}
+
+#[test]
+fn an_unmapped_identity_code_keeps_its_existing_outline() {
+    let (font, _) = identity_font("UnmappedTest", "");
+    let font = font.replace("/ToUnicode 5 0 R", "");
+    let drawn = draw(page(&font, &[], "BT /F 50 Tf 20 60 Td <0024> Tj ET"));
+    assert_eq!(drawn.ink, Some([22, 59, 68, 97]));
+    assert!(!drawn.lacks_text);
+    let absent = draw(page(&font, &[], "BT /F 50 Tf 20 60 Td <F000> Tj ET"));
+    assert!(absent.ink.is_none() && absent.lacks_text);
+    assert!(asked("UnmappedTest").is_empty());
+}
+
+#[test]
+fn a_collection_keeps_its_readable_latin_letters() {
+    let font = collection_font("LatinCollection", "90ms-RKSJ-H", "");
+    let drawn = draw(page(&font, &[], "BT /F 50 Tf 20 60 Td <41> Tj ET"));
+    assert_eq!(drawn.ink, Some([21, 60, 55, 94]));
+    assert!(!drawn.lacks_text);
+    assert!(asked("LatinCollection").is_empty());
 }
