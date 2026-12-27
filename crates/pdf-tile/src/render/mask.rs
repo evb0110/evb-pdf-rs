@@ -4,7 +4,12 @@ use kurbo::{Affine, Rect};
 use vello_cpu::color::palette::css::BLACK;
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::geometry::RectU16;
-use vello_cpu::{Mask, PixmapMut, PlacedMask, RenderContext, RenderSettings, Resources};
+use vello_cpu::{Mask, Pixmap, PixmapMut, PlacedMask, RenderContext, RenderSettings, Resources};
+
+/// Cap the scratch pixel buffer retained across soft masks in one render pass (1 MiB,
+/// e.g. 512x512 RGBA8) so small bounded masks reuse allocations without holding a large
+/// full-page RGBA buffer alive across the rest of the page render.
+const MAX_RETAINED_SCRATCH_PIX_BYTES: usize = 1024 * 1024;
 
 #[cfg(test)]
 thread_local! {
@@ -234,6 +239,33 @@ impl Renderer<'_> {
     }
 }
 
+fn mask_from_pixmap(pix: &Pixmap, mask: &SoftMask<'_>) -> Mask {
+    let mask_type = mask.mask_type();
+    let Some(transfer_function) = mask.transfer_function() else {
+        return match mask_type {
+            MaskType::Luminosity => Mask::new_luminance(pix),
+            MaskType::Alpha => Mask::new_alpha(pix),
+        };
+    };
+
+    let mut data: Vec<u8> = match mask_type {
+        MaskType::Alpha => pix.data().iter().map(|px| px.a).collect(),
+        MaskType::Luminosity => pix
+            .data()
+            .iter()
+            .map(|px| {
+                let r = f32::from(px.r) / 255.0;
+                let g = f32::from(px.g) / 255.0;
+                let b = f32::from(px.b) / 255.0;
+                let luma = r * 0.2126 + g * 0.7152 + b * 0.0722;
+                (luma * 255.0 + 0.5) as u8
+            })
+            .collect(),
+    };
+    transfer_function.apply_to(&mut data);
+    Mask::from_parts(data, pix.width(), pix.height())
+}
+
 fn draw_soft_mask_region(
     mask: &SoftMask<'_>,
     bg_color: AlphaColor<Srgb>,
@@ -267,9 +299,8 @@ fn draw_soft_mask_region(
     let roi_rect = bounds.as_rect();
 
     let mut renderer = Renderer::new(&mut scratch.ctx, global);
-    renderer.cull_bounds = Some(bounds);
-
     if !full_target {
+        renderer.cull_bounds = Some(bounds);
         renderer.ctx.set_transform(Affine::IDENTITY);
         renderer.ctx.push_clip_rect(&roi_rect);
     }
@@ -298,8 +329,24 @@ fn draw_soft_mask_region(
 
     renderer.ctx.flush();
 
+    if full_target {
+        let mut pix = Pixmap::new(bw, bh);
+        renderer.ctx.render(&mut pix, &mut scratch.resources);
+        let rendered = mask_from_pixmap(&pix, mask);
+        return PlacedMask::from_mask(rendered, outside_value);
+    }
+
     let pixel_count = usize::from(bw) * usize::from(bh);
     let byte_len = pixel_count * 4;
+    if byte_len > MAX_RETAINED_SCRATCH_PIX_BYTES {
+        let mut pix = Pixmap::new(bw, bh);
+        renderer
+            .ctx
+            .render_region((bounds.x0, bounds.y0), &mut pix, &mut scratch.resources);
+        let rendered = mask_from_pixmap(&pix, mask);
+        return PlacedMask::new(rendered, bounds.x0, bounds.y0, outside_value);
+    }
+
     if scratch.pix_buf.len() < byte_len {
         scratch.pix_buf = vec![0; byte_len];
     }
