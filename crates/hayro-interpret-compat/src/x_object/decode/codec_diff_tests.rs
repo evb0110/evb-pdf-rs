@@ -564,7 +564,7 @@ fn diff_wrapped_flate_dct_decode() {
             width: 256,
             height: 256,
             num_components: default_comps,
-            ..Default::default()
+            ..ImageDecodeParams::default()
         };
 
         // Direct /DCTDecode and wrapped [/FlateDecode /DCTDecode] with varied DecodeParms + indirect refs.
@@ -653,7 +653,7 @@ fn diff_wrapped_flate_dct_decode() {
             width: 8,
             height: 8,
             num_components: default_comps,
-            ..Default::default()
+            ..ImageDecodeParams::default()
         };
         check_single_stream(
             &format!("dct-{name}-patch-dims"),
@@ -666,7 +666,7 @@ fn diff_wrapped_flate_dct_decode() {
             width: 70_000,
             height: 70_000,
             num_components: default_comps,
-            ..Default::default()
+            ..ImageDecodeParams::default()
         };
         assert!(!check_single_stream(
             &format!("dct-{name}-oversized"),
@@ -704,7 +704,7 @@ fn diff_jbig2_with_and_without_globals() {
             is_indexed,
             width: 256,
             height: 256,
-            ..Default::default()
+            ..ImageDecodeParams::default()
         };
         let ok_generic = check_single_stream(
             &format!("jbig2-generic-idx{is_indexed}"),
@@ -810,7 +810,7 @@ fn diff_ccitt_all_modes_and_flags() {
                                 is_indexed,
                                 width: 256,
                                 height: 256,
-                                ..Default::default()
+                                ..ImageDecodeParams::default()
                             };
                             let ok = check_single_stream(
                                 &format!(
@@ -887,7 +887,7 @@ fn diff_ccitt_all_modes_and_flags() {
                 is_indexed,
                 width: cols.unwrap_or(1728),
                 height: param_h,
-                ..Default::default()
+                ..ImageDecodeParams::default()
             };
             check_single_stream(
                 &format!("ccitt-edge-{tag}-idx{is_indexed}"),
@@ -912,7 +912,7 @@ fn diff_ccitt_all_modes_and_flags() {
                 is_indexed,
                 width: 256,
                 height: 256,
-                ..Default::default()
+                ..ImageDecodeParams::default()
             };
             check_single_stream(
                 &format!("ccitt-damaged-line-{name}-idx{is_indexed}"),
@@ -929,7 +929,7 @@ fn diff_ccitt_all_modes_and_flags() {
             is_indexed,
             width: 256,
             height: 256,
-            ..Default::default()
+            ..ImageDecodeParams::default()
         };
         assert!(check_single_stream(
             &format!("ccitt-indirect-dp-idx{is_indexed}"),
@@ -970,7 +970,7 @@ fn diff_jpx_palette_alpha_16bit_and_reduced_size() {
             .decoded_image(&ImageDecodeParams {
                 width: 128,
                 height: 128,
-                ..Default::default()
+                ..ImageDecodeParams::default()
             })
             .expect("palette JP2 must decode validly");
         assert_eq!(
@@ -986,7 +986,7 @@ fn diff_jpx_palette_alpha_16bit_and_reduced_size() {
             .decoded_image(&ImageDecodeParams {
                 width: alpha_w,
                 height: alpha_h,
-                ..Default::default()
+                ..ImageDecodeParams::default()
             })
             .expect("rgb-alpha JP2 must decode validly");
         assert!(
@@ -1003,7 +1003,7 @@ fn diff_jpx_palette_alpha_16bit_and_reduced_size() {
                 is_indexed: true,
                 width: g16_w,
                 height: g16_h,
-                ..Default::default()
+                ..ImageDecodeParams::default()
             })
             .expect("gray16 JP2 must decode validly");
         assert_eq!(res.image_data.as_ref().unwrap().bits_per_component, 16);
@@ -1034,7 +1034,7 @@ fn diff_jpx_palette_alpha_16bit_and_reduced_size() {
                         target_dimension: target,
                         width: w,
                         height: h,
-                        ..Default::default()
+                        ..ImageDecodeParams::default()
                     };
                     check_single_stream(
                         &format!("jpx-{name}-t{target:?}-idx{is_indexed}-nc{num_components:?}"),
@@ -1055,7 +1055,7 @@ fn diff_jpx_palette_alpha_16bit_and_reduced_size() {
             &ImageDecodeParams {
                 width: w,
                 height: h,
-                ..Default::default()
+                ..ImageDecodeParams::default()
             },
         );
     }
@@ -1277,7 +1277,7 @@ fn diff_random_damage_fixed_seed_25000_cases() {
             width: 256,
             height: 256,
             num_components: *nc,
-            ..Default::default()
+            ..ImageDecodeParams::default()
         };
         let ok = check_single_stream(&format!("fuzz-dct-{case}"), dict, &body, &[], &params);
         if ok {
@@ -1296,7 +1296,7 @@ fn diff_random_damage_fixed_seed_25000_cases() {
             is_indexed,
             width: 256,
             height: 256,
-            ..Default::default()
+            ..ImageDecodeParams::default()
         };
         let ok = if with_globals {
             let body = if case % 30 == 0 {
@@ -1359,7 +1359,7 @@ fn diff_random_damage_fixed_seed_25000_cases() {
             is_indexed,
             width: 256,
             height: param_h,
-            ..Default::default()
+            ..ImageDecodeParams::default()
         };
         let ok = check_single_stream(&format!("fuzz-ccitt-{case}"), &dict, &body, &[], &params);
         if ok {
@@ -1389,7 +1389,7 @@ fn diff_random_damage_fixed_seed_25000_cases() {
             target_dimension: target,
             width: w,
             height: h,
-            ..Default::default()
+            ..ImageDecodeParams::default()
         };
         let ok = check_single_stream(
             &format!("fuzz-jpx-{case}"),

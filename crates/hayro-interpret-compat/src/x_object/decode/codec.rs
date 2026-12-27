@@ -583,7 +583,8 @@ fn scale_jpx(
         writer.align();
         processed += width as usize;
     }
-    input.truncate(writer.cur_pos());
+    let final_pos = writer.cur_pos();
+    input.truncate(final_pos);
     Some(input)
 }
 
@@ -850,4 +851,5 @@ fn find_sof_marker(data: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[path = "codec_diff_tests.rs"]
 mod codec_diff_tests;
