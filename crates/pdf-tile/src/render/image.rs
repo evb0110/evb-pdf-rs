@@ -15,7 +15,6 @@ use kurbo::{Affine, Rect};
 use pic_scale::{
     ImageSize, ImageStore, ImageStoreMut, PicScaleError, Resampling, ResamplingFunction, Scaler,
 };
-use std::rc::Rc;
 use std::sync::Arc;
 use vello_cpu::peniko::{Compose, Fill, ImageQuality, ImageSampler, Mix};
 use vello_cpu::{peniko, Image, ImageSource, Mask, PixelMetadata, Pixmap};
@@ -341,7 +340,7 @@ impl Renderer<'_> {
     /// tiles at this zoom and replaces the decoded pixels in the cache. When
     /// resampled, the decoded pixels are released before expansion, as upstream
     /// releases them.
-    fn draw_decoded(&mut self, decoded: Rc<DecodedRaster>, drawn_key: Option<(DrawnKey, Affine)>) {
+    fn draw_decoded(&mut self, decoded: Arc<DecodedRaster>, drawn_key: Option<(DrawnKey, Affine)>) {
         match &*decoded {
             DecodedRaster::PackedGray(packed) => {
                 let plan = self.plan_packed(packed, false);
@@ -569,7 +568,7 @@ impl Renderer<'_> {
     /// EVB: draw a cached or packed stencil mask under solid fill `color`.
     fn draw_decoded_stencil(
         &mut self,
-        decoded: Rc<DecodedStencil>,
+        decoded: Arc<DecodedStencil>,
         color: [u8; 3],
         drawn_key: Option<(DrawnKey, Affine)>,
     ) {
@@ -985,7 +984,7 @@ impl Renderer<'_> {
                                         .image_cache
                                         .borrow_mut()
                                         .insert_decoded_stencil(k, decoded),
-                                    None => Rc::new(decoded),
+                                    None => Arc::new(decoded),
                                 }
                             }
                         };
@@ -1032,7 +1031,7 @@ impl Renderer<'_> {
                                         .image_cache
                                         .borrow_mut()
                                         .insert_decoded_stencil(k, decoded),
-                                    None => Rc::new(decoded),
+                                    None => Arc::new(decoded),
                                 }
                             }
                         };
@@ -1112,7 +1111,7 @@ impl Renderer<'_> {
                                 .image_cache
                                 .borrow_mut()
                                 .insert_decoded(key, decoded),
-                            None => Rc::new(decoded),
+                            None => Arc::new(decoded),
                         }
                     }
                 };
@@ -1203,7 +1202,7 @@ impl Renderer<'_> {
     pub(super) fn draw_already_decoded_raster(
         &mut self,
         props: &ImageDrawProps<'_>,
-        decoded: Rc<DecodedRaster>,
+        decoded: Arc<DecodedRaster>,
         drawn_key: Option<DrawnKey>,
     ) {
         self.apply_image_props(props);
@@ -1241,7 +1240,7 @@ impl Renderer<'_> {
     pub(super) fn draw_already_decoded_stencil(
         &mut self,
         props: &ImageDrawProps<'_>,
-        decoded: Rc<DecodedStencil>,
+        decoded: Arc<DecodedStencil>,
         rgb: [u8; 3],
         drawn_key: Option<DrawnKey>,
     ) {

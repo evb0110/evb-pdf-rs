@@ -5,8 +5,9 @@
 //! seams are the same as for tiles drawn one by one.
 
 use super::{
-    cores, validate, CachedPdf, NativeError, Pdf, RenderCache, RenderScratch, Rendered,
-    SinglePageSlice, TileBackground, MAX_CACHED_LINEAR_TRANSFORMS, MAX_TILE_PIXELS,
+    cores, render::SharedDecoded, validate, CachedPdf, NativeError, Pdf, RenderCache,
+    RenderScratch, Rendered, SinglePageSlice, TileBackground, MAX_CACHED_LINEAR_TRANSFORMS,
+    MAX_TILE_PIXELS,
 };
 use hayro_interpret::hayro_syntax::object::ObjectIdentifier;
 use hayro_interpret::Stop;
@@ -42,6 +43,9 @@ const PATH_GROWTH: usize = 10;
 pub(super) struct Cost {
     /// Whether threads can draw parts of the page independently.
     pub(super) shares: bool,
+    /// Whether the page contains a single large picture (>= 4 MP) that should be
+    /// decoded once on strip 0 before spawning helper threads when cold.
+    pub(super) large_picture: bool,
     /// Bytes of the compiled drawing.
     pub(super) drawing: usize,
     /// Bytes of fonts and pictures that every thread decodes for itself.
@@ -51,7 +55,7 @@ pub(super) struct Cost {
 }
 
 impl Cost {
-    fn threads(self, pixels: usize) -> usize {
+    fn threads(self, pixels: usize, shared_prepare: usize) -> usize {
         if !self.shares {
             return 1;
         }
@@ -60,10 +64,9 @@ impl Cost {
         } else {
             MAX_THREADS
         };
-        let held = self
-            .prepare
-            .saturating_add(self.instructions.saturating_mul(PATH_GROWTH));
-        (self.drawing.saturating_add(pixels) / MIN_THREAD_WORK.max(self.prepare / PREPARE_SPEED))
+        let prepare = self.prepare.saturating_sub(shared_prepare);
+        let held = prepare.saturating_add(self.instructions.saturating_mul(PATH_GROWTH));
+        (self.drawing.saturating_add(pixels) / MIN_THREAD_WORK.max(prepare / PREPARE_SPEED))
             .min(MAX_THREAD_BYTES / held.max(1))
             .min(cores())
             .clamp(1, most)
@@ -152,7 +155,19 @@ impl SinglePageSlice {
         }
         let pixels = u64::from(view.width) * u64::from(view.height);
         let alone = (view.x, view.y, view.width, view.height) == (0, 0, width, height);
-        if pixels <= MAX_VIEW_PIXELS && !(alone && self.cost.threads(pixels as usize) == 1) {
+        let (shared_prepare, can_share_cold) = self.pdf.with_dependent(|_, cache| {
+            let images = cache.image_cache.borrow();
+            (
+                images.shared_prepare_bytes(),
+                images.can_share_large_picture(self.cost.prepare),
+            )
+        });
+        let parallel_threads = if self.cost.large_picture && shared_prepare == 0 && can_share_cold {
+            self.cost.threads(pixels as usize, self.cost.prepare)
+        } else {
+            self.cost.threads(pixels as usize, shared_prepare)
+        };
+        if pixels <= MAX_VIEW_PIXELS && !(alone && parallel_threads == 1) {
             if !alone {
                 self.view = None;
             }
@@ -229,14 +244,54 @@ impl SinglePageSlice {
         if validate::validate_dimensions(width, 1).is_err() {
             return Ok(None);
         }
-        let threads = self.cost.threads(width as usize * height as usize);
+        let pixels = width as usize * height as usize;
+        let (mut shared, can_share_cold) = self.pdf.with_dependent(|_, cache| {
+            let images = cache.image_cache.borrow();
+            (
+                images.snapshot_shared(),
+                images.can_share_large_picture(self.cost.prepare),
+            )
+        });
+        let warm_first = self.cost.large_picture
+            && shared.is_empty()
+            && can_share_cold
+            && self.cost.threads(pixels, self.cost.prepare) > 1;
+        let planned_threads = if warm_first {
+            self.cost.threads(pixels, self.cost.prepare)
+        } else {
+            self.cost.threads(pixels, shared.prepare_bytes())
+        };
         let rows = height
-            .div_ceil(threads as u32)
+            .div_ceil(planned_threads as u32)
             .max(MIN_STRIP_ROWS)
             .min(MAX_TILE_PIXELS / width)
             .max(1);
         let count = height.div_ceil(rows) as usize;
-        let next = AtomicUsize::new(0);
+        let mut done = Vec::with_capacity(count);
+        let mut start_strip = 0usize;
+        if warm_first && count > 1 {
+            // Decode a cold large picture once on strip 0 so helpers share it
+            // instead of decoding parallel copies.
+            self.pdf
+                .with_dependent(|_, cache| cache.bands.budget.check())?;
+            match self.render_tile(width, rows.min(height), background, matrix) {
+                Ok(part) => {
+                    done.push((0, part));
+                    start_strip = 1;
+                    shared = self
+                        .pdf
+                        .with_dependent(|_, cache| cache.image_cache.borrow().snapshot_shared());
+                }
+                Err(_) => {
+                    self.pdf
+                        .with_dependent(|_, cache| cache.bands.budget.check())?;
+                    return Ok(None);
+                }
+            }
+        }
+        let threads = self.cost.threads(pixels, shared.prepare_bytes());
+        let remaining = count - start_strip;
+        let next = AtomicUsize::new(start_strip);
         let stop = AtomicBool::new(false);
         // Draws the next strip. False when there is none left or one failed.
         let draw = |page: &mut SinglePageSlice, done: &mut Vec<(usize, Rendered)>| {
@@ -267,13 +322,12 @@ impl SinglePageSlice {
                 bands.budget.stop.clone(),
             )
         });
-        let mut done = Vec::with_capacity(count);
         let cancelled = thread::scope(|scope| {
-            let helpers: Vec<_> = (1..threads.min(count))
+            let helpers: Vec<_> = (1..threads.min(remaining))
                 .filter_map(|_| {
                     let (pdf, drawing, draw) = (Arc::clone(&pdf), drawing.clone(), &draw);
                     let (partial, lost_text) = (partial.clone(), lost_text.clone());
-                    let budget_stop = budget_stop.clone();
+                    let (budget_stop, shared) = (budget_stop.clone(), shared.clone());
                     thread::Builder::new()
                         .spawn_scoped(scope, move || {
                             let mut done = Vec::new();
@@ -284,6 +338,7 @@ impl SinglePageSlice {
                                 job,
                                 lost_text,
                                 budget_stop,
+                                shared,
                             );
                             while draw(&mut page, &mut done) {}
                             done
@@ -309,6 +364,8 @@ impl SinglePageSlice {
             cancelled
         });
         cancelled?;
+        self.pdf
+            .with_dependent(|_, cache| cache.bands.budget.check())?;
         if done.len() != count {
             return Ok(None);
         }
@@ -324,7 +381,8 @@ impl SinglePageSlice {
         Ok(Some(Rendered::new(pixels, partial)))
     }
 
-    /// The same validated page for another thread, with caches of its own.
+    /// The same validated page for another thread, with caches of its own and
+    /// read-only handles to pictures the parent page has already decoded.
     fn strip_painter(
         pdf: Arc<Pdf>,
         drawing: Option<Arc<crate::drawing::Drawing>>,
@@ -332,12 +390,14 @@ impl SinglePageSlice {
         job: bool,
         lost_text: Arc<AtomicBool>,
         stop: Stop,
+        shared: SharedDecoded,
     ) -> Self {
         Self {
             pdf: CachedPdf::new(pdf, |_| {
-                RenderCache::new(
+                RenderCache::with_shared(
                     false,
                     crate::bands::Bands::with_partial(partial, job, lost_text, stop),
+                    shared,
                 )
             }),
             drawing,
@@ -366,10 +426,13 @@ mod tests {
         };
         let pixels = 4000 * 2000;
         let most = cores().min(MAX_THREADS);
-        assert_eq!(page(1 << 20, 0).threads(pixels), most);
+        assert_eq!(page(1 << 20, 0).threads(pixels, 0), most);
         // One path of six million segments takes 350 MiB on each thread.
-        assert_eq!(page(35 << 20, 0).threads(pixels), 1);
-        assert_eq!(page(15 << 20, 0).threads(pixels), most.min(3));
-        assert_eq!(page(usize::MAX, usize::MAX).threads(pixels), 1);
+        assert_eq!(page(35 << 20, 0).threads(pixels, 0), 1);
+        assert_eq!(page(15 << 20, 0).threads(pixels, 0), most.min(3));
+        assert_eq!(page(usize::MAX, usize::MAX).threads(pixels, 0), 1);
+        // Already-decoded pictures shared with helpers do not count against per-thread prepare.
+        assert_eq!(page(0, 80 << 20).threads(pixels, 0), 1);
+        assert_eq!(page(0, 80 << 20).threads(pixels, 80 << 20), most);
     }
 }

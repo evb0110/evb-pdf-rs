@@ -63,6 +63,19 @@ impl DecodedStencil {
             Self::Luma(l) => l.scale_factors,
         }
     }
+
+    fn shrink_excess(&mut self) {
+        if let Self::Luma(l) = self {
+            trim_vec_slack(&mut l.data);
+        }
+    }
+}
+
+fn trim_vec_slack(buf: &mut Vec<u8>) {
+    const MAX_SLACK: usize = 4 * 1024 * 1024;
+    if buf.capacity().saturating_sub(buf.len()) > MAX_SLACK {
+        buf.shrink_to_fit();
+    }
 }
 
 /// A raster image decoded by hayro or directly into compact 1-bit packed gray.
@@ -92,6 +105,18 @@ impl DecodedRaster {
         match self {
             Self::Standard { image, .. } => image.scale_factors(),
             Self::PackedGray(p) => p.scale_factors,
+        }
+    }
+
+    fn shrink_excess(&mut self) {
+        if let Self::Standard { image, alpha } = self {
+            match image {
+                ImageData::Rgb(rgb) => trim_vec_slack(&mut rgb.data),
+                ImageData::Luma(luma) => trim_vec_slack(&mut luma.data),
+            }
+            if let Some(alpha) = alpha {
+                trim_vec_slack(&mut alpha.data);
+            }
         }
     }
 }
@@ -215,9 +240,76 @@ impl DrawnKey {
     }
 }
 
+#[derive(Clone)]
 enum Held {
-    Raster(Rc<DecodedRaster>),
-    Stencil(Rc<DecodedStencil>),
+    Raster(Arc<DecodedRaster>),
+    Stencil(Arc<DecodedStencil>),
+}
+
+/// Read-only snapshot of already-decoded pictures from the parent page's
+/// cache, shared across helper strip threads without copying or re-decoding.
+#[derive(Clone, Default)]
+pub(crate) struct SharedDecoded {
+    held: Option<(ImageKey, Held)>,
+    rasters: Arc<[(ImageKey, Arc<DecodedRaster>)]>,
+    stencils: Arc<[(ImageKey, Arc<DecodedStencil>)]>,
+    prepare_bytes: usize,
+}
+
+impl SharedDecoded {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.held.is_none() && self.rasters.is_empty() && self.stencils.is_empty()
+    }
+
+    /// Estimate of `Cost::prepare` bytes already satisfied by these decoded images.
+    pub(crate) fn prepare_bytes(&self) -> usize {
+        self.prepare_bytes
+    }
+
+    fn raster(&self, key: ImageKey) -> Option<Arc<DecodedRaster>> {
+        if let Some((held_key, Held::Raster(raster))) = &self.held {
+            if *held_key == key {
+                return Some(Arc::clone(raster));
+            }
+        }
+        self.rasters
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, raster)| Arc::clone(raster))
+    }
+
+    fn stencil(&self, key: ImageKey) -> Option<Arc<DecodedStencil>> {
+        if let Some((held_key, Held::Stencil(stencil))) = &self.held {
+            if *held_key == key {
+                return Some(Arc::clone(stencil));
+            }
+        }
+        self.stencils
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, stencil)| Arc::clone(stencil))
+    }
+}
+
+fn raster_prepare_bytes(raster: &DecodedRaster) -> usize {
+    let pixels = match raster {
+        DecodedRaster::PackedGray(p) => usize::try_from(u64::from(p.width) * u64::from(p.height)),
+        DecodedRaster::Standard { image, .. } => {
+            let (w, h) = match image {
+                ImageData::Rgb(rgb) => (rgb.width, rgb.height),
+                ImageData::Luma(luma) => (luma.width, luma.height),
+            };
+            usize::try_from(u64::from(w) * u64::from(h))
+        }
+    }
+    .unwrap_or(usize::MAX);
+    raster.byte_len().saturating_add(pixels.saturating_mul(4))
+}
+
+fn stencil_prepare_bytes(stencil: &DecodedStencil) -> usize {
+    let pixels = usize::try_from(u64::from(stencil.width()) * u64::from(stencil.height()))
+        .unwrap_or(usize::MAX);
+    stencil.byte_len().saturating_add(pixels.saturating_mul(4))
 }
 
 struct Entry<T> {
@@ -226,10 +318,16 @@ struct Entry<T> {
     last_used: u64,
 }
 
+struct SharedEntry<T> {
+    value: Arc<T>,
+    bytes: usize,
+    last_used: u64,
+}
+
 /// Least-recently-used decoded and drawn images under one byte budget.
 pub(crate) struct ImageCache {
-    decoded: FxHashMap<ImageKey, Entry<DecodedRaster>>,
-    decoded_stencils: FxHashMap<ImageKey, Entry<DecodedStencil>>,
+    decoded: FxHashMap<ImageKey, SharedEntry<DecodedRaster>>,
+    decoded_stencils: FxHashMap<ImageKey, SharedEntry<DecodedStencil>>,
     drawn: FxHashMap<DrawnKey, Entry<DrawnImage>>,
     /// Cached JPX codestream SIZ dimensions `(img_w, img_h)` per stream key so
     /// nearby zoom levels sharing the same `skipped_resolution_levels` hit cache.
@@ -240,6 +338,8 @@ pub(crate) struct ImageCache {
     /// Whether a picture larger than the whole budget stays for the next tile.
     hold: bool,
     held: Option<(ImageKey, Held)>,
+    /// Read-only decoded pictures lent by the parent page during parallel strip rendering.
+    shared: SharedDecoded,
     /// Transfer functions come from the graphics state at the draw, so a page
     /// that sets any decodes the same stream differently per draw.
     enabled: bool,
@@ -248,7 +348,20 @@ pub(crate) struct ImageCache {
 }
 
 impl ImageCache {
+    #[cfg(test)]
     pub(crate) fn new(page_sets_transfer_functions: bool, budget: &ImageBudget) -> Self {
+        Self::with_shared(
+            page_sets_transfer_functions,
+            budget,
+            SharedDecoded::default(),
+        )
+    }
+
+    pub(crate) fn with_shared(
+        page_sets_transfer_functions: bool,
+        budget: &ImageBudget,
+        shared: SharedDecoded,
+    ) -> Self {
         let cache_bytes = budget.cache_bytes;
         Self {
             stop: budget.stop.clone(),
@@ -261,8 +374,56 @@ impl ImageCache {
             clock: 0,
             hold: false,
             held: None,
+            shared,
             enabled: !page_sets_transfer_functions,
         }
+    }
+
+    pub(crate) fn snapshot_shared(&self) -> SharedDecoded {
+        let mut prepare_bytes = self.held.as_ref().map_or(0, |(_, held)| match held {
+            Held::Raster(raster) => raster_prepare_bytes(raster),
+            Held::Stencil(stencil) => stencil_prepare_bytes(stencil),
+        });
+        let rasters: Arc<[(ImageKey, Arc<DecodedRaster>)]> = self
+            .decoded
+            .iter()
+            .map(|(k, entry)| {
+                prepare_bytes = prepare_bytes.saturating_add(raster_prepare_bytes(&entry.value));
+                (*k, Arc::clone(&entry.value))
+            })
+            .collect();
+        let stencils: Arc<[(ImageKey, Arc<DecodedStencil>)]> = self
+            .decoded_stencils
+            .iter()
+            .map(|(k, entry)| {
+                prepare_bytes = prepare_bytes.saturating_add(stencil_prepare_bytes(&entry.value));
+                (*k, Arc::clone(&entry.value))
+            })
+            .collect();
+        SharedDecoded {
+            held: self.held.clone(),
+            rasters,
+            stencils,
+            prepare_bytes,
+        }
+    }
+
+    pub(crate) fn shared_prepare_bytes(&self) -> usize {
+        let mut prepare_bytes = self.held.as_ref().map_or(0, |(_, held)| match held {
+            Held::Raster(raster) => raster_prepare_bytes(raster),
+            Held::Stencil(stencil) => stencil_prepare_bytes(stencil),
+        });
+        for entry in self.decoded.values() {
+            prepare_bytes = prepare_bytes.saturating_add(raster_prepare_bytes(&entry.value));
+        }
+        for entry in self.decoded_stencils.values() {
+            prepare_bytes = prepare_bytes.saturating_add(stencil_prepare_bytes(&entry.value));
+        }
+        prepare_bytes
+    }
+
+    pub(crate) fn can_share_large_picture(&self, prepare_bytes: usize) -> bool {
+        self.enabled && (self.hold || prepare_bytes / 2 <= self.max_bytes)
     }
 
     fn jpx_stream_dims(&mut self, stream: &Stream<'_>) -> Option<(u32, u32)> {
@@ -368,66 +529,84 @@ impl ImageCache {
         self.enabled
     }
 
-    pub(crate) fn decoded(&mut self, key: ImageKey) -> Option<Rc<DecodedRaster>> {
-        if let Some(Held::Raster(held)) = self.held(key) {
-            return Some(held.clone());
+    pub(crate) fn decoded(&mut self, key: ImageKey) -> Option<Arc<DecodedRaster>> {
+        if let Some(shared) = self.shared.raster(key) {
+            return Some(shared);
         }
-        self.clock += 1;
-        let entry = self.decoded.get_mut(&key)?;
-        entry.last_used = self.clock;
-        Some(entry.value.clone())
+        if let Some(entry) = self.decoded.get_mut(&key) {
+            self.clock += 1;
+            entry.last_used = self.clock;
+            return Some(Arc::clone(&entry.value));
+        }
+        if let Some(Held::Raster(held)) = self.held(key) {
+            return Some(Arc::clone(held));
+        }
+        None
     }
 
     pub(crate) fn insert_decoded(
         &mut self,
         key: ImageKey,
-        value: DecodedRaster,
-    ) -> Rc<DecodedRaster> {
+        mut value: DecodedRaster,
+    ) -> Arc<DecodedRaster> {
+        if self.stop.happened() {
+            return Arc::new(value);
+        }
+        value.shrink_excess();
         let bytes = value.byte_len();
-        let value = Rc::new(value);
+        let value = Arc::new(value);
         if self.make_room(bytes) {
             self.clock += 1;
-            let entry = Entry {
-                value: value.clone(),
+            let entry = SharedEntry {
+                value: Arc::clone(&value),
                 bytes,
                 last_used: self.clock,
             };
             self.decoded.insert(key, entry);
             self.bytes += bytes;
         } else if self.hold {
-            self.held = Some((key, Held::Raster(value.clone())));
+            self.held = Some((key, Held::Raster(Arc::clone(&value))));
         }
         value
     }
 
-    pub(crate) fn decoded_stencil(&mut self, key: ImageKey) -> Option<Rc<DecodedStencil>> {
-        if let Some(Held::Stencil(held)) = self.held(key) {
-            return Some(held.clone());
+    pub(crate) fn decoded_stencil(&mut self, key: ImageKey) -> Option<Arc<DecodedStencil>> {
+        if let Some(shared) = self.shared.stencil(key) {
+            return Some(shared);
         }
-        self.clock += 1;
-        let entry = self.decoded_stencils.get_mut(&key)?;
-        entry.last_used = self.clock;
-        Some(entry.value.clone())
+        if let Some(entry) = self.decoded_stencils.get_mut(&key) {
+            self.clock += 1;
+            entry.last_used = self.clock;
+            return Some(Arc::clone(&entry.value));
+        }
+        if let Some(Held::Stencil(held)) = self.held(key) {
+            return Some(Arc::clone(held));
+        }
+        None
     }
 
     pub(crate) fn insert_decoded_stencil(
         &mut self,
         key: ImageKey,
-        value: DecodedStencil,
-    ) -> Rc<DecodedStencil> {
+        mut value: DecodedStencil,
+    ) -> Arc<DecodedStencil> {
+        if self.stop.happened() {
+            return Arc::new(value);
+        }
+        value.shrink_excess();
         let bytes = value.byte_len();
-        let value = Rc::new(value);
+        let value = Arc::new(value);
         if self.make_room(bytes) {
             self.clock += 1;
-            let entry = Entry {
-                value: value.clone(),
+            let entry = SharedEntry {
+                value: Arc::clone(&value),
                 bytes,
                 last_used: self.clock,
             };
             self.decoded_stencils.insert(key, entry);
             self.bytes += bytes;
         } else if self.hold {
-            self.held = Some((key, Held::Stencil(value.clone())));
+            self.held = Some((key, Held::Stencil(Arc::clone(&value))));
         }
         value
     }
@@ -443,13 +622,23 @@ impl ImageCache {
         self.stop.clone_from(stop);
     }
 
-    /// Drop the decoded pixels `key` was drawn from.
+    /// Drop the decoded pixels `key` was drawn from out of the normal budget.
+    /// When the slice is holding a picture for zoom reuse and this decoded
+    /// source exceeds half the cache budget (so it cannot coexist with a drawn
+    /// pixmap), preserve it in the single `held` slot instead of forcing a full
+    /// re-decode on the next zoom step.
     pub(crate) fn release_decoded(&mut self, key: DrawnKey) {
         if let Some(decoded) = self.decoded.remove(&key.image) {
             self.bytes -= decoded.bytes;
+            if self.hold && decoded.bytes > self.max_bytes / 2 {
+                self.held = Some((key.image, Held::Raster(decoded.value)));
+            }
         }
         if let Some(decoded) = self.decoded_stencils.remove(&key.image) {
             self.bytes -= decoded.bytes;
+            if self.hold && decoded.bytes > self.max_bytes / 2 {
+                self.held = Some((key.image, Held::Stencil(decoded.value)));
+            }
         }
     }
 
@@ -851,5 +1040,70 @@ mod tests {
         assert!(cache.drawn(large_zoom).is_some());
         assert!(cache.retained_bytes() <= 1000);
         assert_eq!(cache.retained_bytes(), 800);
+    }
+
+    #[test]
+    fn shared_snapshot_lends_held_oversized_and_cached_images_by_arc() {
+        let mut parent = ImageCache::new(false, &ImageBudget::default());
+        parent.set_budget(1000);
+        parent.hold_oversized(true);
+        let small = parent.insert_decoded(key(1), decoded(400));
+        let big = parent.insert_decoded(key(2), decoded(1500));
+        assert!(parent.decoded(key(1)).is_some());
+        // Looking up a cached small layer must not drop the held oversized plane.
+        assert!(parent.decoded(key(2)).is_some());
+
+        let snapshot = parent.snapshot_shared();
+        assert!(!snapshot.is_empty());
+        assert_eq!(snapshot.prepare_bytes(), parent.shared_prepare_bytes());
+
+        let mut helper = ImageCache::with_shared(false, &ImageBudget::default(), snapshot);
+        helper.set_budget(0);
+        let lent_small = helper.decoded(key(1)).expect("shared small image");
+        let lent_big = helper.decoded(key(2)).expect("shared oversized image");
+        assert!(Arc::ptr_eq(&small, &lent_small));
+        assert!(Arc::ptr_eq(&big, &lent_big));
+    }
+
+    #[test]
+    fn insert_decoded_trims_large_excess_capacity_before_retaining() {
+        let mut cache = ImageCache::new(false, &ImageBudget::default());
+        cache.set_budget(1 << 20);
+        cache.hold_oversized(true);
+        let mut data = Vec::with_capacity(12 << 20);
+        data.resize(2 << 20, 0x55);
+        let raster = DecodedRaster::Standard {
+            image: ImageData::Luma(LumaData {
+                data,
+                width: 2048,
+                height: 1024,
+                interpolate: false,
+                scale_factors: (1.0, 1.0),
+            }),
+            alpha: None,
+        };
+        let retained = cache.insert_decoded(key(1), raster);
+        assert!(
+            retained.byte_len() < (4 << 20),
+            "expected excess capacity trimmed, got {} bytes",
+            retained.byte_len()
+        );
+    }
+
+    #[test]
+    fn displaced_large_decoded_image_moves_to_held_when_hold_is_enabled() {
+        let mut cache = ImageCache::new(false, &ImageBudget::default());
+        cache.set_budget(1000);
+        cache.hold_oversized(true);
+        // 800 B decoded fits in the 1000 B budget, then 400 B drawn displaces it.
+        let src = cache.insert_decoded(key(1), decoded(800));
+        let zoom1 = DrawnKey::new(key(1), Affine::scale(0.5), false);
+        cache.insert_drawn(zoom1, drawn(100)); // 400 B pixmap
+                                               // The decoded source moved to `held`, so the next zoom still hits by Arc.
+        let again = cache.decoded(key(1)).expect("displaced scan stays held");
+        assert!(Arc::ptr_eq(&src, &again));
+        assert!(cache.drawn(zoom1).is_some());
+        cache.hold_oversized(false);
+        assert!(cache.decoded(key(1)).is_none());
     }
 }

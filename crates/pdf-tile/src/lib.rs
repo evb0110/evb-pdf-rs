@@ -306,6 +306,7 @@ impl SinglePageSlice {
                 && resources.max_image_pixels <= 4 * u64::from(MAX_TILE_PIXELS),
             cost: view::Cost {
                 shares: resources.bands.is_empty() && !resources.sets_transfer_functions,
+                large_picture: resources.max_image_pixels >= 4_000_000,
                 drawing: resources
                     .drawing
                     .as_ref()

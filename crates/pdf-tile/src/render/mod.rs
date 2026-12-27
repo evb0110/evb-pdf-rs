@@ -17,7 +17,7 @@ use hayro_interpret::InterpreterCache;
 use hayro_interpret::InterpreterSettings;
 use hayro_interpret::{interpret_page, ClipPath};
 use hayro_interpret::{BlendMode, Context, DrawMode, DrawProps, ImageDrawProps, SoftMask};
-use image_cache::ImageCache;
+pub(crate) use image_cache::{ImageCache, SharedDecoded};
 use kurbo::{Affine, BezPath, Rect};
 use pic_scale::Scaler;
 use rustc_hash::FxHashMap;
@@ -224,7 +224,20 @@ impl<'a> RenderCache<'a> {
     /// Create a new render cache.
     // EVB: whether the page sets transfer functions decides if images may be cached.
     pub(crate) fn new(page_sets_transfer_functions: bool, bands: crate::bands::Bands) -> Self {
-        let image_cache = ImageCache::new(page_sets_transfer_functions, &bands.budget);
+        Self::with_shared(
+            page_sets_transfer_functions,
+            bands,
+            image_cache::SharedDecoded::default(),
+        )
+    }
+
+    pub(crate) fn with_shared(
+        page_sets_transfer_functions: bool,
+        bands: crate::bands::Bands,
+        shared: image_cache::SharedDecoded,
+    ) -> Self {
+        let image_cache =
+            ImageCache::with_shared(page_sets_transfer_functions, &bands.budget, shared);
         Self {
             bands: Rc::new(bands),
             interpreter_cache: InterpreterCache::new(),

@@ -14,7 +14,6 @@
 //! `vello_cpu` with zero visual change.
 
 use std::cell::Cell;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use fearless_simd::Level;
@@ -84,9 +83,9 @@ enum DirectSource {
         width: u32,
         height: u32,
     },
-    Decoded(Rc<DecodedRaster>),
+    Decoded(Arc<DecodedRaster>),
     DecodedStencil {
-        decoded: Rc<DecodedStencil>,
+        decoded: Arc<DecodedStencil>,
         color: [u8; 3],
     },
     OwnedLuma {
@@ -360,9 +359,9 @@ struct CapturedImage {
 }
 
 enum VelloWholeFallback {
-    PackedRaster(Rc<DecodedRaster>),
+    PackedRaster(Arc<DecodedRaster>),
     PackedStencil {
-        decoded: Rc<DecodedStencil>,
+        decoded: Arc<DecodedStencil>,
         color: [u8; 3],
     },
 }
@@ -993,7 +992,7 @@ impl<'a> TileDevice<'a> {
                         .image_cache
                         .borrow_mut()
                         .insert_decoded(key, decoded),
-                    None => Rc::new(decoded),
+                    None => Arc::new(decoded),
                 }
             }
         };
@@ -1461,7 +1460,7 @@ impl<'a> TileDevice<'a> {
                         .image_cache
                         .borrow_mut()
                         .insert_decoded_stencil(k, decoded),
-                    None => Rc::new(decoded),
+                    None => Arc::new(decoded),
                 }
             }
         };

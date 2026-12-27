@@ -1,7 +1,7 @@
 //! The slice's image cache must never change pixels: every case here renders
 //! through the slice and through stock hayro 0.10.0 and compares them.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use evb_pdf_wasm_support::NativeErrorCode;
@@ -1558,4 +1558,141 @@ fn a_luminosity_mask_without_a_colour_space_still_masks() {
         [(25, 50), (75, 50)],
     );
     assert_eq!(seen, [WHITE, RED]);
+}
+
+#[test]
+fn helper_strips_share_warm_oversized_picture_with_exact_pixels() {
+    let (img_w, img_h) = (2400u32, 2000u32);
+    let mut raw = Vec::with_capacity((img_w * img_h) as usize);
+    for y in 0..img_h {
+        let band = ((y * 255) / img_h) as u8;
+        raw.extend(std::iter::repeat_n(band, img_w as usize));
+    }
+    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1);
+    let pdf = page_pdf(
+        vec![stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {img_w} /Height {img_h} \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"
+            ),
+            &compressed,
+        )],
+        (600.0, 500.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 600 0 0 500 0 0 cm /Im Do Q",
+    );
+    // 2 MiB cache budget so the 4.8 MB gray picture is oversized and enters `held`.
+    let budget = || super::ImageBudget::new(64 << 20, || false).with_cache_bytes(2 << 20);
+    let mut reference = SinglePageSlice::open_with_image_budget(pdf.clone(), budget()).unwrap();
+    let mut slice = SinglePageSlice::open_with_image_budget(pdf, budget()).unwrap();
+    slice.hold_oversized_picture(true);
+
+    let (tile_w, tile_h) = (512u32, 512u32);
+    let view = super::ViewRect {
+        x: 0,
+        y: 0,
+        width: 1536,
+        height: 1024,
+    };
+    // Cold multi-strip view render (decodes strip 0 first, then shares with helpers).
+    let scale1 = 2.56;
+    let matrix1 = [scale1, 0.0, 0.0, -scale1, 0.0, 500.0 * scale1];
+    let cold_tile = slice
+        .render_view_tile(tile_w, tile_h, TileBackground::OpaqueWhite, matrix1, view)
+        .unwrap()
+        .complete()
+        .unwrap();
+    let ref_tile1 = reference
+        .render_tile(tile_w, tile_h, TileBackground::OpaqueWhite, matrix1)
+        .unwrap()
+        .complete()
+        .unwrap();
+    assert_eq!(
+        cold_tile, ref_tile1,
+        "cold multi-strip pixels must match single-tile"
+    );
+    assert!(
+        slice.image_cache_stats().0 >= (img_w * img_h) as usize,
+        "oversized picture must stay held after cold view render"
+    );
+
+    // Warm multi-strip zoom render at a new scale (helpers share warm `Arc`).
+    let scale2 = 3.2;
+    let matrix2 = [scale2, 0.0, 0.0, -scale2, -256.0, 500.0 * scale2 - 128.0];
+    let warm_tile0 = slice
+        .render_view_tile(tile_w, tile_h, TileBackground::OpaqueWhite, matrix2, view)
+        .unwrap()
+        .complete()
+        .unwrap();
+    let mut matrix2_b = matrix2;
+    matrix2_b[4] -= 512.0;
+    matrix2_b[5] -= 512.0;
+    let warm_tile_br = slice
+        .render_view_tile(
+            tile_w,
+            tile_h,
+            TileBackground::OpaqueWhite,
+            matrix2_b,
+            super::ViewRect {
+                x: -512,
+                y: -512,
+                width: 1536,
+                height: 1024,
+            },
+        )
+        .unwrap()
+        .complete()
+        .unwrap();
+    let ref_tile2 = reference
+        .render_tile(tile_w, tile_h, TileBackground::OpaqueWhite, matrix2)
+        .unwrap()
+        .complete()
+        .unwrap();
+    let ref_tile2_br = reference
+        .render_tile(tile_w, tile_h, TileBackground::OpaqueWhite, matrix2_b)
+        .unwrap()
+        .complete()
+        .unwrap();
+    assert_eq!(
+        warm_tile0, ref_tile2,
+        "warm multi-strip top-left tile must match"
+    );
+    assert_eq!(
+        warm_tile_br, ref_tile2_br,
+        "warm multi-strip bottom-right tile must match"
+    );
+    assert!(
+        slice.image_cache_stats().0 >= (img_w * img_h) as usize,
+        "oversized picture must stay held after warm zoom view render"
+    );
+}
+
+#[test]
+fn helper_strips_cancel_cleanly_on_stop() {
+    let pdf = busy_page();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let budget = move || {
+        let flag = flag.clone();
+        super::ImageBudget::new(64 << 20, move || flag.load(Ordering::Acquire))
+    };
+    let mut slice = SinglePageSlice::open_with_image_budget(pdf, budget()).unwrap();
+    cancel.store(true, Ordering::Release);
+    let view = super::ViewRect {
+        x: 0,
+        y: 0,
+        width: 1536,
+        height: 1024,
+    };
+    let matrix = [7.68, 0.0, 0.0, -5.12, 0.0, 1024.0];
+    let error = slice
+        .render_view_tile(512, 512, TileBackground::OpaqueWhite, matrix, view)
+        .expect_err("cancelled multi-strip render must error");
+    assert_eq!(error.code, NativeErrorCode::Timeout);
+
+    cancel.store(false, Ordering::Release);
+    assert!(slice.reuse_with_image_budget(&budget()));
+    assert!(slice
+        .render_view_tile(512, 512, TileBackground::OpaqueWhite, matrix, view)
+        .is_ok());
 }
