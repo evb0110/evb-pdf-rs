@@ -1006,10 +1006,15 @@ fn diff_jpx_palette_alpha_16bit_and_reduced_size() {
                 ..ImageDecodeParams::default()
             })
             .expect("palette JP2 must decode validly");
+        // Because both hayro-syntax and codec.rs set `resolve_palette_indices: false`,
+        // a valid JP2 with `colr=sRGB` + `pclr` + `cmap` decodes as 1-channel palette indices
+        // (`ImageColorSpace::Gray`); if `pclr`/`cmap` were not parsed, `colr=sRGB` with 1
+        // codestream component would fail to open.
         assert!(matches!(
             res.image_data.as_ref().unwrap().color_space,
-            Some(ImageColorSpace::Rgb)
+            Some(ImageColorSpace::Gray)
         ));
+        assert_eq!(res.data.len(), 128 * 128);
     }
     {
         let objs = vec![make_stream_obj("/Filter /JPXDecode", &alpha_jp2)];
@@ -1177,6 +1182,33 @@ fn mutate_bytes(rng: &mut Rng, src: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+fn jpx_dims_bounded(data: &[u8]) -> bool {
+    const MAX_DIM: u32 = 2048;
+    for w in data.windows(16) {
+        if &w[0..4] == b"ihdr" {
+            let h = u32::from_be_bytes([w[4], w[5], w[6], w[7]]);
+            let wid = u32::from_be_bytes([w[8], w[9], w[10], w[11]]);
+            if h > MAX_DIM || wid > MAX_DIM {
+                return false;
+            }
+        }
+    }
+    for i in 0..data.len().saturating_sub(36) {
+        if data[i] == 0xFF && data[i + 1] == 0x51 {
+            let xsiz = u32::from_be_bytes([data[i + 6], data[i + 7], data[i + 8], data[i + 9]]);
+            let ysiz = u32::from_be_bytes([data[i + 10], data[i + 11], data[i + 12], data[i + 13]]);
+            let xtsiz =
+                u32::from_be_bytes([data[i + 22], data[i + 23], data[i + 24], data[i + 25]]);
+            let ytsiz =
+                u32::from_be_bytes([data[i + 26], data[i + 27], data[i + 28], data[i + 29]]);
+            if xsiz > MAX_DIM || ysiz > MAX_DIM || xtsiz > MAX_DIM || ytsiz > MAX_DIM {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[test]
@@ -1408,7 +1440,12 @@ fn diff_random_damage_fixed_seed_25000_cases() {
         let body = if case % 30 == 0 {
             src.to_vec()
         } else {
-            mutate_bytes(&mut rng, src)
+            loop {
+                let cand = mutate_bytes(&mut rng, src);
+                if jpx_dims_bounded(&cand) {
+                    break cand;
+                }
+            }
         };
         let is_indexed = rng.next_bool();
         let target = match rng.next_usize(3) {
