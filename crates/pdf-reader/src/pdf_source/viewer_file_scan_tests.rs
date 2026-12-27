@@ -69,6 +69,103 @@ fn slice(bytes: &[u8], max_bytes: usize, hooks: &impl appearances::SliceHooks) -
 }
 
 #[test]
+fn a_text_page_omits_the_single_large_picture_it_inherits_but_does_not_draw() {
+    let mut doc = Document::with_version("1.7");
+    let image = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => 8100, "Height" => 8000,
+            "ColorSpace" => "DeviceGray", "BitsPerComponent" => 1,
+        },
+        vec![0; 1013 * 8000],
+    ));
+    let pages = doc.new_object_id();
+    let text = b"BT /F 12 Tf 10 50 Td (Chapter) Tj ET";
+    let mark = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Form",
+            "BBox" => vec![0.into(),0.into(),20.into(),10.into()],
+            "Resources" => dictionary! {
+                "ExtGState" => dictionary! { "GS" => dictionary! { "BM" => "Multiply" } },
+            },
+        },
+        b"/GS gs 1 1 0 rg 0 0 20 10 re f".to_vec(),
+    ));
+    let annot = doc.add_object(dictionary! {
+        "Type" => "Annot", "Subtype" => "Highlight", "F" => 4,
+        "Rect" => vec![10.into(),50.into(),30.into(),60.into()],
+        "AP" => dictionary! { "N" => mark },
+    });
+    let mut kids = Vec::new();
+    for body in [text.as_slice(), b"q 100 0 0 100 0 0 cm /Scan Do Q"] {
+        let contents = doc.add_object(Stream::new(dictionary! {}, body.to_vec()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => contents,
+        });
+        kids.push(Object::Reference(page));
+    }
+    doc.get_dictionary_mut(kids[0].as_reference().unwrap())
+        .unwrap()
+        .set("Annots", vec![Object::Reference(annot)]);
+    doc.set_object(pages, dictionary! {
+        "Type" => "Pages", "Count" => 2, "Kids" => kids,
+        "MediaBox" => vec![0.into(),0.into(),100.into(),100.into()],
+        "Resources" => dictionary! {
+            "XObject" => dictionary! { "Scan" => image },
+            "Font" => dictionary! { "F" => dictionary! { "Subtype" => "Type1", "BaseFont" => "Helvetica" } },
+        },
+    });
+    let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", root);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    for intent in [appearances::Intent::None, appearances::Intent::Display] {
+        let options = appearances::ReaderSliceOptions {
+            intent,
+            ..Default::default()
+        };
+        let bytes = slice(&bytes, 64 * 1024, &options).unwrap();
+        let page = Document::load_mem(&bytes).unwrap();
+        let content = page.get_page_content(page.get_pages()[&1]);
+        assert!(content.windows(text.len()).any(|w| w == text));
+        assert!(!bytes.windows(6).any(|w| w == b"/Image"));
+        assert_eq!(
+            bytes.windows(8).any(|w| w == b"1 1 0 rg"),
+            intent == appearances::Intent::Display,
+        );
+    }
+}
+
+#[test]
+fn a_long_content_array_still_draws_its_inherited_scan() {
+    let raw = b"scan bytes".repeat(100);
+    let mut doc = Document::load_mem(&pdf(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => 100, "Height" => 10,
+            "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+        },
+        raw.clone(),
+    )))
+    .unwrap();
+    let page = doc.get_dictionary_mut(doc.get_pages()[&1]).unwrap();
+    let parent = page.get(b"Parent").unwrap().as_reference().unwrap();
+    let resources = page.remove(b"Resources").unwrap();
+    let draw = page.get(b"Contents").unwrap().clone();
+    page.set("Contents", vec![draw; 33]);
+    doc.get_dictionary_mut(parent)
+        .unwrap()
+        .set("Resources", resources);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let out = slice(
+        &bytes,
+        64 * 1024,
+        &appearances::ReaderSliceOptions::default(),
+    )
+    .unwrap();
+    assert!(out.windows(raw.len()).any(|window| window == raw));
+}
+
+#[test]
 fn file_scan_is_only_detached_when_the_complete_slice_would_overflow() {
     // Slice extraction does not inflate image bytes. The tile engine does
     // that against the checked range before it admits the page.

@@ -156,6 +156,7 @@ impl Type0CMapFont {
         &self,
         bytes: &[u8],
         glyphs_left: &mut usize,
+        omit_unmapped: bool,
     ) -> Result<Vec<(u32, u16, f64)>, Decline> {
         match &self.encoding {
             Type0EncodingCMap::IdentityV => {
@@ -177,7 +178,7 @@ impl Type0CMapFont {
                 let mut out = Vec::new();
                 let mut offset = 0usize;
                 while offset < bytes.len() {
-                    let (code, cid, step) = predefined.decode_next(bytes, offset)?;
+                    let (code, cid, step) = predefined.decode_next(bytes, offset, omit_unmapped)?;
                     *glyphs_left = glyphs_left.checked_sub(1).ok_or(Decline::BudgetExceeded)?;
                     out.push((code, cid, self.metrics.advance(cid)));
                     offset += step;
@@ -217,6 +218,8 @@ impl Type0CMapFont {
                     let cid = self
                         .encoding
                         .lookup_cid(code)
+                        // Shown as the glyph of a missing character.
+                        .or(omit_unmapped.then_some(0))
                         .ok_or(Decline::UnmappedCharacterCode)?;
                     out.push((u32::from(code), cid, self.metrics.advance(cid)));
                     offset += step;

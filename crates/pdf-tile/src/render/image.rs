@@ -505,6 +505,7 @@ impl Renderer<'_> {
                         plan.size.0,
                         plan.size.1,
                         None,
+                        &self.global.bands.budget.stop,
                     )
                     .unwrap_or_else(|| {
                         let full = expand_packed_to_luma(packed);
@@ -557,6 +558,7 @@ impl Renderer<'_> {
                         plan.size.0,
                         plan.size.1,
                         Some((x0, y0, x1, y1)),
+                        &self.global.bands.budget.stop,
                     ) {
                         self.draw_cropped_planes(
                             &plan,
@@ -734,6 +736,7 @@ impl Renderer<'_> {
                         plan.size.0,
                         plan.size.1,
                         None,
+                        &self.global.bands.budget.stop,
                     )
                     .unwrap_or_else(|| {
                         let full = expand_packed_to_luma(packed);
@@ -764,6 +767,7 @@ impl Renderer<'_> {
                         plan.size.0,
                         plan.size.1,
                         Some((x0, y0, x1, y1)),
+                        &self.global.bands.budget.stop,
                     ) {
                         self.draw_cropped_planes(
                             &plan,
@@ -1204,9 +1208,7 @@ impl Renderer<'_> {
                             let mut sub_pix = Pixmap::new(width, height);
                             sub_renderer.ctx.set_transform(transform);
                             sub_renderer.draw_decoded_stencil(decoded, [255, 255, 255], None);
-                            sub_renderer.ctx.flush();
-                            let mut resources = vello_cpu::Resources::default();
-                            sub_renderer.ctx.render(&mut sub_pix, &mut resources);
+                            sub_renderer.paint_child(&mut sub_pix);
                             sub_pix
                         };
 

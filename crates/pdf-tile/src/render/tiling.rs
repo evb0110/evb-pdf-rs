@@ -55,14 +55,16 @@ impl Renderer<'_> {
 
         for j in y.copies.clone() {
             for i in x.copies.clone() {
+                if self.stopped() {
+                    return Pixmap::new(x.size, y.size);
+                }
                 let offset = Affine::translate((f64::from(i) * x.step, f64::from(j) * y.step));
                 t.interpret(&mut renderer, to_texture * offset);
             }
         }
 
         let mut pixmap = Pixmap::new(x.size, y.size);
-        ctx.flush();
-        ctx.render(&mut pixmap, &mut vello_cpu::Resources::default());
+        renderer.paint_child(&mut pixmap);
 
         pixmap
     }

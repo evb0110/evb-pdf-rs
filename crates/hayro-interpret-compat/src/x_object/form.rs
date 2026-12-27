@@ -1,7 +1,7 @@
 use super::xobject_oc;
 use crate::context::Context;
 use crate::device::Device;
-use crate::{ClipPath, FillRule, interpret};
+use crate::{BlendMode, ClipPath, FillRule, interpret};
 use hayro_syntax::content::TypedIter;
 use hayro_syntax::object::Dict;
 use hayro_syntax::object::Stream;
@@ -83,7 +83,15 @@ impl<'a> FormXObject<'a> {
         context.pre_concat_affine(self.matrix);
         context.push_root_transform();
 
-        if self.is_transparency_group {
+        // EVB: objects of a plain group that is not isolated blend with what is
+        // below the group, which a layer of its own would hide from them.
+        let paints_through = !self.isolated
+            && !self.knockout
+            && context.fill_paint().alpha == 1.0
+            && context.compositing().soft_mask.is_none()
+            && context.compositing().blend_mode == BlendMode::Normal;
+        let has_layer = self.is_transparency_group && !paints_through;
+        if has_layer {
             device.push_transparency_group(
                 context.fill_paint().alpha,
                 std::mem::take(&mut context.compositing_mut().soft_mask),
@@ -91,7 +99,8 @@ impl<'a> FormXObject<'a> {
                 self.isolated,
                 self.knockout,
             );
-
+        }
+        if self.is_transparency_group {
             context.fill_paint_mut().alpha = 1.0;
             context.stroke_paint_mut().alpha = 1.0;
         }
@@ -108,16 +117,17 @@ impl<'a> FormXObject<'a> {
             fill: FillRule::NonZero,
         });
 
-        interpret(
-            iter,
-            self.resources.as_ref().unwrap_or(resources),
-            context,
-            device,
-        );
+        if let Some(own) = &self.resources {
+            context.push_outer_resources(resources);
+            interpret(iter, own, context, device);
+            context.pop_outer_resources();
+        } else {
+            interpret(iter, resources, context, device);
+        }
 
         device.pop_clip();
 
-        if self.is_transparency_group {
+        if has_layer {
             device.pop_transparency_group();
         }
 

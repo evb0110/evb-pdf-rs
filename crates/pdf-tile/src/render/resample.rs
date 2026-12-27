@@ -28,6 +28,7 @@ pub(crate) static FAST_JBIG2_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
 
 use super::ccitt_fast::try_decode_group4_packed;
 use super::jbig2_fast::try_decode_jbig2_generic_packed;
+use crate::codec_cut;
 use crate::codec_cut::FaxRows;
 use fearless_simd::{u16x8, u32x4, u8x16, Bytes, Level, Simd, SimdBase};
 use hayro_ccitt::{DecodeSettings, EncodingMode};
@@ -363,7 +364,7 @@ fn try_decode_ccitt_bilevel_packed(
             EncodingMode::Group3_2D
         },
         strict: false,
-        cancel: crate::codec_cut::fax_cancel(stop),
+        cancel: codec_cut::fax_cancel(stop),
     };
 
     // In hayro-syntax CCITT:
@@ -2085,6 +2086,7 @@ pub(crate) fn resample_packed_bilevel_hermite_region(
     dst_w: u32,
     dst_h: u32,
     crop: Option<(u32, u32, u32, u32)>,
+    stop: &Stop,
 ) -> Option<Vec<u8>> {
     let src_w = packed.width as usize;
     let src_h = packed.height as usize;
@@ -2227,6 +2229,9 @@ pub(crate) fn resample_packed_bilevel_hermite_region(
         let mut pending_count = 0usize;
 
         for (oy, dy) in (y0..y1).enumerate() {
+            if stop.wanted() {
+                return Some(out);
+            }
             let slot =
                 &mut vert_batch[pending_count * active_span..(pending_count + 1) * active_span];
             if let Some(solid) = compute_vert_row(dy, slot) {
@@ -2280,6 +2285,9 @@ pub(crate) fn resample_packed_bilevel_hermite_region(
         let copy_lo = x0 - active_x_start;
         let copy_hi = x1 - active_x_start;
         for (oy, dy) in (y0..y1).enumerate() {
+            if stop.wanted() {
+                return Some(out);
+            }
             let dst_row = &mut out[oy * out_w..(oy + 1) * out_w];
             if copy_lo == 0 && copy_hi == active_span {
                 if let Some(solid) = compute_vert_row(dy, dst_row) {
@@ -2437,7 +2445,9 @@ fn try_decode_jbig2_bilevel_packed(
     if stop.wanted() {
         return None;
     }
+    #[allow(unused_mut)]
     let mut settings = hayro_jbig2::DecodeSettings::default();
+    #[cfg(not(target_family = "wasm"))]
     if stop.is_possible() {
         let cancel = stop.clone();
         settings.cancel = Some(hayro_jbig2::CancelHandle::new(move || cancel.wanted()));
@@ -2525,7 +2535,8 @@ fn has_no_flate_predictor(dict: &Dict<'_>) -> bool {
     }
 }
 
-const FLATE_PART_BYTES: usize = 1024 * 1024;
+/// What is inflated between two looks at whether the picture is still wanted.
+const INFLATE_PART: usize = 1 << 20;
 
 fn inflate_exact_flate(raw: &[u8], expected_len: usize, stop: &Stop) -> Option<Vec<u8>> {
     if stop.wanted() {
@@ -2539,7 +2550,7 @@ fn inflate_exact_flate(raw: &[u8], expected_len: usize, stop: &Stop) -> Option<V
         if stop.wanted() {
             return None;
         }
-        let limit = written.saturating_add(FLATE_PART_BYTES).min(expected_len);
+        let limit = written.saturating_add(INFLATE_PART).min(expected_len);
         let before_in = inflater.total_in();
         let before_out = inflater.total_out();
         let res = inflater.decompress(input, &mut out[written..limit], InflateFlush::NoFlush);
@@ -2669,7 +2680,7 @@ fn try_decode_flate_bilevel_packed(
         !0u8 << (8 - tail_bits)
     };
     if xor_mask != 0 {
-        for chunk in data.chunks_mut(FLATE_PART_BYTES) {
+        for chunk in data.chunks_mut(INFLATE_PART) {
             if stop.wanted() {
                 return None;
             }
@@ -2767,7 +2778,7 @@ pub(crate) fn try_decode_flate_u8_raster(
     let raw = stream.raw_data();
     let mut data = inflate_exact_flate(&raw, total_bytes, stop)?;
     if invert_decode {
-        for chunk in data.chunks_mut(FLATE_PART_BYTES) {
+        for chunk in data.chunks_mut(INFLATE_PART) {
             if stop.wanted() {
                 return None;
             }
@@ -4798,8 +4809,16 @@ mod tests {
             )
             .unwrap();
 
-            let got = resample_packed_bilevel_hermite_region(level, &cache, &packed, dw, dh, crop)
-                .unwrap();
+            let got = resample_packed_bilevel_hermite_region(
+                level,
+                &cache,
+                &packed,
+                dw,
+                dh,
+                crop,
+                &Stop::default(),
+            )
+            .unwrap();
             let (x0, y0, x1, y1) = match crop {
                 Some((a, b, c, d)) => (a as usize, b as usize, c as usize, d as usize),
                 None => (0, 0, dw as usize, dh as usize),

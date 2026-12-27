@@ -1,8 +1,11 @@
 //! The slice's image cache must never change pixels: every case here renders
 //! through the slice and through stock hayro 0.10.0 and compares them.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use evb_pdf_wasm_support::NativeErrorCode;
-use hayro::hayro_interpret::{InterpreterSettings, RenderContent};
+use hayro::hayro_interpret::{InterpreterSettings, RenderContent, Stop};
 use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::Affine;
 use hayro::vello_cpu::peniko::ImageAlphaType;
@@ -41,7 +44,8 @@ fn stock_render(pdf: &[u8], w: u16, h: u16, bg: TileBackground, matrix: [f64; 6]
         Affine::new(matrix),
     );
     let mut pixmap = None;
-    super::paint(&mut ctx, &mut pixmap, bg, &mut Resources::new());
+    let resources = &mut Resources::new();
+    super::paint(&mut ctx, &mut pixmap, bg, resources, 1, &Stop::default());
     pixmap.unwrap().take_rgba8(match bg {
         TileBackground::Transparent => ImageAlphaType::Alpha,
         TileBackground::OpaqueWhite => ImageAlphaType::AlphaPremultiplied,
@@ -1173,14 +1177,14 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
         "../tests/fixtures/large-red-blue.jpg.zlib"
     ))
     .unwrap();
-    let picture = |height, colors: &str, extra: &str| {
+    let picture = |data: &[u8], height, colors: &str, extra: &str| {
         page_pdf(
             vec![
                 stream(
                     &format!(
                         "/Type /XObject /Subtype /Image /Width 10000 /Height {height} /ColorSpace {colors} /BitsPerComponent 8 {extra}"
                     ),
-                    &jpeg,
+                    data,
                 ),
                 stream("/N 3", b"no profile"),
             ],
@@ -1189,8 +1193,14 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
             "q 1000 0 0 1600 0 0 cm /Im Do Q",
         )
     };
-    let pdf =
-        |height, extra: &str| picture(height, "/DeviceRGB", &format!("/Filter /DCTDecode {extra}"));
+    let pdf = |height, extra: &str| {
+        picture(
+            &jpeg,
+            height,
+            "/DeviceRGB",
+            &format!("/Filter /DCTDecode {extra}"),
+        )
+    };
     let fit = |pdf| {
         SinglePageSlice::open(pdf)
             .unwrap()
@@ -1209,6 +1219,24 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
     assert!(red(&whole[(40 * 100 + 50) * 4..][..4]));
     assert!(blue(&whole[(120 * 100 + 50) * 4..][..4]));
 
+    // The scanline decoder requires a known height even for a legal DNL.
+    let mut deferred = jpeg.clone();
+    let frame = deferred
+        .windows(2)
+        .position(|pair| pair == [0xff, 0xc0])
+        .unwrap();
+    deferred[frame + 5..frame + 7].fill(0);
+    let end = deferred.len() - 2;
+    deferred.splice(end..end, [0xff, 0xdc, 0, 4, 0x3e, 0x80]);
+    assert!(
+        fit(picture(
+            &deferred,
+            16000,
+            "/DeviceRGB",
+            "/Filter /DCTDecode"
+        )) == whole
+    );
+
     let zoom = SinglePageSlice::open(pdf(16000, ""))
         .unwrap()
         .render_tile(
@@ -1224,9 +1252,9 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
     // Colours behind an unusable profile are those of the JPEG. Calibrated
     // ones match a small picture that takes the ordinary path.
     let filters = "/Filter [/DCTDecode] /DecodeParms [<< /ColorTransform 1 >>]";
-    assert!(fit(picture(16000, "[/ICCBased 2 0 R]", filters)) == whole);
+    assert!(fit(picture(&jpeg, 16000, "[/ICCBased 2 0 R]", filters)) == whole);
     let calibrated = "[/CalRGB << /WhitePoint [.9505 1 1.089] /Gamma [1 1 1] >>]";
-    let shown = fit(picture(16000, calibrated, filters));
+    let shown = fit(picture(&jpeg, 16000, calibrated, filters));
     assert!(shown != whole);
     for y in [40, 120] {
         let at = (y * 100 + 50) * 4;
@@ -1245,7 +1273,10 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
     let exceeded = SinglePageSlice::open(pdf(16001, "")).unwrap_err();
     assert!(exceeded.message.contains("10000x16001 (160010000 px)"));
     assert!(exceeded.message.contains("160000000 px ceiling"));
-    assert!(SinglePageSlice::open(pdf(15999, "")).is_err());
+    // A frame that announces more rows than the dictionary shows those of the
+    // dictionary.
+    assert!(fit(pdf(15999, "")).chunks_exact(4).take(100 * 78).all(red));
+    assert!(fit(pdf(15999, "")).chunks_exact(4).skip(100 * 82).all(blue));
     let masked = SinglePageSlice::open(pdf(16000, "/Mask [0 0 0 0 0 0]")).unwrap_err();
     assert!(masked.message.contains("64000000 px ceiling"));
 }
@@ -1869,7 +1900,7 @@ fn jpeg_stop_cancels_mid_decode_conversion_mask_and_after_last_row() {
         "smask-after-last-row",
         &masked_pdf,
         TileBackground::Transparent,
-        &[mask_polls - 7],
+        &[mask_polls - 10],
         true,
     );
     gated_jpeg_stop_case(
@@ -2684,4 +2715,293 @@ fn decompression_bomb_hits_same_limit_as_before() {
     )
     .expect_err("1 GiB Flate+DCT bomb must be rejected at open");
     assert_eq!(err.code, NativeErrorCode::TooLarge);
+}
+
+/// A page with one of everything that takes long, small enough to stop it at
+/// many places. The last drawing has several scenes.
+fn busy_page() -> Vec<u8> {
+    let group = "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency /CS /DeviceGray >>";
+    let picture =
+        |dict: &str, data: &[u8]| stream(&format!("/Type /XObject /Subtype /Image {dict}"), data);
+    let mut lines = String::new();
+    for i in 0..40 {
+        lines.push_str(&format!(
+            ".{} 0 .5 RG {} 0 m 0 {} l S\n",
+            i % 10,
+            i * 9,
+            i * 9
+        ));
+    }
+    let content = format!(
+        "/G gs /F Do /S gs .9 .2 0 rg 0 0 90 90 re f /G gs \
+         /Pattern cs /T scn 100 0 90 90 re f \
+         q 0 100 90 90 re W n /H sh Q q 100 100 90 90 re W n /M sh Q \
+         BT /B 9 Tf 5 180 Td (Several letters in a row) Tj ET \
+         q 40 0 0 40 10 10 cm /J Do Q q 40 0 0 40 60 10 cm /P Do Q \
+         q 40 0 0 40 110 10 cm /X Do Q q 40 0 0 40 10 60 cm /R Do Q \
+         {lines}"
+    );
+    page_pdf(
+        vec![
+            stream(group, lines.as_bytes()),
+            stream(
+                group,
+                b"1 g 0 0 100 100 re f .5 g 20 20 40 40 re f",
+            ),
+            stream(
+                "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9 /Resources << >>",
+                b"0 .5 0 rg 1 1 5 5 re f",
+            ),
+            stream(
+                "/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 200 0 200 0 1 0 1 0 1]",
+                &[
+                    0, 120, 120, 255, 0, 0, 0, 240, 120, 0, 255, 0, 0, 180, 240, 0, 0, 255,
+                ],
+            ),
+            picture(
+                "/Width 128 /Height 128 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+                include_bytes!("../tests/fixtures/codecs/base.jpg"),
+            ),
+            picture(
+                "/Width 128 /Height 128 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/DCTDecode] /DecodeParms [null]",
+                include_bytes!("../tests/fixtures/codecs/prog.jpg"),
+            ),
+            picture(
+                "/Width 128 /Height 128 /Filter /JPXDecode",
+                include_bytes!("../tests/fixtures/checkerboard-mask.jp2"),
+            ),
+            picture(
+                "/Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+                include_bytes!("../tests/fixtures/codecs/generic.jb2"),
+            ),
+            stream(
+                "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]",
+                b"{ 2 copy mul }",
+            ),
+        ],
+        (200., 200.),
+        "/ExtGState << /G << /ca .8 /SMask /None >> /S << /SMask << /S /Luminosity /G 2 0 R >> >> >> \
+         /Font << /B << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> \
+         /Pattern << /T 3 0 R >> \
+         /Shading << /M 4 0 R /H << /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] \
+         /Matrix [100 0 0 100 0 100] /Function 9 0 R >> >> \
+         /XObject << /F 1 0 R /J 5 0 R /P 6 0 R /X 7 0 R /R 8 0 R >>",
+        &content,
+    )
+}
+
+/// Wherever a request is told to stop, it ends as cancelled, and the page then
+/// draws for the next request as if nothing had happened.
+#[test]
+fn a_request_can_stop_anywhere_and_leaves_nothing_behind() {
+    let left = Arc::new(AtomicUsize::new(usize::MAX));
+    let budget = || {
+        let left = left.clone();
+        super::ImageBudget::new(128 << 20, move || {
+            left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_err()
+        })
+    };
+    let render = |page: &mut SinglePageSlice| {
+        page.render_tile(
+            200,
+            200,
+            TileBackground::OpaqueWhite,
+            [1., 0., 0., -1., 0., 200.],
+        )
+    };
+    let asked = || usize::MAX - left.swap(usize::MAX, Ordering::Relaxed);
+    let scan = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+            include_bytes!("../tests/fixtures/codecs/generic.jb2"),
+        )],
+        (200., 200.),
+        "/XObject << /X 1 0 R >>",
+        "q 180 0 0 180 10 10 cm /X Do Q",
+    );
+    // The small page is stopped at every point, the busy one at some.
+    for (pdf, least, points) in [(busy_page(), 1000, 60), (scan, 180, usize::MAX)] {
+        asked();
+        let mut page = SinglePageSlice::open_with_image_budget(pdf.clone(), budget()).unwrap();
+        let to_open = asked();
+        let whole = render(&mut page).unwrap();
+        let to_draw = asked();
+        assert!(to_open > 0 && to_draw > least, "{to_open} {to_draw}");
+
+        for stop in 0..to_open {
+            left.store(stop, Ordering::Relaxed);
+            let error = SinglePageSlice::open_with_image_budget(pdf.clone(), budget()).unwrap_err();
+            assert_eq!(error.code, NativeErrorCode::Timeout, "opening, {stop}");
+        }
+        for stop in (0..to_draw).step_by((to_draw / points).max(1)) {
+            left.store(usize::MAX, Ordering::Relaxed);
+            let mut page = SinglePageSlice::open_with_image_budget(pdf.clone(), budget()).unwrap();
+            left.store(stop, Ordering::Relaxed);
+            let error = render(&mut page).unwrap_err();
+            assert_eq!(error.code, NativeErrorCode::Timeout, "drawing, {stop}");
+            left.store(usize::MAX, Ordering::Relaxed);
+            assert!(page.reuse_with_image_budget(&budget()));
+            assert_eq!(render(&mut page).unwrap(), whole, "drawing after {stop}");
+        }
+    }
+}
+
+/// The colour at each point of a 100 point page, from the left and the top.
+fn colours<const N: usize>(
+    objects: Vec<Vec<u8>>,
+    resources: &str,
+    content: &str,
+    points: [(usize, usize); N],
+) -> [[u8; 3]; N] {
+    let pixels = page_pixels(objects, resources, content);
+    points.map(|(x, y)| {
+        let at = (y * 100 + x) * 4;
+        [pixels[at], pixels[at + 1], pixels[at + 2]]
+    })
+}
+
+fn page_pixels(objects: Vec<Vec<u8>>, resources: &str, content: &str) -> Vec<u8> {
+    let pdf = page_pdf(objects, (100., 100.), resources, content);
+    let mut slice = SinglePageSlice::open(pdf).unwrap();
+    let matrix = [1., 0., 0., -1., 0., 100.];
+    let tile = slice.render_tile(100, 100, TileBackground::OpaqueWhite, matrix);
+    tile.unwrap().shown().0
+}
+
+fn picture(dict: &str, data: &[u8]) -> Vec<u8> {
+    let dict = format!("/Type /XObject /Subtype /Image /BitsPerComponent 8 {dict}");
+    stream(&dict, data)
+}
+
+const RED: [u8; 3] = [255, 0, 0];
+const GREEN: [u8; 3] = [0, 255, 0];
+const BLACK: [u8; 3] = [0, 0, 0];
+const WHITE: [u8; 3] = [255, 255, 255];
+
+#[test]
+fn a_colour_table_that_ends_early_keeps_the_colours_it_has() {
+    let table = "/Width 3 /Height 1 /ColorSpace [/Indexed /DeviceRGB 255 <FF000000FF00>]";
+    let seen = colours(
+        vec![picture(table, &[0, 1, 2])],
+        "/XObject << /P 1 0 R >>",
+        "q 90 0 0 100 0 0 cm /P Do Q",
+        [(15, 50), (45, 50), (75, 50)],
+    );
+    assert_eq!(seen, [RED, GREEN, BLACK]);
+}
+
+#[test]
+fn a_picture_whose_profile_does_not_unpack_keeps_its_colours() {
+    let seen = colours(
+        vec![
+            picture(
+                "/Width 1 /Height 1 /ColorSpace [/ICCBased 2 0 R]",
+                &[255, 0, 0],
+            ),
+            stream("/N 3 /Filter /ASCIIHexDecode", b"not a profile"),
+        ],
+        "/XObject << /P 1 0 R >>",
+        "q 100 0 0 100 0 0 cm /P Do Q",
+        [(50, 50)],
+    );
+    assert_eq!(seen, [RED]);
+}
+
+#[test]
+fn a_short_decode_array_does_not_lose_the_picture() {
+    let seen = colours(
+        vec![picture(
+            "/Width 1 /Height 1 /ColorSpace /DeviceRGB /Decode [1 0]",
+            &[0, 255, 0],
+        )],
+        "/XObject << /P 1 0 R >>",
+        "q 100 0 0 100 0 0 cm /P Do Q",
+        [(50, 50)],
+    );
+    assert_eq!(seen, [[255, 255, 0]]);
+}
+
+#[test]
+fn the_letters_of_an_uncoloured_pattern_take_its_colour() {
+    let pattern = stream(
+        "/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 100 100] /XStep 100 /YStep 100 \
+         /Resources << /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> >> >>",
+        b"BT /F 120 Tf 10 5 Td (I) Tj ET",
+    );
+    let pixels = page_pixels(
+        vec![pattern],
+        "/ColorSpace << /C [/Pattern /DeviceRGB] >> /Pattern << /P 1 0 R >>",
+        "/C cs 1 0 0 /P scn 0 0 100 100 re f",
+    );
+    let count = |colour: [u8; 3]| pixels.chunks(4).filter(|p| p[..3] == colour).count();
+    assert!(count(RED) > 500);
+    assert_eq!(count(BLACK), 0);
+}
+
+#[test]
+fn a_line_of_no_width_in_a_pattern_is_one_pixel_wide() {
+    let pattern = |width: &str| {
+        stream(
+            "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] /XStep 100 /YStep 100 /Resources << >>",
+            format!("{width} w 50.5 0 m 50.5 100 l S").as_bytes(),
+        )
+    };
+    let seen = |width: &str| {
+        let [line] = colours(
+            vec![pattern(width)],
+            "/Pattern << /P 1 0 R >>",
+            "/Pattern cs /P scn 0 0 100 100 re f",
+            [(50, 50)],
+        );
+        line[0]
+    };
+    assert_eq!(seen("0"), 0);
+    // A thin line keeps its width, or a dense hatch turns solid.
+    assert!((190..220).contains(&seen(".2")));
+}
+
+/// Black on the left half, white on the right one.
+fn half_mask(colour_space: &str) -> Vec<u8> {
+    stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency {colour_space} >>"
+        ),
+        b"0 g 0 0 50 100 re f 1 g 50 0 50 100 re f",
+    )
+}
+
+#[test]
+fn a_picture_that_denies_a_mask_of_its_own_keeps_the_one_of_the_page() {
+    let resources =
+        "/XObject << /P 1 0 R >> /ExtGState << /G << /SMask << /S /Luminosity /G 2 0 R >> >> >>";
+    let seen = |own: &str| {
+        colours(
+            vec![
+                picture(
+                    &format!("/Width 1 /Height 1 /ColorSpace /DeviceRGB {own}"),
+                    &[255, 0, 0],
+                ),
+                half_mask("/CS /DeviceGray"),
+            ],
+            resources,
+            "/G gs q 100 0 0 100 0 0 cm /P Do Q",
+            [(25, 50), (75, 50)],
+        )
+    };
+    assert_eq!(seen(""), [WHITE, RED]);
+    assert_eq!(seen("/SMaskInData 0"), [WHITE, RED]);
+}
+
+#[test]
+fn a_luminosity_mask_without_a_colour_space_still_masks() {
+    let seen = colours(
+        vec![half_mask("")],
+        "/ExtGState << /G << /SMask << /S /Luminosity /G 1 0 R >> >> >>",
+        "/G gs 1 0 0 rg 0 0 100 100 re f",
+        [(25, 50), (75, 50)],
+    );
+    assert_eq!(seen, [WHITE, RED]);
 }

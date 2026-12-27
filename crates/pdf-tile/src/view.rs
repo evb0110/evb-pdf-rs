@@ -260,11 +260,13 @@ impl SinglePageSlice {
         };
         let pdf = Arc::clone(self.pdf.borrow_owner());
         let drawing = self.drawing.clone();
-        let (partial, job, request_stop) = (self.pdf).with_dependent(|_, cache| {
+        let (partial, job, lost_text, budget_stop) = self.pdf.with_dependent(|_, cache| {
+            let bands = &cache.bands;
             (
-                cache.bands.partial(),
-                cache.bands.budget.is_job(),
-                cache.bands.budget.stop.clone(),
+                bands.partial(),
+                bands.budget.is_job(),
+                bands.lost_text.clone(),
+                bands.budget.stop.clone(),
             )
         });
         let mut done = Vec::with_capacity(count);
@@ -272,12 +274,19 @@ impl SinglePageSlice {
             let helpers: Vec<_> = (1..threads.min(count))
                 .filter_map(|_| {
                     let (pdf, drawing, draw) = (Arc::clone(&pdf), drawing.clone(), &draw);
-                    let (partial, request_stop) = (partial.clone(), request_stop.clone());
+                    let (partial, lost_text) = (partial.clone(), lost_text.clone());
+                    let budget_stop = budget_stop.clone();
                     thread::Builder::new()
                         .spawn_scoped(scope, move || {
                             let mut done = Vec::new();
-                            let mut page =
-                                Self::strip_painter(pdf, drawing, partial, job, request_stop);
+                            let mut page = Self::strip_painter(
+                                pdf,
+                                drawing,
+                                partial,
+                                job,
+                                lost_text,
+                                budget_stop,
+                            );
                             while draw(&mut page, &mut done) {}
                             done
                         })
@@ -309,7 +318,8 @@ impl SinglePageSlice {
         }
         done.sort_unstable_by_key(|(strip, _)| *strip);
         let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
-        let mut partial = false;
+        // Only this page knows that it lost instructions.
+        let mut partial = self.pdf.with_dependent(|_, cache| cache.bands.page_partial);
         for (_, strip) in done {
             let (rows, cut) = strip.shown();
             pixels.extend_from_slice(&rows);
@@ -324,11 +334,15 @@ impl SinglePageSlice {
         drawing: Option<Arc<crate::drawing::Drawing>>,
         partial: HashMap<ObjectIdentifier, bool>,
         job: bool,
+        lost_text: Arc<AtomicBool>,
         stop: Stop,
     ) -> Self {
         Self {
             pdf: CachedPdf::new(pdf, |_| {
-                RenderCache::new(false, crate::bands::Bands::with_partial(partial, job, stop))
+                RenderCache::new(
+                    false,
+                    crate::bands::Bands::with_partial(partial, job, lost_text, stop),
+                )
             }),
             drawing,
             view: None,

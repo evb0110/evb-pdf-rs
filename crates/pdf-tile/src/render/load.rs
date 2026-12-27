@@ -14,6 +14,9 @@ const PAINT_BYTES: usize = if cfg!(test) { 64 << 10 } else { 64 << 20 };
 /// No scene may grow beyond this. An open transparency group cannot be painted
 /// early, so such a tile is given up and drawn in parts instead.
 const MAX_BYTES: usize = if cfg!(test) { 16 << 20 } else { 1 << 30 };
+/// So much of a scene takes about ten milliseconds to paint. That cannot be
+/// stopped, so a larger scene is painted earlier, or in bands.
+const PAINT_CELLS: f64 = if cfg!(test) { 2048.0 } else { 1024.0 * 1024.0 };
 /// Coverage, strip and paint records of one 4x4 cell and of one draw.
 const CELL_BYTES: f64 = 32.0;
 const DRAW_BYTES: usize = 256;
@@ -21,6 +24,8 @@ const DRAW_BYTES: usize = 256;
 #[derive(Default)]
 pub(super) struct Load {
     bytes: Cell<usize>,
+    /// The cells of 4x4 pixels to paint, for the edges and what they surround.
+    cells: Cell<f64>,
     overflowed: Cell<bool>,
 }
 
@@ -30,6 +35,7 @@ impl Load {
         if self.overflowed.get() {
             return false;
         }
+        self.note(cells);
         let bytes = (cells * CELL_BYTES) as usize;
         let total = self.bytes.get().saturating_add(bytes + DRAW_BYTES);
         self.bytes.set(total);
@@ -37,12 +43,24 @@ impl Load {
         total <= MAX_BYTES
     }
 
+    /// Counts work that leaves nothing in memory.
+    fn note(&self, cells: f64) {
+        self.cells.set(self.cells.get() + cells);
+    }
+
     pub(super) fn wants_painting(&self) -> bool {
-        self.bytes.get() > PAINT_BYTES && !self.overflowed.get()
+        let early = !cfg!(target_family = "wasm") && self.cells.get() > PAINT_CELLS;
+        (early || self.bytes.get() > PAINT_BYTES) && !self.overflowed.get()
+    }
+
+    /// In how many bands to paint the scene.
+    pub(super) fn bands(&self) -> u16 {
+        (self.cells.get() / PAINT_CELLS) as u16 + 1
     }
 
     pub(super) fn painted(&self) {
         self.bytes.set(0);
+        self.cells.set(0.0);
     }
 
     pub(super) fn give_up(&self) {
@@ -55,9 +73,10 @@ impl Load {
 
     /// Runs `draw` in a scene of its own, which is freed afterwards.
     pub(super) fn child<R>(&self, draw: impl FnOnce() -> R) -> R {
-        let outer = self.bytes.get();
+        let (bytes, cells) = (self.bytes.get(), self.cells.replace(0.0));
         let result = draw();
-        self.bytes.set(outer);
+        self.bytes.set(bytes);
+        self.cells.set(cells);
         result
     }
 }
@@ -68,11 +87,26 @@ impl Renderer<'_> {
         cells(self.ctx.width()) * cells(self.ctx.height())
     }
 
-    /// Charges a fill that covers `bbox` in tile space.
-    pub(super) fn charge_area(&self, bbox: Rect) -> bool {
+    fn area_cells(&self, bbox: Rect) -> f64 {
         let cells = |length: f64, pixels: u16| length.min(f64::from(pixels)) / 4.0 + 2.0;
         let area = cells(bbox.width(), self.ctx.width()) * cells(bbox.height(), self.ctx.height());
-        self.global.load.add(area.min(self.scene_cells()))
+        area.min(self.scene_cells())
+    }
+
+    /// A group is composed over all of the tile.
+    pub(super) fn note_group(&self) {
+        self.global.load.note(self.scene_cells());
+    }
+
+    /// A path fills about half of `bbox`, and that in larger spans than its edges.
+    pub(super) fn note_inside(&self, bbox: Rect) {
+        self.global.load.note(self.area_cells(bbox) / 4.0);
+    }
+
+    /// Charges a fill that covers `bbox` in tile space. False if it must not be
+    /// drawn, because the scene is full or nobody wants the tile any more.
+    pub(super) fn charge_area(&self, bbox: Rect) -> bool {
+        !self.stopped() && self.global.load.add(self.area_cells(bbox))
     }
 
     /// Charges a path. All of it shares the cells of the tile, so it never adds
@@ -83,6 +117,9 @@ impl Renderer<'_> {
         transform: Affine,
         stroke: Option<&kurbo::Stroke>,
     ) -> bool {
+        if self.stopped() {
+            return false;
+        }
         let [a, b, c, d, _, _] = transform.as_coeffs();
         let (width, height) = (f64::from(self.ctx.width()), f64::from(self.ctx.height()));
         // Cells along an edge, and those a stroke adds at its ends and dashes.

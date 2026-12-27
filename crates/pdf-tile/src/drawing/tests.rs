@@ -5,6 +5,7 @@ fn compile(inputs: &[scan::Input<'_>], parsers: usize) -> Option<Drawing> {
         &HashSet::from([Name::new_unescaped(b"Half")]),
         inputs,
         parsers,
+        &Stop::default(),
     )
 }
 

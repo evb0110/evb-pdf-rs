@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::resample::PackedBilevel;
+use crate::bands::ImageBudget;
 use hayro_interpret::hayro_syntax::object::dict::keys::{COLORSPACE, CS, MASK, SMASK};
 use hayro_interpret::hayro_syntax::object::{Name, Object, Stream};
 use hayro_interpret::hayro_syntax::Filter;
@@ -247,12 +248,10 @@ pub(crate) struct ImageCache {
 }
 
 impl ImageCache {
-    pub(crate) fn new(
-        page_sets_transfer_functions: bool,
-        cache_bytes: Option<usize>,
-        stop: Stop,
-    ) -> Self {
+    pub(crate) fn new(page_sets_transfer_functions: bool, budget: &ImageBudget) -> Self {
+        let cache_bytes = budget.cache_bytes;
         Self {
+            stop: budget.stop.clone(),
             decoded: FxHashMap::default(),
             decoded_stencils: FxHashMap::default(),
             drawn: FxHashMap::default(),
@@ -263,12 +262,7 @@ impl ImageCache {
             hold: false,
             held: None,
             enabled: !page_sets_transfer_functions,
-            stop,
         }
-    }
-
-    pub(crate) fn begin_request(&mut self, stop: &Stop) {
-        self.stop = stop.clone();
     }
 
     fn jpx_stream_dims(&mut self, stream: &Stream<'_>) -> Option<(u32, u32)> {
@@ -453,6 +447,10 @@ impl ImageCache {
         let entry = self.drawn.get_mut(&key)?;
         entry.last_used = self.clock;
         Some(entry.value.clone())
+    }
+
+    pub(crate) fn begin_request(&mut self, stop: &Stop) {
+        self.stop.clone_from(stop);
     }
 
     /// Drop the decoded pixels `key` was drawn from.
@@ -797,7 +795,7 @@ mod tests {
 
     #[test]
     fn decoded_image_and_alpha_charge_their_allocations() {
-        let mut cache = ImageCache::new(false, None, Stop::default());
+        let mut cache = ImageCache::new(false, &ImageBudget::default());
         let mut raster = decoded(400);
         let DecodedRaster::Standard {
             image: ImageData::Luma(gray),
@@ -818,7 +816,7 @@ mod tests {
 
     #[test]
     fn cached_small_layers_do_not_evict_the_held_oversized_plane() {
-        let mut cache = ImageCache::new(false, Some(1000), Stop::default());
+        let mut cache = ImageCache::new(false, &ImageBudget::default().with_cache_bytes(1000));
         cache.hold_oversized(true);
         let mut large_decodes = 0;
         let mut small_decodes = 0;
@@ -845,7 +843,7 @@ mod tests {
 
     #[test]
     fn retained_bytes_stay_within_the_budget_by_evicting_the_least_recently_used() {
-        let mut cache = ImageCache::new(false, None, Stop::default());
+        let mut cache = ImageCache::new(false, &ImageBudget::default());
         cache.set_budget(1000);
         cache.insert_decoded(key(1), decoded(400));
         cache.insert_decoded(key(2), decoded(400));

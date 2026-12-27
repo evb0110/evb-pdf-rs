@@ -1,4 +1,7 @@
+use std::borrow::Cow;
+
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
+use hayro_interpret::hayro_syntax::object::Stream;
 use hayro_interpret::Stop;
 use zune_jpeg::errors::DecodeErrors;
 use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
@@ -7,19 +10,31 @@ use zune_jpeg::{JpegDecoder, ScanlineDecodeSession, ScanlineReadStatus};
 use super::{cancelled, ImageBudget, Layout, Samples};
 use crate::validate::too_large;
 
-pub(crate) fn stop_with(decoder: &mut JpegDecoder<ZCursor<&[u8]>>, stop: &Stop) {
-    if stop.is_possible() {
-        let cancel = stop.clone();
-        decoder.set_cancel(move || cancel.wanted());
-    }
-}
-
 pub(crate) fn map_error(error: DecodeErrors, stop: &Stop) -> NativeError {
     if matches!(error, DecodeErrors::Cancelled) || stop.wanted() {
         cancelled()
     } else {
         decode_error(error)
     }
+}
+
+/// The JPEG of a scan. Some writers announce far more rows in its frame than
+/// they store. The dictionary's height is then the right one, as the decoder
+/// of smaller pictures also assumes.
+pub(crate) fn data<'a>(stream: &Stream<'a>, layout: Layout) -> Cow<'a, [u8]> {
+    let mut data = stream.raw_data();
+    if let Some(frame) = hayro_interpret::jpeg::jpeg_headers(&data) {
+        let at = frame.frame;
+        let rows = u16::from_be_bytes([data[at + 5], data[at + 6]]);
+        let width = u16::from_be_bytes([data[at + 7], data[at + 8]]);
+        if rows == 0 {
+            // An unresolved frame is refused by decoder's dimension check.
+            let _ = frame.resolve_height(&mut data, layout.width, layout.height);
+        } else if u32::from(width) == layout.width && u32::from(rows) > layout.height {
+            data.to_mut()[at + 5..at + 7].copy_from_slice(&(layout.height as u16).to_be_bytes());
+        }
+    }
+    data
 }
 
 pub(crate) fn decoder<'a>(
@@ -68,6 +83,14 @@ pub(crate) fn decoder<'a>(
         ));
     }
     Ok(decoder)
+}
+
+/// Lets a cancelled request leave the decoder in the middle of a picture.
+pub(crate) fn stop_with(decoder: &mut JpegDecoder<ZCursor<&[u8]>>, stop: &Stop) {
+    if stop.is_possible() {
+        let stop = stop.clone();
+        decoder.set_cancel(move || stop.wanted());
+    }
 }
 
 /// Decodes the rows before `end` without keeping them.

@@ -361,10 +361,13 @@ impl PredefinedCjkCMap {
     /// codespace ranges (1..=4 bytes, byte-by-byte bounds per ISO 32000-1
     /// §9.7.6.2) and resolves it strictly through `cid_ranges` (ignoring
     /// `notdef_ranges` so unmapped/control codes fail closed, matching PDF.js).
+    /// With `omit_unmapped` such a code is CID 0, the glyph of a missing
+    /// character (ISO 32000-1 §9.7.6.3), and loses only itself.
     pub(super) fn decode_next(
         &self,
         bytes: &[u8],
         offset: usize,
+        omit_unmapped: bool,
     ) -> Result<(u32, u16, usize), Decline> {
         let remaining = bytes.len().saturating_sub(offset);
         for byte_len in 1u8..=4u8 {
@@ -384,6 +387,7 @@ impl PredefinedCjkCMap {
                     code = (code << 8) | u32::from(b);
                 }
                 let cid = lookup_cid_strict(&self.cached.cmap, code, byte_len)
+                    .or(omit_unmapped.then_some(0))
                     .ok_or(Decline::UnmappedCharacterCode)?;
                 return Ok((code, cid, len));
             }

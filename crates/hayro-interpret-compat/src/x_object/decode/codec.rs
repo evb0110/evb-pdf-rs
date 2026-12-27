@@ -386,8 +386,9 @@ fn jpeg(
         return None;
     }
 
-    // Some JPEGs have bogus oversized dimensions, so patch them from the image dictionary.
-    let data = maybe_patch_jpeg_dimensions(data, image_params)?;
+    let frame = crate::jpeg::jpeg_headers(data)?;
+    let mut data = Cow::Borrowed(data);
+    frame.prepare(&mut data, image_params.width, image_params.height)?;
 
     let options = DecoderOptions::default()
         .set_max_width(u16::MAX as usize)
@@ -794,43 +795,4 @@ fn ccitt(
             height: if rows == 0 { sink.rows } else { rows },
         }),
     })
-}
-
-fn maybe_patch_jpeg_dimensions<'a>(
-    data: &'a [u8],
-    image_params: &ImageDecodeParams,
-) -> Option<Cow<'a, [u8]>> {
-    let sof = find_sof_marker(data)?;
-    let (ho, wo) = (sof.checked_add(5)?, sof.checked_add(7)?);
-    let jh = u16::from_be_bytes([*data.get(ho)?, *data.get(ho + 1)?]);
-    let jw = u16::from_be_bytes([*data.get(wo)?, *data.get(wo + 1)?]);
-    if (jw as usize).checked_mul(jh as usize)?
-        <= (image_params.width as usize).checked_mul(image_params.height as usize)?
-    {
-        return Some(Cow::Borrowed(data));
-    }
-    let mut patched = data.to_vec();
-    patched[ho..ho + 2].copy_from_slice(&(image_params.height as u16).to_be_bytes());
-    patched[wo..wo + 2].copy_from_slice(&(image_params.width as u16).to_be_bytes());
-    Some(Cow::Owned(patched))
-}
-
-fn find_sof_marker(data: &[u8]) -> Option<usize> {
-    let mut i = 0_usize;
-    while i + 1 < data.len() {
-        if data[i] != 0xFF {
-            i += 1;
-            continue;
-        }
-        match data[i + 1] {
-            0xC0..=0xCF if !matches!(data[i + 1], 0xC4 | 0xC8 | 0xCC) => return Some(i),
-            0xFF => i += 1,
-            0xD8 | 0xD9 | 0x01 | 0x00 => i += 2,
-            _ => {
-                let len = u16::from_be_bytes([*data.get(i + 2)?, *data.get(i + 3)?]) as usize;
-                i = i.checked_add(2)?.checked_add(len)?;
-            }
-        }
-    }
-    None
 }

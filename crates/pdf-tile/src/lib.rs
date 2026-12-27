@@ -22,14 +22,19 @@ use std::fmt;
 use std::sync::{Arc, MutexGuard};
 pub use view::ViewRect;
 
+#[cfg(not(target_family = "wasm"))]
+pub use hayro_interpret::font::{
+    CjkCollection, FontData, SystemFont, SystemFontFn, SystemFontQuery,
+};
+
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
-use hayro_interpret::{InterpreterSettings, RenderContent};
+use hayro_interpret::{InterpreterSettings, RenderContent, Stop};
 use vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
 use vello_cpu::peniko::ImageAlphaType;
 use vello_cpu::{
-    Pixmap, RasterizerSettings, RenderContext, RenderSettings as VelloRenderSettings, Resources,
-    TargetInit,
+    Pixmap, PixmapMut, RasterizerSettings, RenderContext, RenderSettings as VelloRenderSettings,
+    Resources, TargetInit,
 };
 
 use crate::render::{
@@ -104,6 +109,20 @@ pub const MAX_STREAM_FILTERS: usize = 4;
 const MAX_CACHED_LINEAR_TRANSFORMS: usize = 4;
 /// Tiles larger than this are drawn in halves if one replay is not enough.
 const MIN_SPLIT_TILE: u32 = 256;
+
+#[cfg(not(target_family = "wasm"))]
+static SYSTEM_FONTS: std::sync::OnceLock<SystemFontFn> = std::sync::OnceLock::new();
+
+/// Lend shapes to text whose font the PDF does not carry, on every page that
+/// this process draws from now on. The host sets this once, so that the screen,
+/// a print and an exported picture agree. It is asked once for each character
+/// of a font on a page, from any thread that draws.
+///
+/// Without it such text has only the built-in Latin fonts, as in the browser.
+#[cfg(not(target_family = "wasm"))]
+pub fn set_system_fonts(fonts: SystemFontFn) {
+    let _ = SYSTEM_FONTS.set(fonts);
+}
 
 /// Tile backdrop mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,7 +294,13 @@ impl SinglePageSlice {
             )));
         }
 
-        let resources = validate::validate_page_resources(&pdf.pages()[0], budget)?;
+        let stop = budget.stop.clone();
+        let resources = validate::validate_page_resources(&pdf.pages()[0], budget);
+        // Whatever else went wrong may come from the work that was left out.
+        if stop.happened() {
+            return Err(bands::cancelled());
+        }
+        let resources = resources?;
 
         Ok(Self {
             // Avoid pinning cropped pixmaps or large decoded sources across tiles.
@@ -337,6 +362,27 @@ impl SinglePageSlice {
             self.scratch.resources = scratch.resources;
         }
         result
+    }
+
+    /// Whether a picture that a job drew since it opened the page may lack
+    /// detail. All its rows are there, so the pixels are complete, but its
+    /// JPEG ends without scans that add detail. An encoder can do that on
+    /// purpose, or the file was cut there. Only the job can tell its user.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn may_lack_detail(&self) -> bool {
+        self.pdf
+            .with_dependent(|_, cache| cache.bands.budget.has_less_detail())
+    }
+
+    /// Whether a page drawn since it was opened has text that is not in the
+    /// pixels, because no font has its shapes. Known once one tile is drawn.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn lacks_text(&self) -> bool {
+        self.pdf.with_dependent(|_, cache| {
+            (cache.bands.lost_text).load(std::sync::atomic::Ordering::Relaxed)
+        })
     }
 
     fn render_tile_with_scratch(
@@ -442,6 +488,8 @@ impl SinglePageSlice {
         let interp_settings = InterpreterSettings {
             render_content: RenderContent::PAGE,
             warning_sink,
+            #[cfg(not(target_family = "wasm"))]
+            system_fonts: SYSTEM_FONTS.get().cloned(),
             stop,
             ..InterpreterSettings::default()
         };
@@ -475,6 +523,7 @@ impl SinglePageSlice {
             TileRenderOutput::Direct(rgba) => rgba,
             TileRenderOutput::Vello {
                 complete,
+                bands,
                 mut painted,
             } => {
                 if !complete {
@@ -487,7 +536,14 @@ impl SinglePageSlice {
                     .expect("vello context initialized for vello output");
                 // Free the large buffers of a tile that took several scenes.
                 let keep = self.reuse_context && painted.is_none();
-                let pixmap = paint(ctx, &mut painted, background, &mut scratch.resources);
+                let stop = (self.pdf).with_dependent(|_, cache| cache.bands.budget.stop.clone());
+                let resources = &mut scratch.resources;
+                let pixmap = paint(ctx, &mut painted, background, resources, bands, &stop);
+
+                if stop.wanted() {
+                    scratch.ctx = None;
+                    return Err(bands::cancelled());
+                }
 
                 // A retained rasterizer can pin a large decoded image across tiles.
                 // Keep the parsed page and font caches in either case.
@@ -769,6 +825,8 @@ fn paint<'a>(
     painted: &'a mut Option<Pixmap>,
     background: TileBackground,
     resources: &mut Resources,
+    bands: u16,
+    stop: &Stop,
 ) -> &'a mut Pixmap {
     let target_init = match (&painted, background) {
         (Some(_), _) => TargetInit::SrcOver,
@@ -776,16 +834,50 @@ fn paint<'a>(
         (None, TileBackground::OpaqueWhite) => TargetInit::Clear(WHITE),
     };
     let pixmap = painted.get_or_insert_with(|| Pixmap::new(ctx.width(), ctx.height()));
-    ctx.flush();
-    ctx.render_with(
-        &mut *pixmap,
-        resources,
-        RasterizerSettings {
-            target_init,
-            ..RasterizerSettings::default()
-        },
-    );
+    paint_bands(ctx, pixmap, target_init, resources, bands, stop);
     pixmap
+}
+
+/// Paints the scene in `ctx` over a picture of the same size. In several bands
+/// it can be stopped between them. Each goes through all of the scene again,
+/// but that is quick.
+fn paint_bands(
+    ctx: &mut RenderContext,
+    pixmap: &mut Pixmap,
+    target_init: TargetInit,
+    resources: &mut Resources,
+    bands: u16,
+    stop: &Stop,
+) {
+    // The rasterizer works on rows of 4x4 cells.
+    const CELL: u16 = 4;
+    let settings = RasterizerSettings {
+        target_init,
+        ..RasterizerSettings::default()
+    };
+    let (width, height) = (ctx.width(), ctx.height());
+    let rows = height.div_ceil(bands).next_multiple_of(CELL);
+    ctx.flush();
+    if rows >= height || !stop.is_possible() {
+        if !stop.wanted() {
+            ctx.render_with(pixmap, resources, settings);
+        }
+        return;
+    }
+    if let TargetInit::Clear(color) = target_init {
+        pixmap.set_may_have_transparency(color.components[3] != 1.0);
+    }
+    let row_bytes = usize::from(width) * 4;
+    let bands = pixmap.data_as_u8_slice_mut();
+    for (index, band) in bands.chunks_mut(usize::from(rows) * row_bytes).enumerate() {
+        if stop.wanted() {
+            return;
+        }
+        let height = (band.len() / row_bytes) as u16;
+        let target = PixmapMut::new(width, height, band).expect("the band has whole rows");
+        let offset = (0, -(index as i32) * i32::from(rows));
+        ctx.render_with(target, resources, RasterizerSettings { offset, ..settings });
+    }
 }
 
 #[cfg(test)]
