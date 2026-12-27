@@ -1,11 +1,12 @@
-use super::decode;
-use crate::Stop;
-use hayro_syntax::Pdf;
-use hayro_syntax::object::dict::keys::{F, FILTER, HEIGHT, SUBTYPE, WIDTH};
-use hayro_syntax::object::stream::{FilterResult, ImageColorSpace, ImageDecodeParams};
-use hayro_syntax::object::{Name, ObjectIdentifier, Stream};
+use hayro_interpret::hayro_syntax::object::dict::keys::{F, FILTER, HEIGHT, SUBTYPE, WIDTH};
+use hayro_interpret::hayro_syntax::object::stream::{
+    FilterResult, ImageColorSpace, ImageData, ImageDecodeParams,
+};
+use hayro_interpret::hayro_syntax::object::{Name, ObjectIdentifier, Stream};
+use hayro_interpret::hayro_syntax::Pdf;
+use hayro_interpret::{decode_image_stream as decode, Stop};
 use std::sync::Arc;
-use zlib_rs::{DeflateConfig, ReturnCode, compress_bound, compress_slice};
+use zlib_rs::{compress_bound, compress_slice, DeflateConfig, ReturnCode};
 
 /// Deterministic xorshift64* PRNG for reproducible fixed-seed fuzzing.
 struct Rng(u64);
@@ -97,7 +98,7 @@ fn cs_tag(cs: Option<ImageColorSpace>) -> (u8, u8) {
     }
 }
 
-fn meta_summary(meta: Option<&hayro_syntax::object::stream::ImageData>) -> String {
+fn meta_summary(meta: Option<&ImageData>) -> String {
     match meta {
         None => "None".to_owned(),
         Some(m) => format!(
@@ -574,10 +575,10 @@ fn diff_flate_headers_checksums_truncation_and_decode_parms() {
 
 #[test]
 fn diff_wrapped_flate_dct_decode() {
-    let base_jpg = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/base.jpg");
-    let prog_jpg = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/prog.jpg");
-    let prog_gray = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/prog-gray.jpg");
-    let spectral = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/spectral.jpg");
+    let base_jpg = include_bytes!("../tests/fixtures/codecs/base.jpg");
+    let prog_jpg = include_bytes!("../tests/fixtures/codecs/prog.jpg");
+    let prog_gray = include_bytes!("../tests/fixtures/codecs/prog-gray.jpg");
+    let spectral = include_bytes!("../tests/fixtures/codecs/spectral.jpg");
 
     let extra_objs = vec![
         b"<< /Predictor 12 /Colors 1 /BitsPerComponent 8 /Columns 16 >>".to_vec(),
@@ -712,9 +713,9 @@ fn diff_wrapped_flate_dct_decode() {
 
 #[test]
 fn diff_jbig2_with_and_without_globals() {
-    let generic = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/generic.jb2");
-    let symbols = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/symbols.jb2");
-    let globals = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/symbols.globals");
+    let generic = include_bytes!("../tests/fixtures/codecs/generic.jb2");
+    let symbols = include_bytes!("../tests/fixtures/codecs/symbols.jb2");
+    let globals = include_bytes!("../tests/fixtures/codecs/symbols.globals");
     let globals_flate = zlib_compress(globals);
 
     // Extra objects:
@@ -820,9 +821,9 @@ fn diff_jbig2_with_and_without_globals() {
 
 #[test]
 fn diff_ccitt_all_modes_and_flags() {
-    let g4 = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/g4.fax");
-    let g3_1d = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/g3-1d.fax");
-    let g3_2d = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/g3-2d.fax");
+    let g4 = include_bytes!("../tests/fixtures/codecs/g4.fax");
+    let g3_1d = include_bytes!("../tests/fixtures/codecs/g3-1d.fax");
+    let g3_2d = include_bytes!("../tests/fixtures/codecs/g3-2d.fax");
 
     // 1. Full sweep over K (<0, 0, >0), BlackIs1, EncodedByteAlign, EndOfLine, EndOfBlock, is_indexed.
     for (name, k, bytes) in [
@@ -982,15 +983,15 @@ fn diff_ccitt_all_modes_and_flags() {
 
 #[test]
 fn diff_jpx_palette_alpha_16bit_and_reduced_size() {
-    let one_jp2 = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/one.jp2");
-    let tiles_j2k = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/tiles.j2k");
-    let checker_jp2 = include_bytes!("../../../../pdf-tile/tests/fixtures/checkerboard-mask.jp2");
+    let one_jp2 = include_bytes!("../tests/fixtures/codecs/one.jp2");
+    let tiles_j2k = include_bytes!("../tests/fixtures/codecs/tiles.j2k");
+    let checker_jp2 = include_bytes!("../tests/fixtures/checkerboard-mask.jp2");
     let palette_jp2 = build_palette_jp2(checker_jp2);
     let (alpha_jp2, alpha_w, alpha_h) = extract_jpx_from_pdf(include_bytes!(
-        "../../../../../tests/fixtures/scan-raster-jpx/rgb-alpha.pdf"
+        "../../../tests/fixtures/scan-raster-jpx/rgb-alpha.pdf"
     ));
     let (gray16_jp2, g16_w, g16_h) = extract_jpx_from_pdf(include_bytes!(
-        "../../../../../tests/fixtures/scan-raster-jpx/gray16.pdf"
+        "../../../tests/fixtures/scan-raster-jpx/gray16.pdf"
     ));
 
     // Confirm our synthesized palette JP2, alpha JP2, and 16-bit JP2 genuinely decode with expected metadata.
@@ -1211,9 +1212,9 @@ fn diff_random_damage_fixed_seed_25000_cases() {
         ),
     ];
 
-    let base_jpg = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/base.jpg");
-    let prog_jpg = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/prog.jpg");
-    let prog_gray = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/prog-gray.jpg");
+    let base_jpg = include_bytes!("../tests/fixtures/codecs/base.jpg");
+    let prog_jpg = include_bytes!("../tests/fixtures/codecs/prog.jpg");
+    let prog_gray = include_bytes!("../tests/fixtures/codecs/prog-gray.jpg");
     let dct_seeds: Vec<(&str, Vec<u8>, Option<u8>)> = vec![
         ("/Filter /DCTDecode", base_jpg.to_vec(), Some(3)),
         ("/Filter /DCTDecode", prog_gray.to_vec(), Some(1)),
@@ -1234,25 +1235,24 @@ fn diff_random_damage_fixed_seed_25000_cases() {
         ),
     ];
 
-    let generic_jb2 = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/generic.jb2");
-    let symbols_jb2 = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/symbols.jb2");
-    let symbols_globals =
-        include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/symbols.globals");
+    let generic_jb2 = include_bytes!("../tests/fixtures/codecs/generic.jb2");
+    let symbols_jb2 = include_bytes!("../tests/fixtures/codecs/symbols.jb2");
+    let symbols_globals = include_bytes!("../tests/fixtures/codecs/symbols.globals");
 
-    let g4 = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/g4.fax");
-    let g3_1d = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/g3-1d.fax");
-    let g3_2d = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/g3-2d.fax");
+    let g4 = include_bytes!("../tests/fixtures/codecs/g4.fax");
+    let g3_1d = include_bytes!("../tests/fixtures/codecs/g3-1d.fax");
+    let g3_2d = include_bytes!("../tests/fixtures/codecs/g3-2d.fax");
     let ccitt_seeds: [(&[u8], i32); 3] = [(g4, -1), (g3_1d, 0), (g3_2d, 4)];
 
-    let one_jp2 = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/one.jp2");
-    let tiles_j2k = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/tiles.j2k");
-    let checker_jp2 = include_bytes!("../../../../pdf-tile/tests/fixtures/checkerboard-mask.jp2");
+    let one_jp2 = include_bytes!("../tests/fixtures/codecs/one.jp2");
+    let tiles_j2k = include_bytes!("../tests/fixtures/codecs/tiles.j2k");
+    let checker_jp2 = include_bytes!("../tests/fixtures/checkerboard-mask.jp2");
     let palette_jp2 = build_palette_jp2(checker_jp2);
     let (alpha_jp2, alpha_w, alpha_h) = extract_jpx_from_pdf(include_bytes!(
-        "../../../../../tests/fixtures/scan-raster-jpx/rgb-alpha.pdf"
+        "../../../tests/fixtures/scan-raster-jpx/rgb-alpha.pdf"
     ));
     let (gray16_jp2, g16_w, g16_h) = extract_jpx_from_pdf(include_bytes!(
-        "../../../../../tests/fixtures/scan-raster-jpx/gray16.pdf"
+        "../../../tests/fixtures/scan-raster-jpx/gray16.pdf"
     ));
     let jpx_seeds: [(&[u8], u32, u32); 6] = [
         (one_jp2, 128, 128),

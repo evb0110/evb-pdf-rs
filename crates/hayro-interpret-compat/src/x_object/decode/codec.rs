@@ -849,7 +849,3 @@ fn find_sof_marker(data: &[u8]) -> Option<usize> {
 
     None
 }
-
-#[cfg(test)]
-#[path = "codec_diff_tests.rs"]
-mod codec_diff_tests;

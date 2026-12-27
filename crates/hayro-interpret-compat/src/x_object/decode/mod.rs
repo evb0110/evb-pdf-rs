@@ -1,5 +1,7 @@
 #[cfg(not(target_family = "wasm"))]
 mod codec;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use codec::decode as decode_stream;
 mod image;
 mod mask;
 
