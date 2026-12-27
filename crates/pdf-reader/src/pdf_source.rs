@@ -3,7 +3,7 @@
 use crate::catalog::CATALOG_WALK_NODE_LIMIT;
 use crate::load_policy::{
     is_pdf_delimiter, is_pdf_whitespace, load_pdf_bytes_bounded, plain_stream_with_limit,
-    stream_data_offset, stream_end_at, MAX_DECOMPRESSED_PDF_STREAM_BYTES, MAX_ENCODED_PDF_BYTES,
+    stream_data_offset, MAX_DECOMPRESSED_PDF_STREAM_BYTES, MAX_ENCODED_PDF_BYTES,
     MAX_PATH_INPUT_PDF_PAGES, MAX_PDF_OBJECTS, MAX_PDF_STRUCTURAL_NESTING,
 };
 use crate::page_geometry::resolve_inherited_object;
@@ -4054,8 +4054,6 @@ pub struct IndirectStreamEnds<'a> {
     indexed: Option<RevisionHistory<'a>>,
     /// The file has no cross-references to measure by.
     unindexed: bool,
-    /// Lazily collected `<num> <gen> obj <u64> endobj` lengths for unindexed recovery.
-    unindexed_lengths: Option<HashMap<ObjectId, u64>>,
     /// Cumulative byte budget for unindexed forward marker scans.
     scan_budget: usize,
     #[cfg(test)]
@@ -4108,47 +4106,10 @@ impl<'a> IndirectStreamEnds<'a> {
             bytes,
             indexed: None,
             unindexed: false,
-            unindexed_lengths: None,
             scan_budget: bytes.len().saturating_mul(3).max(4096),
             #[cfg(test)]
             scanned_bytes: 0,
         }
-    }
-
-    fn unindexed_length(&mut self, id: ObjectId) -> Option<u64> {
-        fn num<T: std::str::FromStr>(b: &[u8]) -> Option<T> {
-            std::str::from_utf8(b).ok()?.parse().ok()
-        }
-        let map = self.unindexed_lengths.get_or_insert_with(|| {
-            let budget = self.bytes.len().min(self.scan_budget);
-            let mut end = budget;
-            if end < self.bytes.len() && !is_pdf_sep(self.bytes[end]) {
-                end = self.bytes[..end]
-                    .iter()
-                    .rposition(|&b| is_pdf_sep(b))
-                    .map_or(0, |i| i + 1);
-            }
-            let (mut map, mut r) = (HashMap::new(), [&b""[..]; 5]);
-            for tok in self.bytes[..end]
-                .split(|&b| is_pdf_sep(b))
-                .filter(|t| !t.is_empty())
-            {
-                r.rotate_left(1);
-                r[4] = tok;
-                if r[2] == b"obj" && r[4] == b"endobj" {
-                    if let (Some(n), Some(g), Some(v)) = (num(r[0]), num(r[1]), num(r[3])) {
-                        map.entry((n, g)).or_insert(v);
-                    }
-                }
-            }
-            #[cfg(test)]
-            {
-                self.scanned_bytes = self.scanned_bytes.saturating_add(budget);
-            }
-            self.scan_budget = self.scan_budget.saturating_sub(budget);
-            map
-        });
-        map.get(&id).copied()
     }
 
     #[cfg(test)]
@@ -4233,14 +4194,6 @@ impl<'a> IndirectStreamEnds<'a> {
                 .ok()
                 .and_then(|data| self.bytes.get(data..))
                 .unwrap_or_default();
-            if let Some(len) = length
-                .and_then(|id| self.unindexed_length(id))
-                .and_then(|len| usize::try_from(len).ok())
-            {
-                if body.get(len..).and_then(stream_end_at).is_some() {
-                    return Ok(len as u64);
-                }
-            }
             let window = &body[..body.len().min(self.scan_budget)];
             let mut pos = 0_usize;
             let (result, checked) = loop {
@@ -6120,7 +6073,7 @@ mod tests {
     }
 
     #[test]
-    fn interactive_paint_and_image_reads_use_display_policy_while_write_refuses() {
+    fn paint_and_image_reads_use_write_policy_and_refuse_display_only_recovery() {
         let mut out = b"%PDF-1.7\n".to_vec();
         let objects: &[(u32, &str)] = &[
             (1, "<< /Type /Catalog /Pages 2 0 R >>"),
@@ -6156,17 +6109,30 @@ mod tests {
             .as_bytes(),
         );
         let len = out.len() as u64;
-        // Write path still refuses missing `endstream`.
+        // Write path and sparse Paint/Image callers (whose TargetedParts cannot
+        // report incompleteness) all refuse Display-only sole-`endobj` recovery.
         assert!(SourcePdf::open(out.as_slice(), len).is_err());
-        // Interactive screen Paint & Image reads use Display and succeed.
         assert!(
-            super::viewer::load_viewer_page_source(out.as_slice(), len, 1).is_ok(),
-            "PageRead::Paint must use Display policy"
+            super::viewer::load_viewer_page_source(out.as_slice(), len, 1).is_err(),
+            "PageRead::Paint must use Write policy and refuse sole-endobj recovery"
         );
         assert!(
-            super::viewer::load_viewer_image_source(out.as_slice(), len, 1, b"Im0").is_ok(),
-            "PageRead::Image must use Display policy"
+            super::viewer::load_viewer_image_source(out.as_slice(), len, 1, b"Im0").is_err(),
+            "PageRead::Image must use Write policy and refuse sole-endobj recovery"
         );
+        // Display page slicing still recovers the page and reports complete=false.
+        let mut indexes = super::viewer::ViewerIndexes::new(out.as_slice(), len).unwrap();
+        let slice = super::viewer::slice::read_selected_page_slice(
+            out.as_slice(),
+            len,
+            &mut indexes,
+            1,
+            1 << 20,
+            0,
+            &super::viewer::appearances::ReaderSliceOptions::default(),
+        )
+        .unwrap();
+        assert!(!slice.complete);
     }
 
     #[test]
@@ -6299,22 +6265,68 @@ mod tests {
     }
 
     #[test]
-    fn unindexed_recovery_accepts_adjacent_endstream_only_with_resolved_length() {
-        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Length 2 0 R >>\nstream\nABCendstream\nendobj\n2 0 obj\n3\nendobj\n";
-        let data = crate::types::find_bytes(pdf, b"ABC").unwrap() as u64;
-        let mut ends = super::IndirectStreamEnds::new(pdf);
+    fn unindexed_stream_ends_ignores_comments_strings_and_many_declarations() {
+        // (a) Indexed file with proven object boundaries resolves indirect /Length
+        // and accepts adjoining `ABCendstream`.
+        let mut indexed = b"%PDF-1.7\n".to_vec();
+        let o1 = indexed.len();
+        indexed.extend_from_slice(b"1 0 obj\n<< /Length 2 0 R >>\nstream\nABCendstream\nendobj\n");
+        let o2 = indexed.len();
+        indexed.extend_from_slice(b"2 0 obj\n3\nendobj\n");
+        let xref = indexed.len();
+        indexed.extend_from_slice(
+            format!(
+                "xref\n0 3\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n\
+                 trailer\n<< /Size 3 >>\nstartxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let idx_data = crate::types::find_bytes(&indexed, b"ABC").unwrap() as u64;
+        let mut idx_ends = super::IndirectStreamEnds::new(&indexed);
         assert_eq!(
-            ends.body_len(Some((2, 0)), data).unwrap(),
+            idx_ends.body_len(Some((2, 0)), idx_data).unwrap(),
             3,
-            "resolved indirect /Length must accept adjacent data+endstream"
+            "proven indexed indirect /Length must still accept adjacent data+endstream"
         );
-        // Without a resolved length, do not guess from adjoining `ABCendstream`.
-        let mut no_len = super::IndirectStreamEnds::new(pdf);
+
+        // (b) Unindexed file with an old length declaration inside a comment:
+        // must NOT be treated as an authoritative resolved length.
+        let in_comment = b"%PDF-1.7\n% 2 0 obj 3 endobj\n1 0 obj\n<< /Length 2 0 R >>\nstream\nABCendstream\nendobj\n";
+        let comment_data = crate::types::find_bytes(in_comment, b"ABC").unwrap() as u64;
+        let mut comment_ends = super::IndirectStreamEnds::new(in_comment);
         assert!(
-            no_len.body_len(None, data).is_err(),
-            "unindexed scan without a resolved length must not guess from adjoining data+endstream"
+            comment_ends.body_len(Some((2, 0)), comment_data).is_err(),
+            "unindexed scan must not resolve indirect /Length from a comment"
         );
-        // Direct `/Length 3` with adjoining `ABCendstream` is also accepted by preflight.
+
+        // (c) Unindexed file with an old length declaration inside a PDF string:
+        // must NOT be treated as an authoritative resolved length.
+        let in_string = b"%PDF-1.7\n3 0 obj\n(2 0 obj 3 endobj)\nendobj\n1 0 obj\n<< /Length 2 0 R >>\nstream\nABCendstream\nendobj\n";
+        let string_data = crate::types::find_bytes(in_string, b"ABC").unwrap() as u64;
+        let mut string_ends = super::IndirectStreamEnds::new(in_string);
+        assert!(
+            string_ends.body_len(Some((2, 0)), string_data).is_err(),
+            "unindexed scan must not resolve indirect /Length from a string literal"
+        );
+
+        // (d) Unindexed file with very many small declarations before a stream:
+        // must NOT build a whole-file token map or scan earlier declarations.
+        let mut many = b"%PDF-1.7\n".to_vec();
+        for i in 1..=20_000_u32 {
+            many.extend_from_slice(format!("{i} 0 obj 1 endobj\n").as_bytes());
+        }
+        many.extend_from_slice(b"99998 0 obj\n<< /Length 99999 0 R >>\nstream\n");
+        let many_data = many.len() as u64;
+        many.extend_from_slice(b"0 0 m\nendstream\nendobj\n");
+        let mut many_ends = super::IndirectStreamEnds::new(&many);
+        assert_eq!(many_ends.body_len(Some((99999, 0)), many_data).unwrap(), 6);
+        assert!(
+            many_ends.scanned_bytes() <= 64,
+            "unindexed stream scan must not scan earlier declarations: scanned {} bytes",
+            many_ends.scanned_bytes()
+        );
+
+        // (e) Direct `/Length 3` with adjoining `ABCendstream` still passes preflight.
         let direct = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 3 >>\nstream\nABCendstream\nendobj\n";
         assert!(
             crate::load_policy::load_pdf_bytes(direct).is_ok(),

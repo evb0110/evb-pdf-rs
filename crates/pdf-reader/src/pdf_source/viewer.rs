@@ -314,7 +314,11 @@ fn read_page<B: ByteSource + ?Sized>(
     let max_annotations = indexes.limits.max_annotations;
     let (parts, verified_page_id) = {
         let page_tree = indexes.page_tree_cache();
-        let (reader, index, object_streams) = indexes.reader(bytes, len, ReadPolicy::Display)?;
+        let policy = match purpose {
+            PageRead::Geometry | PageRead::SourceDpi | PageRead::Text { .. } => ReadPolicy::Display,
+            PageRead::Paint | PageRead::Image(_) => ReadPolicy::Write,
+        };
+        let (reader, index, object_streams) = indexes.reader(bytes, len, policy)?;
         let mut target = TargetedLoader::sharing_object_streams(&reader, index, object_streams);
         let (verified_page_id, ancestors) =
             target.load_verified_viewer_page_branch(page_number, &page_tree)?;
