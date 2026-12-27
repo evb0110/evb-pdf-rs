@@ -80,6 +80,15 @@ version = "1"
 [dependencies.smallvec]
 version = "1"
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies.hayro-jpeg2000]
+version = "0.6.0"
+default-features = false
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies.zlib-rs]
+version = "0.6"
+default-features = false
+features = ["rust-allocator"]
+
 [target.'cfg(not(target_family = "wasm"))'.dependencies.zune-jpeg]
 version = "=0.5.16-rc4"
 git = "https://github.com/etemesi254/zune-image"

@@ -1847,3 +1847,210 @@ fn jpeg_stop_cancels_mid_decode_conversion_mask_and_after_last_row() {
         false,
     );
 }
+
+fn encode_ascii85(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity((data.len() * 5) / 4 + 4);
+    for chunk in data.chunks(4) {
+        if chunk.len() == 4 && chunk == [0, 0, 0, 0] {
+            out.push(b'z');
+            continue;
+        }
+        let mut word = 0u32;
+        for (i, &b) in chunk.iter().enumerate() {
+            word |= u32::from(b) << (24 - i * 8);
+        }
+        let mut digits = [0u8; 5];
+        for slot in digits.iter_mut().rev() {
+            *slot = (word % 85) as u8 + b'!';
+            word /= 85;
+        }
+        out.extend_from_slice(&digits[..chunk.len() + 1]);
+    }
+    out.extend_from_slice(b"~>");
+    out
+}
+
+fn gated_stop_case(
+    label: &str,
+    pdf: &[u8],
+    bg: TileBackground,
+    min_polls: usize,
+    stop_polls: &[usize],
+    require_empty_cache: bool,
+) -> (usize, Vec<u8>) {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let matrix = [1.0, 0.0, 0.0, -1.0, 0.0, 128.0];
+    let probe_polls = Arc::new(AtomicUsize::new(0));
+    let p = probe_polls.clone();
+    let mut baseline = SinglePageSlice::open_with_image_budget(
+        pdf.to_vec(),
+        super::ImageBudget::new(128 << 20, move || {
+            p.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    let expected = baseline
+        .render_tile(128, 128, bg, matrix)
+        .unwrap()
+        .complete()
+        .unwrap_or_else(|e| panic!("{label}: uncancelled render marked partial: {e:?}"));
+    let total_polls = probe_polls.load(Ordering::Relaxed);
+    assert!(
+        total_polls >= min_polls,
+        "{label}: expected >= {min_polls} cooperative stop polls, got {total_polls}"
+    );
+    assert_tiles_match_stock(&mut baseline, pdf, (128.0, 128.0), 1.0, (1, 1), bg);
+
+    for &stop_at in stop_polls {
+        let stop_at = stop_at.clamp(1, total_polls);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let p = polls.clone();
+        let mut page = SinglePageSlice::open_with_image_budget(
+            pdf.to_vec(),
+            super::ImageBudget::new(128 << 20, move || {
+                p.fetch_add(1, Ordering::Relaxed) + 1 >= stop_at
+            }),
+        )
+        .unwrap();
+        let err = page.render_tile(128, 128, bg, matrix).expect_err(&format!(
+            "{label}: expected stop at poll {stop_at}/{total_polls}"
+        ));
+        assert_eq!(
+            err.code,
+            NativeErrorCode::Timeout,
+            "{label}: stop at {stop_at} reported wrong error: {err:?}"
+        );
+        if stop_at < total_polls {
+            assert!(
+                polls.load(Ordering::Relaxed) < total_polls,
+                "{label}: stop at {stop_at} did not abort early (ran {} of {total_polls} polls)",
+                polls.load(Ordering::Relaxed)
+            );
+        }
+        if require_empty_cache {
+            assert_eq!(
+                page.image_cache_stats(),
+                (0, 0, 0),
+                "{label}: stop at {stop_at} leaked into image cache"
+            );
+        }
+        assert!(page.reuse_with_image_budget(&super::ImageBudget::new(128 << 20, || false)));
+        let recovered = page
+            .render_tile(128, 128, bg, matrix)
+            .unwrap()
+            .complete()
+            .unwrap_or_else(|e| panic!("{label}: recovery after stop {stop_at} failed: {e:?}"));
+        assert_eq!(
+            recovered, expected,
+            "{label}: recovery pixels after stop {stop_at} diverged"
+        );
+    }
+
+    (total_polls, expected)
+}
+
+#[test]
+fn jpx_and_wrapped_jpeg_stop_mid_decode_and_recover() {
+    // 1. Single-tile JP2 and multi-tile J2K codestreams stop inside hayro-jpeg2000.
+    for (label, bytes) in [
+        ("jpx-one", include_bytes!("../tests/fixtures/codecs/one.jp2").as_slice()),
+        ("jpx-tiles", include_bytes!("../tests/fixtures/codecs/tiles.j2k").as_slice()),
+        ("jpx-checker", include_bytes!("../tests/fixtures/checkerboard-mask.jp2").as_slice()),
+    ] {
+        let pdf = page_pdf(
+            vec![stream(
+                "/Type /XObject /Subtype /Image /Width 128 /Height 128 /Filter /JPXDecode",
+                bytes,
+            )],
+            (128.0, 128.0),
+            "/XObject << /Im 1 0 R >>",
+            "q 128 0 0 128 0 0 cm /Im Do Q",
+        );
+        let (polls, _) = gated_stop_case(label, &pdf, TileBackground::OpaqueWhite, 6, &[4, 5], true);
+        gated_stop_case(
+            &format!("{label}-late"),
+            &pdf,
+            TileBackground::OpaqueWhite,
+            6,
+            &[polls - 3, polls - 1],
+            false,
+        );
+    }
+
+    // 2. JPEG behind FlateDecode (including explicit multi-filter DecodeParms).
+    let baseline_jpg = synthetic_jpeg(1024, 1024, 3, false, None);
+    let flate_jpg = miniz_oxide::deflate::compress_to_vec_zlib(&baseline_jpg, 4);
+    let flate_dct_pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/FlateDecode /DCTDecode] /DecodeParms [null << /ColorTransform 1 >>]",
+            &flate_jpg,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    let (flate_polls, _) = gated_stop_case(
+        "flate-dct",
+        &flate_dct_pdf,
+        TileBackground::OpaqueWhite,
+        16,
+        &[4, 10, 16],
+        true,
+    );
+    gated_stop_case(
+        "flate-dct-late",
+        &flate_dct_pdf,
+        TileBackground::OpaqueWhite,
+        16,
+        &[flate_polls - 4, flate_polls - 1],
+        false,
+    );
+
+    // 3. JPEG behind ASCII85Decode.
+    let a85_jpg = encode_ascii85(&baseline_jpg);
+    let a85_dct_pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/ASCII85Decode /DCTDecode]",
+            &a85_jpg,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    gated_stop_case(
+        "ascii85-dct",
+        &a85_dct_pdf,
+        TileBackground::OpaqueWhite,
+        16,
+        &[4, 10, 16],
+        true,
+    );
+
+    // 4. JPX behind FlateDecode.
+    let flate_jpx = miniz_oxide::deflate::compress_to_vec_zlib(
+        include_bytes!("../tests/fixtures/codecs/tiles.j2k"),
+        4,
+    );
+    let flate_jpx_pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 128 /Height 128 /Filter [/FlateDecode /JPXDecode]",
+            &flate_jpx,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    gated_stop_case(
+        "flate-jpx",
+        &flate_jpx_pdf,
+        TileBackground::OpaqueWhite,
+        6,
+        &[4, 5],
+        true,
+    );
+}

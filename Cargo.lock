@@ -468,6 +468,7 @@ dependencies = [
  "bitflags",
  "hayro-cmap",
  "hayro-font",
+ "hayro-jpeg2000",
  "hayro-postscript",
  "hayro-syntax",
  "kurbo",
@@ -475,6 +476,7 @@ dependencies = [
  "rustc-hash",
  "siphasher",
  "smallvec",
+ "zlib-rs",
  "zune-jpeg 0.5.16-rc4",
 ]
 
