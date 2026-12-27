@@ -2572,7 +2572,11 @@ fn stopped_decode_never_caches_finished_or_failed_image() {
         let err = page
             .render_tile(128, 128, TileBackground::OpaqueWhite, matrix)
             .expect_err(&format!("{label}: expected Timeout on mid-decode stop"));
-        assert_eq!(err.code, NativeErrorCode::Timeout, "{label}: wrong error code");
+        assert_eq!(
+            err.code,
+            NativeErrorCode::Timeout,
+            "{label}: wrong error code"
+        );
 
         // Must NOT have stored a finished, partial, or failed entry in any cache.
         assert_eq!(
@@ -2591,7 +2595,10 @@ fn stopped_decode_never_caches_finished_or_failed_image() {
             .unwrap_or_else(|e| {
                 panic!("{label}: subsequent uncancelled render saw cached partial/failure: {e:?}")
             });
-        assert_eq!(rendered, expected, "{label}: recovered render diverged from stock");
+        assert_eq!(
+            rendered, expected,
+            "{label}: recovered render diverged from stock"
+        );
         let (bytes, decoded, drawn) = page.image_cache_stats();
         assert!(
             bytes > 0 && (decoded > 0 || drawn > 0),

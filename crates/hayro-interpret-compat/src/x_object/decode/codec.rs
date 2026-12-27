@@ -9,7 +9,9 @@ use hayro_ccitt::{
     CancelHandle as CcittCancel, DecodeSettings as CcittSettings, Decoder as CcittDecoder,
     EncodingMode,
 };
-use hayro_jpeg2000::{CancelHandle as JpxCancel, ColorSpace as JpxSpace, DecodeSettings as JpxSettings};
+use hayro_jpeg2000::{
+    CancelHandle as JpxCancel, ColorSpace as JpxSpace, DecodeSettings as JpxSettings,
+};
 use hayro_syntax::Filter;
 use hayro_syntax::bit_reader::BitWriter;
 use hayro_syntax::object::dict::keys::*;
@@ -36,7 +38,8 @@ pub(super) fn decode<'a>(
         return None;
     }
     let filters = stream.filters();
-    let supported = matches!(
+    let fallback = || stream.decoded_image(params).ok();
+    if !matches!(
         filters.as_slice(),
         [Filter::DctDecode
             | Filter::JpxDecode
@@ -44,27 +47,25 @@ pub(super) fn decode<'a>(
             | Filter::CcittFaxDecode
             | Filter::FlateDecode]
             | [Filter::FlateDecode, Filter::DctDecode]
-    );
-    if !supported {
-        return stream.decoded_image(params).ok();
+    ) {
+        return fallback();
     }
-    let Some(param_dicts) = filter_params(stream.dict(), &filters) else {
-        return stream.decoded_image(params).ok();
+    let Some(dp) = filter_params(stream.dict(), &filters) else {
+        return fallback();
     };
     let raw = stream.raw_data();
     match filters.as_slice() {
-        [Filter::DctDecode] => jpeg(&raw, &param_dicts[0], params, stop),
+        [Filter::DctDecode] => jpeg(&raw, &dp[0], params, stop),
         [Filter::FlateDecode, Filter::DctDecode] => {
-            let inflated = flate_decode(&raw, &param_dicts[0], stop)?;
-            if stop.wanted() {
-                return None;
-            }
-            jpeg(&inflated, &param_dicts[1], params, stop)
+            let inflated = flate_decode(&raw, &dp[0], stop)?;
+            (!stop.wanted())
+                .then(|| jpeg(&inflated, &dp[1], params, stop))
+                .flatten()
         }
         [Filter::JpxDecode] => jpx(&raw, params, stop),
-        [Filter::Jbig2Decode] => jbig2(&raw, &param_dicts[0], params, stop),
-        [Filter::CcittFaxDecode] => ccitt(&raw, &param_dicts[0], params, stop),
-        [Filter::FlateDecode] => flate_decode(&raw, &param_dicts[0], stop).map(|buf| FilterResult {
+        [Filter::Jbig2Decode] => jbig2(&raw, &dp[0], params, stop),
+        [Filter::CcittFaxDecode] => ccitt(&raw, &dp[0], params, stop),
+        [Filter::FlateDecode] => flate_decode(&raw, &dp[0], stop).map(|buf| FilterResult {
             data: Cow::Owned(buf),
             image_data: None,
         }),
@@ -72,28 +73,32 @@ pub(super) fn decode<'a>(
     }
 }
 
-const SUPPORTED_SINGLE_FILTERS: &[&[u8]] = &[
-    DCT_DECODE,
-    DCT_DECODE_ABBREVIATION,
-    JPX_DECODE,
-    JBIG2_DECODE,
-    CCITTFAX_DECODE,
-    CCITTFAX_DECODE_ABBREVIATION,
-    FLATE_DECODE,
-    FLATE_DECODE_ABBREVIATION,
-];
-
 /// Extract `DecodeParms` dictionaries matching `hayro-syntax` `Stream::filters_and_params`.
 /// Returns `None` for external stream specs or array filter lists with unknown entries.
 fn filter_params<'a>(dict: &Dict<'a>, filters: &[Filter]) -> Option<[Dict<'a>; 2]> {
-    if matches!(dict.get::<Object<'_>>(F), Some(Object::String(_) | Object::Dict(_))) {
+    if matches!(
+        dict.get::<Object<'_>>(F),
+        Some(Object::String(_) | Object::Dict(_))
+    ) {
         return None;
     }
     let mut out = [Dict::default(), Dict::default()];
     if dict
         .get::<Name<'_>>(F)
         .or_else(|| dict.get::<Name<'_>>(FILTER))
-        .is_some_and(|name| SUPPORTED_SINGLE_FILTERS.contains(&name.as_ref()))
+        .is_some_and(|n| {
+            matches!(
+                n.as_ref(),
+                DCT_DECODE
+                    | DCT_DECODE_ABBREVIATION
+                    | JPX_DECODE
+                    | JBIG2_DECODE
+                    | CCITTFAX_DECODE
+                    | CCITTFAX_DECODE_ABBREVIATION
+                    | FLATE_DECODE
+                    | FLATE_DECODE_ABBREVIATION
+            )
+        })
     {
         if filters.len() != 1 {
             return None;
@@ -104,11 +109,16 @@ fn filter_params<'a>(dict: &Dict<'a>, filters: &[Filter]) -> Option<[Dict<'a>; 2
             .unwrap_or_default();
         return Some(out);
     }
-    let arr = dict.get::<Array<'_>>(F).or_else(|| dict.get::<Array<'_>>(FILTER))?;
+    let arr = dict
+        .get::<Array<'_>>(F)
+        .or_else(|| dict.get::<Array<'_>>(FILTER))?;
     if arr.iter::<Object<'_>>().count() != filters.len() {
         return None;
     }
-    if let Some(dp) = dict.get::<Array<'_>>(DP).or_else(|| dict.get::<Array<'_>>(DECODE_PARMS)) {
+    if let Some(dp) = dict
+        .get::<Array<'_>>(DP)
+        .or_else(|| dict.get::<Array<'_>>(DECODE_PARMS))
+    {
         for (slot, obj) in out.iter_mut().zip(dp.iter::<Object<'_>>()) {
             if let Some(d) = obj.into_dict() {
                 *slot = d;
@@ -284,77 +294,52 @@ fn unfilter_png_row(mut filter: u8, bpp: usize, previous: &[u8], current: &mut [
             other => other,
         };
     }
-    if filter == 0 || filter > 4 {
-        return;
-    }
-    if filter == 2 {
-        for (c, &p) in current.iter_mut().zip(previous) {
-            *c = c.wrapping_add(p);
-        }
-        return;
-    }
-
-    let aligned = if matches!(bpp, 1 | 2 | 3 | 4 | 6 | 8) && !(filter == 3 && previous.is_empty()) {
-        let cap = if previous.is_empty() { current.len() } else { current.len().min(previous.len()) };
-        cap - cap % bpp
-    } else {
-        0
-    };
-    let head_cur = &mut current[..aligned];
-    let head_prev = previous.get(..aligned).unwrap_or(previous);
-    match bpp {
-        1 => unfilter_bpp::<1>(filter, head_prev, head_cur),
-        2 => unfilter_bpp::<2>(filter, head_prev, head_cur),
-        3 => unfilter_bpp::<3>(filter, head_prev, head_cur),
-        4 => unfilter_bpp::<4>(filter, head_prev, head_cur),
-        6 => unfilter_bpp::<6>(filter, head_prev, head_cur),
-        8 => unfilter_bpp::<8>(filter, head_prev, head_cur),
-        _ => {}
-    }
-
-    for i in aligned..current.len() {
-        let left = i.checked_sub(bpp).map_or(0, |j| current[j]);
-        let above = previous.get(i).copied().unwrap_or(0);
-        let above_left = i.checked_sub(bpp).and_then(|j| previous.get(j)).copied().unwrap_or(0);
-        let pred = match filter {
-            1 => left,
-            3 => ((u16::from(left) + u16::from(above)) / 2) as u8,
-            4 => paeth(i16::from(left), i16::from(above), i16::from(above_left)),
-            _ => 0,
-        };
-        current[i] = current[i].wrapping_add(pred);
-    }
-}
-
-fn unfilter_bpp<const BPP: usize>(filter: u8, previous: &[u8], current: &mut [u8]) {
+    let head = bpp.min(current.len());
     match filter {
         1 => {
-            let mut prev = [0_u8; BPP];
-            for c in current.as_chunks_mut::<BPP>().0 {
-                for i in 0..BPP {
-                    c[i] = c[i].wrapping_add(prev[i]);
-                }
-                prev = *c;
+            for i in head..current.len() {
+                current[i] = current[i].wrapping_add(current[i - bpp]);
+            }
+        }
+        2 => {
+            for (c, &p) in current.iter_mut().zip(previous) {
+                *c = c.wrapping_add(p);
+            }
+        }
+        3 if previous.is_empty() => {
+            for i in head..current.len() {
+                current[i] = current[i].wrapping_add(current[i - bpp] / 2);
             }
         }
         3 => {
-            let mut prev = [0_u8; BPP];
-            for (c, p) in current.as_chunks_mut::<BPP>().0.iter_mut().zip(previous.as_chunks::<BPP>().0) {
-                for i in 0..BPP {
-                    c[i] = c[i].wrapping_add(((u16::from(p[i]) + u16::from(prev[i])) / 2) as u8);
-                }
-                prev = *c;
+            for i in 0..head {
+                let above = previous.get(i).copied().unwrap_or(0);
+                current[i] = current[i].wrapping_add(above / 2);
+            }
+            for i in head..current.len() {
+                let above = previous.get(i).copied().unwrap_or(0);
+                let pred = ((u16::from(current[i - bpp]) + u16::from(above)) / 2) as u8;
+                current[i] = current[i].wrapping_add(pred);
             }
         }
         4 => {
-            let (mut a, mut c) = ([0_i16; BPP], [0_i16; BPP]);
-            for (cur, prev) in current.as_chunks_mut::<BPP>().0.iter_mut().zip(previous.as_chunks::<BPP>().0) {
-                for i in 0..BPP {
-                    let b = i16::from(prev[i]);
-                    cur[i] = cur[i].wrapping_add(paeth(a[i], b, c[i]));
-                    a[i] = i16::from(cur[i]);
-                    c[i] = b;
-                }
+            for i in 0..head {
+                let above = previous.get(i).copied().unwrap_or(0);
+                current[i] = current[i].wrapping_add(paeth(0, i16::from(above), 0));
+            }
+            let fast_end = current.len().min(previous.len());
+            for i in head..fast_end {
+                let p = paeth(
+                    i16::from(current[i - bpp]),
+                    i16::from(previous[i]),
+                    i16::from(previous[i - bpp]),
+                );
+                current[i] = current[i].wrapping_add(p);
+            }
+            for i in fast_end.max(head)..current.len() {
+                let ul = previous.get(i - bpp).copied().unwrap_or(0);
+                let p = paeth(i16::from(current[i - bpp]), 0, i16::from(ul));
+                current[i] = current[i].wrapping_add(p);
             }
         }
         _ => {}
@@ -491,12 +476,27 @@ fn jpx(data: &[u8], params: &ImageDecodeParams, stop: &Stop) -> Option<FilterRes
     }
 
     let (width, height) = (image.width(), image.height());
-    let bpc = if params.is_indexed { image.original_bit_depth() } else { 8 };
+    let bpc = if params.is_indexed {
+        image.original_bit_depth()
+    } else {
+        8
+    };
     let (cs, num_comp) = match image.color_space() {
-        JpxSpace::Gray | JpxSpace::Icc { num_channels: 1, .. } => (ImageColorSpace::Gray, 1),
-        JpxSpace::RGB | JpxSpace::Icc { num_channels: 3, .. } => (ImageColorSpace::Rgb, 3),
-        JpxSpace::CMYK | JpxSpace::Icc { num_channels: 4, .. } => (ImageColorSpace::Cmyk, 4),
-        JpxSpace::Unknown { num_channels } => (ImageColorSpace::Unknown(*num_channels), *num_channels),
+        JpxSpace::Gray
+        | JpxSpace::Icc {
+            num_channels: 1, ..
+        } => (ImageColorSpace::Gray, 1),
+        JpxSpace::RGB
+        | JpxSpace::Icc {
+            num_channels: 3, ..
+        } => (ImageColorSpace::Rgb, 3),
+        JpxSpace::CMYK
+        | JpxSpace::Icc {
+            num_channels: 4, ..
+        } => (ImageColorSpace::Cmyk, 4),
+        JpxSpace::Unknown { num_channels } => {
+            (ImageColorSpace::Unknown(*num_channels), *num_channels)
+        }
         JpxSpace::Icc { .. } => return None,
     };
     let has_alpha = image.has_alpha();
@@ -562,7 +562,9 @@ fn scale_jpx(
     }
     let div = ((1_u32 << 8) - 1) as f32;
     let mul = ((1_u32 << bpc) - 1) as f32;
-    let bits_per_row = (width as usize).checked_mul(usize::from(num_comp))?.checked_mul(usize::from(bpc))?;
+    let bits_per_row = (width as usize)
+        .checked_mul(usize::from(num_comp))?
+        .checked_mul(usize::from(bpc))?;
     let mut input = vec![0; bits_per_row.div_ceil(8).checked_mul(height as usize)?];
     let mut writer = BitWriter::new(&mut input, bpc)?;
     let per_row = usize::from(num_comp).checked_mul(width as usize)?;
@@ -622,7 +624,12 @@ fn jbig2(
             if (row_idx & 63) == 0 && stop.wanted() {
                 return None;
             }
-            packed.extend(row.iter().flat_map(|w| w.to_be_bytes()).take(row_bytes).map(|b| !b));
+            packed.extend(
+                row.iter()
+                    .flat_map(|w| w.to_be_bytes())
+                    .take(row_bytes)
+                    .map(|b| !b),
+            );
             if let Some(last) = packed.last_mut() {
                 *last &= pad_mask;
             }
@@ -663,7 +670,7 @@ fn ccitt(
     } else {
         params.get::<u32>(ROWS).unwrap_or(0)
     };
-    let output_len = (columns as usize).checked_mul(rows as usize)?;
+    (columns as usize).checked_mul(rows as usize)?;
     let settings = CcittSettings {
         columns,
         rows,
@@ -681,26 +688,29 @@ fn ccitt(
             CcittCancel::new(move || cancel.wanted())
         }),
     };
-    let white: u8 = if params.get::<bool>(BLACK_IS_1).unwrap_or(false) { 0x00 } else { 0xFF };
+    let white: u8 = if params.get::<bool>(BLACK_IS_1).unwrap_or(false) {
+        0x00
+    } else {
+        0xFF
+    };
 
     struct Sink {
-        output: Vec<u8>,
-        columns: u32,
+        out: Vec<u8>,
+        cols: u32,
         stride: usize,
         white: u8,
         packed: bool,
-        last_mask: u8,
-        decoded_rows: u32,
+        rows: u32,
     }
     impl CcittDecoder for Sink {
         fn push_row(&mut self, changes: &[u32]) {
-            let start = self.decoded_rows as usize * self.stride;
+            let start = self.rows as usize * self.stride;
             let end = start + self.stride;
-            if self.output.len() < end {
-                self.output.resize(end, self.white);
+            if self.out.len() < end {
+                self.out.resize(end, self.white);
             }
-            let row = &mut self.output[start..end];
-            let limit = self.columns as usize;
+            let row = &mut self.out[start..end];
+            let limit = self.cols as usize;
             for span in changes.chunks(2) {
                 let s = (span[0] as usize).min(limit);
                 let e = span.get(1).map_or(limit, |&v| (v as usize).min(limit));
@@ -708,15 +718,14 @@ fn ccitt(
                     continue;
                 }
                 if self.packed {
-                    let (first, last) = (s / 8, (e - 1) / 8);
-                    let fm = 0xFF_u8 >> (s % 8);
-                    let lm = 0xFF_u8 << (7 - (e - 1) % 8);
-                    if first == last {
-                        row[first] ^= fm & lm;
+                    let (f, l) = (s / 8, (e - 1) / 8);
+                    let (fm, lm) = (0xFF_u8 >> (s % 8), 0xFF_u8 << (7 - (e - 1) % 8));
+                    if f == l {
+                        row[f] ^= fm & lm;
                     } else {
-                        row[first] ^= fm;
-                        row[first + 1..last].fill(!self.white);
-                        row[last] ^= lm;
+                        row[f] ^= fm;
+                        row[f + 1..l].fill(!self.white);
+                        row[l] ^= lm;
                     }
                 } else {
                     row[s..e].fill(!self.white);
@@ -725,38 +734,41 @@ fn ccitt(
             if self.packed
                 && let Some(last) = row.last_mut()
             {
-                *last &= self.last_mask;
+                *last &= 0xFF_u8 << ((8 - self.cols % 8) % 8);
             }
-            self.decoded_rows += 1;
+            self.rows += 1;
         }
     }
 
     let packed = image_params.is_indexed;
-    let stride = if packed { (columns as usize).div_ceil(8) } else { columns as usize };
+    let stride = if packed {
+        (columns as usize).div_ceil(8)
+    } else {
+        columns as usize
+    };
     let mut sink = Sink {
-        output: vec![white; if packed { stride.checked_mul(rows as usize)? } else { output_len }],
-        columns,
+        out: vec![white; stride.checked_mul(rows as usize)?],
+        cols: columns,
         stride,
         white,
         packed,
-        last_mask: 0xFF_u8 << ((8 - columns % 8) % 8),
-        decoded_rows: 0,
+        rows: 0,
     };
     let result = hayro_ccitt::decode(data, &mut sink, &settings);
-    if stop.happened() || stop.wanted() || (result.is_err() && sink.decoded_rows == 0) {
+    if stop.happened() || stop.wanted() || (result.is_err() && sink.rows == 0) {
         return None;
     }
     if packed || result.is_err() || rows == 0 {
-        sink.output.truncate(sink.decoded_rows as usize * stride);
+        sink.out.truncate(sink.rows as usize * stride);
     }
     Some(FilterResult {
-        data: Cow::Owned(sink.output),
+        data: Cow::Owned(sink.out),
         image_data: Some(ImageData {
             alpha: None,
             color_space: Some(ImageColorSpace::Gray),
             bits_per_component: if packed { 1 } else { 8 },
             width: columns,
-            height: if rows == 0 { sink.decoded_rows } else { rows },
+            height: if rows == 0 { sink.rows } else { rows },
         }),
     })
 }

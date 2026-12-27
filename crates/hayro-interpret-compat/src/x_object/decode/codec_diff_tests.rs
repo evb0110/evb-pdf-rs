@@ -1,7 +1,7 @@
 use super::decode;
 use crate::Stop;
 use hayro_syntax::Pdf;
-use hayro_syntax::object::dict::keys::{FILTER, F, HEIGHT, SUBTYPE, WIDTH};
+use hayro_syntax::object::dict::keys::{F, FILTER, HEIGHT, SUBTYPE, WIDTH};
 use hayro_syntax::object::stream::{FilterResult, ImageColorSpace, ImageDecodeParams};
 use hayro_syntax::object::{Name, ObjectIdentifier, Stream};
 use std::sync::Arc;
@@ -200,10 +200,7 @@ fn build_palette_jp2(checkerboard_jp2: &[u8]) -> Vec<u8> {
     };
 
     // ihdr: 128x128, 1 component, 8-bit unsigned (bpc=7), compression=7, unkC=0, ipr=0.
-    let ihdr = box_wrap(
-        b"ihdr",
-        &[0, 0, 0, 128, 0, 0, 0, 128, 0, 1, 7, 7, 0, 0],
-    );
+    let ihdr = box_wrap(b"ihdr", &[0, 0, 0, 128, 0, 0, 0, 128, 0, 1, 7, 7, 0, 0]);
     // colr: Enumerated sRGB (16).
     let colr = box_wrap(b"colr", &[1, 0, 0, 0, 0, 0, 16]);
     // pclr: 256 entries, 3 components, 8-bit unsigned each.
@@ -282,7 +279,9 @@ fn diff_flate_all_bits_colors_predictors_mixed_png_and_short_rows() {
                             let payload = png_mixed_payload(row_len, 8, first_filter);
                             let comp = zlib_compress(&payload);
                             let ok = check_single_stream(
-                                &format!("flate-png-p{predictor}-b{bpc}-c{colors}-col{columns}-f{first_filter}"),
+                                &format!(
+                                    "flate-png-p{predictor}-b{bpc}-c{colors}-col{columns}-f{first_filter}"
+                                ),
                                 &dp,
                                 &comp,
                                 &[],
@@ -357,9 +356,18 @@ fn diff_flate_all_bits_colors_predictors_mixed_png_and_short_rows() {
         ("pred-16", "<< /Predictor 16 /Columns 8 >>"),
         ("bpc-0", "<< /Predictor 2 /BitsPerComponent 0 /Columns 8 >>"),
         ("bpc-3", "<< /Predictor 2 /BitsPerComponent 3 /Columns 8 >>"),
-        ("bpc-5", "<< /Predictor 12 /BitsPerComponent 5 /Columns 8 >>"),
-        ("bpc-12", "<< /Predictor 12 /BitsPerComponent 12 /Columns 8 >>"),
-        ("bpc-32", "<< /Predictor 2 /BitsPerComponent 32 /Columns 8 >>"),
+        (
+            "bpc-5",
+            "<< /Predictor 12 /BitsPerComponent 5 /Columns 8 >>",
+        ),
+        (
+            "bpc-12",
+            "<< /Predictor 12 /BitsPerComponent 12 /Columns 8 >>",
+        ),
+        (
+            "bpc-32",
+            "<< /Predictor 2 /BitsPerComponent 32 /Columns 8 >>",
+        ),
         ("col-0", "<< /Predictor 2 /Columns 0 >>"),
         ("colors-0", "<< /Predictor 12 /Colors 0 /Columns 8 >>"),
     ] {
@@ -374,7 +382,10 @@ fn diff_flate_all_bits_colors_predictors_mixed_png_and_short_rows() {
         checked += 1;
     }
 
-    assert!(checked >= 1500, "expected >= 1500 Flate structured cases, ran {checked}");
+    assert!(
+        checked >= 1500,
+        "expected >= 1500 Flate structured cases, ran {checked}"
+    );
 }
 
 #[test]
@@ -422,7 +433,13 @@ fn diff_flate_headers_checksums_truncation_and_decode_parms() {
         ("backref-before-start", backref_before_start),
         ("garbage-only", &[0xFF, 0xFE, 0xAA, 0x55, 0x01, 0x02][..]),
     ] {
-        check_single_stream(&format!("hdr-plain-{label}"), "/Filter /FlateDecode", bytes, &[], &params);
+        check_single_stream(
+            &format!("hdr-plain-{label}"),
+            "/Filter /FlateDecode",
+            bytes,
+            &[],
+            &params,
+        );
         check_single_stream(&format!("hdr-png-{label}"), dp, bytes, &[], &params);
     }
 
@@ -466,20 +483,56 @@ fn diff_flate_headers_checksums_truncation_and_decode_parms() {
         ("empty-dp", "/Filter /FlateDecode /DecodeParms << >>"),
         ("indirect-dp", "/Filter /FlateDecode /DecodeParms 4 0 R"),
         ("dangling-dp", "/Filter /FlateDecode /DecodeParms 99 0 R"),
-        ("array-dp-on-name", "/Filter /FlateDecode /DecodeParms [4 0 R]"),
+        (
+            "array-dp-on-name",
+            "/Filter /FlateDecode /DecodeParms [4 0 R]",
+        ),
         ("abbrev-f-dp-indirect", "/F /Fl /DP 4 0 R"),
-        ("dp-beats-decodeparms", "/Filter /FlateDecode /DP 6 0 R /DecodeParms 4 0 R"),
-        ("arr-filter-bare-dict-dp", "/Filter [/FlateDecode] /DecodeParms << /Predictor 15 /Colors 3 /Columns 8 >>"),
-        ("arr-filter-indirect-dict-in-arr", "/Filter [/FlateDecode] /DecodeParms [4 0 R]"),
-        ("arr-filter-indirect-arr-dp", "/Filter [/FlateDecode] /DecodeParms 5 0 R"),
-        ("arr-filter-null-dp", "/Filter [/FlateDecode] /DecodeParms [null]"),
-        ("arr-filter-empty-dp", "/Filter [/FlateDecode] /DecodeParms []"),
-        ("arr-filter-dangling-entry", "/Filter [/FlateDecode] /DecodeParms [99 0 R]"),
-        ("arr-filter-with-unknown", "/Filter [/BogusFilter /FlateDecode] /DecodeParms [null 4 0 R]"),
-        ("bogus-f-name-with-filter-arr", "/F /BogusFilter /Filter [/FlateDecode] /DecodeParms [4 0 R]"),
+        (
+            "dp-beats-decodeparms",
+            "/Filter /FlateDecode /DP 6 0 R /DecodeParms 4 0 R",
+        ),
+        (
+            "arr-filter-bare-dict-dp",
+            "/Filter [/FlateDecode] /DecodeParms << /Predictor 15 /Colors 3 /Columns 8 >>",
+        ),
+        (
+            "arr-filter-indirect-dict-in-arr",
+            "/Filter [/FlateDecode] /DecodeParms [4 0 R]",
+        ),
+        (
+            "arr-filter-indirect-arr-dp",
+            "/Filter [/FlateDecode] /DecodeParms 5 0 R",
+        ),
+        (
+            "arr-filter-null-dp",
+            "/Filter [/FlateDecode] /DecodeParms [null]",
+        ),
+        (
+            "arr-filter-empty-dp",
+            "/Filter [/FlateDecode] /DecodeParms []",
+        ),
+        (
+            "arr-filter-dangling-entry",
+            "/Filter [/FlateDecode] /DecodeParms [99 0 R]",
+        ),
+        (
+            "arr-filter-with-unknown",
+            "/Filter [/BogusFilter /FlateDecode] /DecodeParms [null 4 0 R]",
+        ),
+        (
+            "bogus-f-name-with-filter-arr",
+            "/F /BogusFilter /Filter [/FlateDecode] /DecodeParms [4 0 R]",
+        ),
         ("ext-f-string", "/F (external.bin) /Filter /FlateDecode"),
-        ("ext-f-dict", "/F << /F (external.bin) >> /Filter /FlateDecode"),
-        ("multi-asciihex-flate", "/Filter [/ASCIIHexDecode /FlateDecode]"),
+        (
+            "ext-f-dict",
+            "/F << /F (external.bin) >> /Filter /FlateDecode",
+        ),
+        (
+            "multi-asciihex-flate",
+            "/Filter [/ASCIIHexDecode /FlateDecode]",
+        ),
         ("runlength-only", "/Filter /RunLengthDecode"),
     ];
     for (tag, dict_str) in dict_cases {
@@ -517,15 +570,51 @@ fn diff_wrapped_flate_dct_decode() {
         // Direct /DCTDecode and wrapped [/FlateDecode /DCTDecode] with varied DecodeParms + indirect refs.
         for (tag, dict_str, body) in [
             ("direct", "/Filter /DCTDecode", jpg),
-            ("direct-ct0", "/Filter /DCTDecode /DecodeParms << /ColorTransform 0 >>", jpg),
-            ("direct-ct1-ref", "/Filter /DCTDecode /DecodeParms 6 0 R", jpg),
-            ("wrapped-plain", "/Filter [/FlateDecode /DCTDecode]", flate_jpg.as_slice()),
-            ("wrapped-nulls", "/Filter [/FlateDecode /DCTDecode] /DecodeParms [null null]", flate_jpg.as_slice()),
-            ("wrapped-ct0-ref", "/Filter [/FlateDecode /DCTDecode] /DecodeParms [null 5 0 R]", flate_jpg.as_slice()),
-            ("wrapped-ct1-ref", "/Filter [/FlateDecode /DCTDecode] /DecodeParms [null 6 0 R]", flate_jpg.as_slice()),
-            ("wrapped-bare-dp", "/Filter [/FlateDecode /DCTDecode] /DecodeParms << /ColorTransform 0 >>", flate_jpg.as_slice()),
-            ("wrapped-abbrev", "/F [/Fl /DCT] /DP [null 5 0 R]", flate_jpg.as_slice()),
-            ("wrapped-damaged-flate", "/Filter [/FlateDecode /DCTDecode]", &flate_jpg[..flate_jpg.len() / 2]),
+            (
+                "direct-ct0",
+                "/Filter /DCTDecode /DecodeParms << /ColorTransform 0 >>",
+                jpg,
+            ),
+            (
+                "direct-ct1-ref",
+                "/Filter /DCTDecode /DecodeParms 6 0 R",
+                jpg,
+            ),
+            (
+                "wrapped-plain",
+                "/Filter [/FlateDecode /DCTDecode]",
+                flate_jpg.as_slice(),
+            ),
+            (
+                "wrapped-nulls",
+                "/Filter [/FlateDecode /DCTDecode] /DecodeParms [null null]",
+                flate_jpg.as_slice(),
+            ),
+            (
+                "wrapped-ct0-ref",
+                "/Filter [/FlateDecode /DCTDecode] /DecodeParms [null 5 0 R]",
+                flate_jpg.as_slice(),
+            ),
+            (
+                "wrapped-ct1-ref",
+                "/Filter [/FlateDecode /DCTDecode] /DecodeParms [null 6 0 R]",
+                flate_jpg.as_slice(),
+            ),
+            (
+                "wrapped-bare-dp",
+                "/Filter [/FlateDecode /DCTDecode] /DecodeParms << /ColorTransform 0 >>",
+                flate_jpg.as_slice(),
+            ),
+            (
+                "wrapped-abbrev",
+                "/F [/Fl /DCT] /DP [null 5 0 R]",
+                flate_jpg.as_slice(),
+            ),
+            (
+                "wrapped-damaged-flate",
+                "/Filter [/FlateDecode /DCTDecode]",
+                &flate_jpg[..flate_jpg.len() / 2],
+            ),
         ] {
             let ok = check_single_stream(
                 &format!("dct-{name}-{tag}"),
@@ -627,16 +716,61 @@ fn diff_jbig2_with_and_without_globals() {
         assert!(ok_generic, "generic.jb2 must decode validly");
 
         for (tag, dict_str, body, must_succeed) in [
-            ("symbols-inline-globals", "/Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 4 0 R >>", symbols.as_slice(), true),
-            ("symbols-flate-globals", "/Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 5 0 R >>", symbols.as_slice(), true),
-            ("symbols-indirect-dp", "/Filter /JBIG2Decode /DecodeParms 6 0 R", symbols.as_slice(), true),
-            ("symbols-arr-indirect-dp", "/Filter [/JBIG2Decode] /DecodeParms [6 0 R]", symbols.as_slice(), true),
-            ("symbols-no-globals", "/Filter /JBIG2Decode", symbols.as_slice(), false),
-            ("symbols-empty-globals", "/Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 7 0 R >>", symbols.as_slice(), false),
-            ("symbols-damaged-globals", "/Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 8 0 R >>", symbols.as_slice(), false),
-            ("symbols-dangling-globals", "/Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 99 0 R >>", symbols.as_slice(), false),
+            (
+                "symbols-inline-globals",
+                "/Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 4 0 R >>",
+                symbols.as_slice(),
+                true,
+            ),
+            (
+                "symbols-flate-globals",
+                "/Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 5 0 R >>",
+                symbols.as_slice(),
+                true,
+            ),
+            (
+                "symbols-indirect-dp",
+                "/Filter /JBIG2Decode /DecodeParms 6 0 R",
+                symbols.as_slice(),
+                true,
+            ),
+            (
+                "symbols-arr-indirect-dp",
+                "/Filter [/JBIG2Decode] /DecodeParms [6 0 R]",
+                symbols.as_slice(),
+                true,
+            ),
+            (
+                "symbols-no-globals",
+                "/Filter /JBIG2Decode",
+                symbols.as_slice(),
+                false,
+            ),
+            (
+                "symbols-empty-globals",
+                "/Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 7 0 R >>",
+                symbols.as_slice(),
+                false,
+            ),
+            (
+                "symbols-damaged-globals",
+                "/Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 8 0 R >>",
+                symbols.as_slice(),
+                false,
+            ),
+            (
+                "symbols-dangling-globals",
+                "/Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 99 0 R >>",
+                symbols.as_slice(),
+                false,
+            ),
             ("generic-empty", "/Filter /JBIG2Decode", &[][..], false),
-            ("generic-trunc-half", "/Filter /JBIG2Decode", &generic[..generic.len() / 2], false),
+            (
+                "generic-trunc-half",
+                "/Filter /JBIG2Decode",
+                &generic[..generic.len() / 2],
+                false,
+            ),
         ] {
             let ok = check_single_stream(
                 &format!("jbig2-{tag}-idx{is_indexed}"),
@@ -679,7 +813,9 @@ fn diff_ccitt_all_modes_and_flags() {
                                 ..Default::default()
                             };
                             let ok = check_single_stream(
-                                &format!("ccitt-{name}-b{black_is_1}-a{byte_align}-eol{eol}-eob{eob}-idx{is_indexed}"),
+                                &format!(
+                                    "ccitt-{name}-b{black_is_1}-a{byte_align}-eol{eol}-eob{eob}-idx{is_indexed}"
+                                ),
                                 &dict,
                                 bytes,
                                 &[],
@@ -699,17 +835,45 @@ fn diff_ccitt_all_modes_and_flags() {
     let extra_objs = vec![b"<< /K -1 /Columns 256 /Rows 256 /BlackIs1 true >>".to_vec()];
     for &is_indexed in &[false, true] {
         for &(tag, k, cols, dict_rows, param_h, bytes) in &[
-            ("rows0-h0", -1_i32, Some(256_u32), Some(0_u32), 0_u32, g4.as_slice()),
+            (
+                "rows0-h0",
+                -1_i32,
+                Some(256_u32),
+                Some(0_u32),
+                0_u32,
+                g4.as_slice(),
+            ),
             ("rows0-h256", -1, Some(256), Some(0), 256, g4.as_slice()),
             ("rows-small", -1, Some(256), Some(10), 10, g4.as_slice()),
             ("rows-large-h0", -1, Some(256), Some(512), 0, g4.as_slice()),
-            ("rows-large-h512", -1, Some(256), Some(512), 512, g4.as_slice()),
+            (
+                "rows-large-h512",
+                -1,
+                Some(256),
+                Some(512),
+                512,
+                g4.as_slice(),
+            ),
             ("missing-cols", 0, None, Some(16), 16, g3_1d.as_slice()),
             ("odd-cols-7", 0, Some(7), Some(16), 16, g3_1d.as_slice()),
             ("odd-cols-255", -1, Some(255), Some(32), 32, g4.as_slice()),
             ("k-pos-2", 2, Some(256), Some(256), 256, g3_2d.as_slice()),
-            ("trunc-partial-rows", -1, Some(256), Some(256), 256, &g4[..g4.len() / 2]),
-            ("trunc-g3-partial", 0, Some(256), Some(256), 256, &g3_1d[..g3_1d.len() / 2]),
+            (
+                "trunc-partial-rows",
+                -1,
+                Some(256),
+                Some(256),
+                256,
+                &g4[..g4.len() / 2],
+            ),
+            (
+                "trunc-g3-partial",
+                0,
+                Some(256),
+                Some(256),
+                256,
+                &g3_1d[..g3_1d.len() / 2],
+            ),
             ("empty", -1, Some(256), Some(256), 256, &[][..]),
         ] {
             let mut dp = format!("/K {k}");
@@ -735,7 +899,11 @@ fn diff_ccitt_all_modes_and_flags() {
         }
 
         // Damaged line inside otherwise valid G4/G3 streams.
-        for (name, k, orig) in [("g4", -1, g4.as_slice()), ("g3-1d", 0, g3_1d.as_slice()), ("g3-2d", 4, g3_2d.as_slice())] {
+        for (name, k, orig) in [
+            ("g4", -1, g4.as_slice()),
+            ("g3-1d", 0, g3_1d.as_slice()),
+            ("g3-2d", 4, g3_2d.as_slice()),
+        ] {
             let mut dmg = orig.to_vec();
             let mid = dmg.len() / 2;
             dmg[mid] ^= 0xFF;
@@ -748,7 +916,9 @@ fn diff_ccitt_all_modes_and_flags() {
             };
             check_single_stream(
                 &format!("ccitt-damaged-line-{name}-idx{is_indexed}"),
-                &format!("/Filter /CCITTFaxDecode /DecodeParms << /K {k} /Columns 256 /Rows 256 >>"),
+                &format!(
+                    "/Filter /CCITTFaxDecode /DecodeParms << /K {k} /Columns 256 /Rows 256 >>"
+                ),
                 &dmg,
                 &[],
                 &params,
@@ -803,7 +973,10 @@ fn diff_jpx_palette_alpha_16bit_and_reduced_size() {
                 ..Default::default()
             })
             .expect("palette JP2 must decode validly");
-        assert_eq!(res.image_data.as_ref().unwrap().color_space, Some(ImageColorSpace::Rgb));
+        assert_eq!(
+            res.image_data.as_ref().unwrap().color_space,
+            Some(ImageColorSpace::Rgb)
+        );
     }
     {
         let objs = vec![make_stream_obj("/Filter /JPXDecode", &alpha_jp2)];
@@ -816,7 +989,10 @@ fn diff_jpx_palette_alpha_16bit_and_reduced_size() {
                 ..Default::default()
             })
             .expect("rgb-alpha JP2 must decode validly");
-        assert!(res.image_data.as_ref().unwrap().alpha.is_some(), "rgb-alpha JP2 must carry alpha");
+        assert!(
+            res.image_data.as_ref().unwrap().alpha.is_some(),
+            "rgb-alpha JP2 must carry alpha"
+        );
     }
     {
         let objs = vec![make_stream_obj("/Filter /JPXDecode", &gray16_jp2)];
@@ -843,7 +1019,13 @@ fn diff_jpx_palette_alpha_16bit_and_reduced_size() {
     ];
 
     for (name, bytes, w, h) in fixtures {
-        for &target in &[None, Some((64_u32, 64_u32)), Some((32, 32)), Some((16, 16)), Some((1, 1))] {
+        for &target in &[
+            None,
+            Some((64_u32, 64_u32)),
+            Some((32, 32)),
+            Some((16, 16)),
+            Some((1, 1)),
+        ] {
             for &is_indexed in &[false, true] {
                 for &num_components in &[None, Some(1_u8), Some(3_u8), Some(4_u8)] {
                     let params = ImageDecodeParams {
@@ -870,7 +1052,11 @@ fn diff_jpx_palette_alpha_16bit_and_reduced_size() {
             "/Filter /JPXDecode",
             &bytes[..bytes.len() / 3],
             &[],
-            &ImageDecodeParams { width: w, height: h, ..Default::default() },
+            &ImageDecodeParams {
+                width: w,
+                height: h,
+                ..Default::default()
+            },
         );
     }
     assert!(!check_single_stream(
@@ -930,7 +1116,11 @@ fn mutate_bytes(rng: &mut Rng, src: &[u8]) -> Vec<u8> {
             }
             5 => {
                 // Insert random bytes (prefix, middle, or suffix)
-                let pos = if out.is_empty() { 0 } else { rng.next_usize(out.len() + 1) };
+                let pos = if out.is_empty() {
+                    0
+                } else {
+                    rng.next_usize(out.len() + 1)
+                };
                 let count = 1 + rng.next_usize(6);
                 let extra: Vec<u8> = (0..count).map(|_| rng.next_u8()).collect();
                 out.splice(pos..pos, extra);
@@ -995,14 +1185,27 @@ fn diff_random_damage_fixed_seed_25000_cases() {
     let dct_seeds: Vec<(&str, Vec<u8>, Option<u8>)> = vec![
         ("/Filter /DCTDecode", base_jpg.to_vec(), Some(3)),
         ("/Filter /DCTDecode", prog_gray.to_vec(), Some(1)),
-        ("/Filter [/FlateDecode /DCTDecode]", zlib_compress(base_jpg), Some(3)),
-        ("/Filter [/FlateDecode /DCTDecode] /DecodeParms [null << /ColorTransform 0 >>]", zlib_compress(prog_jpg), Some(3)),
-        ("/Filter [/FlateDecode /DCTDecode]", zlib_compress(prog_gray), Some(1)),
+        (
+            "/Filter [/FlateDecode /DCTDecode]",
+            zlib_compress(base_jpg),
+            Some(3),
+        ),
+        (
+            "/Filter [/FlateDecode /DCTDecode] /DecodeParms [null << /ColorTransform 0 >>]",
+            zlib_compress(prog_jpg),
+            Some(3),
+        ),
+        (
+            "/Filter [/FlateDecode /DCTDecode]",
+            zlib_compress(prog_gray),
+            Some(1),
+        ),
     ];
 
     let generic_jb2 = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/generic.jb2");
     let symbols_jb2 = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/symbols.jb2");
-    let symbols_globals = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/symbols.globals");
+    let symbols_globals =
+        include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/symbols.globals");
 
     let g4 = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/g4.fax");
     let g3_1d = include_bytes!("../../../../pdf-tile/tests/fixtures/codecs/g3-1d.fax");
@@ -1035,7 +1238,11 @@ fn diff_random_damage_fixed_seed_25000_cases() {
     // Family 0: Flate + predictors (6,000 cases).
     for case in 0..6_000_usize {
         let (seed_dict, src) = &flate_seeds[rng.next_usize(flate_seeds.len())];
-        let body = if case % 40 == 0 { src.clone() } else { mutate_bytes(&mut rng, src) };
+        let body = if case % 40 == 0 {
+            src.clone()
+        } else {
+            mutate_bytes(&mut rng, src)
+        };
         let bad_dict;
         let dict = if case % 50 == 49 {
             bad_dict = "/Filter /FlateDecode /DecodeParms << /Predictor 99 /Columns 8 >>";
@@ -1050,14 +1257,22 @@ fn diff_random_damage_fixed_seed_25000_cases() {
             &[],
             &ImageDecodeParams::default(),
         );
-        if ok { ok_counts[0] += 1; } else { err_counts[0] += 1; }
+        if ok {
+            ok_counts[0] += 1;
+        } else {
+            err_counts[0] += 1;
+        }
         total += 1;
     }
 
     // Family 1: DCT + Flate-wrapped DCT (5,000 cases).
     for case in 0..5_000_usize {
         let (dict, src, nc) = &dct_seeds[rng.next_usize(dct_seeds.len())];
-        let body = if case % 40 == 0 { src.clone() } else { mutate_bytes(&mut rng, src) };
+        let body = if case % 40 == 0 {
+            src.clone()
+        } else {
+            mutate_bytes(&mut rng, src)
+        };
         let params = ImageDecodeParams {
             width: 256,
             height: 256,
@@ -1065,7 +1280,11 @@ fn diff_random_damage_fixed_seed_25000_cases() {
             ..Default::default()
         };
         let ok = check_single_stream(&format!("fuzz-dct-{case}"), dict, &body, &[], &params);
-        if ok { ok_counts[1] += 1; } else { err_counts[1] += 1; }
+        if ok {
+            ok_counts[1] += 1;
+        } else {
+            err_counts[1] += 1;
+        }
         total += 1;
     }
 
@@ -1112,14 +1331,22 @@ fn diff_random_damage_fixed_seed_25000_cases() {
                 &params,
             )
         };
-        if ok { ok_counts[2] += 1; } else { err_counts[2] += 1; }
+        if ok {
+            ok_counts[2] += 1;
+        } else {
+            err_counts[2] += 1;
+        }
         total += 1;
     }
 
     // Family 3: CCITT K<0, 0, >0 + flags + Rows (5,000 cases).
     for case in 0..5_000_usize {
         let (src, k) = ccitt_seeds[rng.next_usize(ccitt_seeds.len())];
-        let body = if case % 40 == 0 { src.to_vec() } else { mutate_bytes(&mut rng, src) };
+        let body = if case % 40 == 0 {
+            src.to_vec()
+        } else {
+            mutate_bytes(&mut rng, src)
+        };
         let black_is_1 = rng.next_bool();
         let byte_align = rng.next_usize(5) == 0;
         let is_indexed = rng.next_bool();
@@ -1135,14 +1362,22 @@ fn diff_random_damage_fixed_seed_25000_cases() {
             ..Default::default()
         };
         let ok = check_single_stream(&format!("fuzz-ccitt-{case}"), &dict, &body, &[], &params);
-        if ok { ok_counts[3] += 1; } else { err_counts[3] += 1; }
+        if ok {
+            ok_counts[3] += 1;
+        } else {
+            err_counts[3] += 1;
+        }
         total += 1;
     }
 
     // Family 4: JPEG 2000 (JP2, J2K, palette, alpha, 16-bit, reduced size) (4,500 cases).
     for case in 0..4_500_usize {
         let (src, w, h) = jpx_seeds[rng.next_usize(jpx_seeds.len())];
-        let body = if case % 30 == 0 { src.to_vec() } else { mutate_bytes(&mut rng, src) };
+        let body = if case % 30 == 0 {
+            src.to_vec()
+        } else {
+            mutate_bytes(&mut rng, src)
+        };
         let is_indexed = rng.next_bool();
         let target = match rng.next_usize(3) {
             0 => None,
@@ -1163,11 +1398,18 @@ fn diff_random_damage_fixed_seed_25000_cases() {
             &[],
             &params,
         );
-        if ok { ok_counts[4] += 1; } else { err_counts[4] += 1; }
+        if ok {
+            ok_counts[4] += 1;
+        } else {
+            err_counts[4] += 1;
+        }
         total += 1;
     }
 
-    assert_eq!(total, 25_000, "must run 25,000 fixed-seed random-damage cases");
+    assert_eq!(
+        total, 25_000,
+        "must run 25,000 fixed-seed random-damage cases"
+    );
     // Ensure every family exercised BOTH succeeding and failing paths (not trivially degenerate).
     for (idx, name) in ["flate", "dct", "jbig2", "ccitt", "jpx"].iter().enumerate() {
         assert!(
