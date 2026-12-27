@@ -8,6 +8,8 @@
 //! truncated, EOL-prefixed, or non-strict stream returns `None` so callers
 //! fall back to `hayro_ccitt::decode` bit-for-bit.
 
+use hayro_interpret::Stop;
+
 const MODE_INVALID: u8 = 0;
 const MODE_PASS: u8 = 1;
 const MODE_HORIZ: u8 = 2;
@@ -495,8 +497,14 @@ pub(crate) fn try_decode_group4_packed(
     rows: u32,
     rows_are_byte_aligned: bool,
     white_byte: u8,
+    stop: &Stop,
 ) -> Option<Vec<u8>> {
-    if columns == 0 || rows == 0 || columns > MAX_FAST_WIDTH || data.len() > (usize::MAX >> 4) {
+    if stop.wanted()
+        || columns == 0
+        || rows == 0
+        || columns > MAX_FAST_WIDTH
+        || data.len() > (usize::MAX >> 4)
+    {
         return None;
     }
     let width_usize = columns as usize;
@@ -533,6 +541,9 @@ pub(crate) fn try_decode_group4_packed(
     let mut ref_len = 0usize;
 
     for y in 0..rows as usize {
+        if (y & 31) == 0 && stop.wanted() {
+            return None;
+        }
         let reference: &[i32] = &ref_vec;
         let current: &mut [i32] = &mut cur_vec;
         let mut cur_len = 0usize;
@@ -747,5 +758,8 @@ pub(crate) fn try_decode_group4_packed(
         std::mem::swap(&mut ref_vec, &mut cur_vec);
     }
 
+    if stop.wanted() {
+        return None;
+    }
     Some(output)
 }

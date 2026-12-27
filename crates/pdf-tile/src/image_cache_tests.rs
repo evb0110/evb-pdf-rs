@@ -2054,3 +2054,110 @@ fn jpx_and_wrapped_jpeg_stop_mid_decode_and_recover() {
         true,
     );
 }
+
+#[test]
+fn jbig2_and_layered_jpx_scan_stop_mid_decode_without_fallback() {
+    let generic_jb2 = include_bytes!("../tests/fixtures/codecs/generic.jb2");
+    let symbols_jb2 = include_bytes!("../tests/fixtures/codecs/symbols.jb2");
+    let symbols_globals = include_bytes!("../tests/fixtures/codecs/symbols.globals");
+    let bg_jp2 = include_bytes!("../tests/fixtures/codecs/one.jp2");
+
+    // 1. Packed JBIG2 generic-region fast path (raster & stencil): stops mid-decode
+    //    without falling back to hayro_jbig2.
+    let generic_raster_pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+            generic_jb2,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    let (generic_polls, _) = gated_stop_case(
+        "jbig2-fast-raster",
+        &generic_raster_pdf,
+        TileBackground::OpaqueWhite,
+        12,
+        &[6, 10],
+        true,
+    );
+    gated_stop_case(
+        "jbig2-fast-raster-late",
+        &generic_raster_pdf,
+        TileBackground::OpaqueWhite,
+        12,
+        &[generic_polls - 3, generic_polls - 1],
+        false,
+    );
+
+    // 2. Ordinary hayro_jbig2 with /JBIG2Globals (both packed fast-cache path and
+    //    indexed colour space routed through hayro-interpret codec.rs).
+    let symbols_pdf = page_pdf(
+        vec![
+            stream("", symbols_globals),
+            stream(
+                "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 1 0 R >>",
+                symbols_jb2,
+            ),
+        ],
+        (128.0, 128.0),
+        "/XObject << /Im 2 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    gated_stop_case(
+        "jbig2-symbols-packed",
+        &symbols_pdf,
+        TileBackground::OpaqueWhite,
+        6,
+        &[4, 5],
+        true,
+    );
+
+    let indexed_jbig2_pdf = page_pdf(
+        vec![
+            stream("", symbols_globals),
+            stream(
+                "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace [/Indexed /DeviceRGB 1 <112233eeddcc>] /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 1 0 R >>",
+                symbols_jb2,
+            ),
+        ],
+        (128.0, 128.0),
+        "/XObject << /Im 2 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    gated_stop_case(
+        "jbig2-indexed-codec",
+        &indexed_jbig2_pdf,
+        TileBackground::OpaqueWhite,
+        6,
+        &[4, 5],
+        true,
+    );
+
+    // 3. Layered MRC scan: JPEG 2000 background + JBIG2 stencil mask foreground.
+    //    Stops cleanly during background JPX decode AND during foreground JBIG2 mask decode.
+    let layered_pdf = page_pdf(
+        vec![
+            stream(
+                "/Type /XObject /Subtype /Image /Width 128 /Height 128 /Filter /JPXDecode",
+                bg_jp2,
+            ),
+            stream(
+                "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ImageMask true /Filter /JBIG2Decode",
+                generic_jb2,
+            ),
+        ],
+        (128.0, 128.0),
+        "/XObject << /Bg 1 0 R /Fg 2 0 R >>",
+        "q 128 0 0 128 0 0 cm /Bg Do Q q 0.1 0.1 0.1 rg 128 0 0 128 0 0 cm /Fg Do Q",
+    );
+    let (layered_polls, _) = gated_stop_case(
+        "layered-jpx-jbig2",
+        &layered_pdf,
+        TileBackground::OpaqueWhite,
+        18,
+        &[4, 12, 16],
+        false,
+    );
+    assert!(layered_polls >= 18);
+}

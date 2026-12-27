@@ -1770,28 +1770,51 @@ pub(super) fn decode_stencil_for_cache(
     s: &hayro_interpret::StencilImage<'_, '_>,
     target: (u32, u32),
 ) -> Option<DecodedStencil> {
-    if global.bands.budget.stop.wanted() {
+    let stop = &global.bands.budget.stop;
+    if stop.wanted() {
         return None;
     }
-    let mut decoded = if global.image_cache.borrow().is_enabled() {
-        try_decode_ccitt_stencil_packed(s.stream(), s.width(), s.height(), s.interpolate())
+    let mut decoded = None;
+    if global.image_cache.borrow().is_enabled() {
+        let packed = try_decode_ccitt_stencil_packed(s.stream(), s.width(), s.height(), s.interpolate())
             .or_else(|| {
-                try_decode_jbig2_stencil_packed(s.stream(), s.width(), s.height(), s.interpolate())
+                (!stop.wanted()).then(|| {
+                    try_decode_jbig2_stencil_packed(
+                        s.stream(),
+                        s.width(),
+                        s.height(),
+                        s.interpolate(),
+                        stop,
+                    )
+                })
+                .flatten()
             })
             .or_else(|| {
-                try_decode_flate_stencil_packed(s.stream(), s.width(), s.height(), s.interpolate())
-            })
-            .map(DecodedStencil::Packed)
-    } else {
-        None
-    };
+                (!stop.wanted()).then(|| {
+                    try_decode_flate_stencil_packed(
+                        s.stream(),
+                        s.width(),
+                        s.height(),
+                        s.interpolate(),
+                    )
+                })
+                .flatten()
+            });
+        if stop.wanted() {
+            return None;
+        }
+        decoded = packed.map(DecodedStencil::Packed);
+    }
     if decoded.is_none() {
+        if stop.wanted() {
+            return None;
+        }
         s.with_stencil(
             |luma, _| decoded = Some(DecodedStencil::Luma(luma)),
             Some(target),
         );
     }
-    if global.bands.budget.stop.wanted() {
+    if stop.wanted() {
         return None;
     }
     decoded
@@ -1803,32 +1826,59 @@ pub(super) fn decode_raster_for_cache(
     r: &hayro_interpret::RasterImage<'_>,
     target: (u32, u32),
 ) -> Option<DecodedRaster> {
-    if global.bands.budget.stop.wanted() {
+    let stop = &global.bands.budget.stop;
+    if stop.wanted() {
         return None;
     }
-    let mut decoded = if global.image_cache.borrow().is_enabled() {
-        try_decode_ccitt_raster_packed(r.stream(), r.width(), r.height(), r.interpolate())
+    let mut decoded = None;
+    if global.image_cache.borrow().is_enabled() {
+        let fast = try_decode_ccitt_raster_packed(r.stream(), r.width(), r.height(), r.interpolate())
             .or_else(|| {
-                try_decode_jbig2_raster_packed(r.stream(), r.width(), r.height(), r.interpolate())
+                (!stop.wanted()).then(|| {
+                    try_decode_jbig2_raster_packed(
+                        r.stream(),
+                        r.width(),
+                        r.height(),
+                        r.interpolate(),
+                        stop,
+                    )
+                })
+                .flatten()
             })
             .or_else(|| {
-                try_decode_flate_raster_packed(r.stream(), r.width(), r.height(), r.interpolate())
+                (!stop.wanted()).then(|| {
+                    try_decode_flate_raster_packed(
+                        r.stream(),
+                        r.width(),
+                        r.height(),
+                        r.interpolate(),
+                    )
+                })
+                .flatten()
             })
             .map(DecodedRaster::PackedGray)
             .or_else(|| {
-                try_decode_flate_u8_raster(r.stream(), r.width(), r.height(), r.interpolate())
-                    .map(|image| DecodedRaster::Standard { image, alpha: None })
-            })
-    } else {
-        None
-    };
+                (!stop.wanted()).then(|| {
+                    try_decode_flate_u8_raster(r.stream(), r.width(), r.height(), r.interpolate())
+                        .map(|image| DecodedRaster::Standard { image, alpha: None })
+                })
+                .flatten()
+            });
+        if stop.wanted() {
+            return None;
+        }
+        decoded = fast;
+    }
     if decoded.is_none() {
+        if stop.wanted() {
+            return None;
+        }
         r.with_rgba(
             |image, alpha| decoded = Some(DecodedRaster::Standard { image, alpha }),
             Some(target),
         );
     }
-    if global.bands.budget.stop.wanted() {
+    if stop.wanted() {
         return None;
     }
     decoded

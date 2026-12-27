@@ -35,7 +35,10 @@ pub(super) fn decode<'a>(
     let Some((&last_filter, outer_filters)) = filters.split_last() else {
         return stream.decoded_image(params).ok();
     };
-    if !matches!(last_filter, Filter::DctDecode | Filter::JpxDecode) {
+    if !matches!(
+        last_filter,
+        Filter::DctDecode | Filter::JpxDecode | Filter::Jbig2Decode
+    ) {
         return stream.decoded_image(params).ok();
     }
     let Some(param_dicts) = filter_param_dicts(stream.dict(), filters.len()) else {
@@ -66,6 +69,7 @@ pub(super) fn decode<'a>(
     match last_filter {
         Filter::DctDecode => jpeg(&stage_data, last_params, params, stop),
         Filter::JpxDecode => jpx(&stage_data, params, stop),
+        Filter::Jbig2Decode => jbig2(&stage_data, last_params, params, stop),
         _ => unreachable!(),
     }
 }
@@ -180,7 +184,7 @@ fn inflate_chunked(mut data: &[u8], zero_window: bool, stop: &Stop) -> Result<Ve
         inflate.set_dictionary(&ZEROS).ok();
     }
     let mut out = Vec::new();
-    let mut written = 0usize;
+    let mut written = 0_usize;
     let initial = data.len().clamp(512, ZLIB_WINDOW_SIZE);
 
     loop {
@@ -268,7 +272,7 @@ fn unfilter_predictor(mut data: Vec<u8>, params: &Dict<'_>, stop: &Stop) -> Opti
 
     match predictor {
         2 => {
-            let mut processed = 0usize;
+            let mut processed = 0_usize;
             for row in data.chunks_mut(row_len) {
                 if processed >= PART_PIXELS {
                     processed = 0;
@@ -305,9 +309,9 @@ fn unfilter_predictor(mut data: Vec<u8>, params: &Dict<'_>, stop: &Stop) -> Opti
         }
         10..=15 => {
             let bpp = bits_per_pixel.div_ceil(8);
-            let mut src = 0usize;
-            let mut dst = 0usize;
-            let mut processed = 0usize;
+            let mut src = 0_usize;
+            let mut dst = 0_usize;
+            let mut processed = 0_usize;
             while src < data.len() {
                 if processed >= PART_PIXELS {
                     processed = 0;
@@ -436,7 +440,7 @@ fn decode_ascii_hex(data: &[u8], stop: &Stop) -> Option<Vec<u8>> {
 fn decode_ascii85(data: &[u8], stop: &Stop) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity((data.len() * 4) / 5);
     let mut tuple = [0_u8; 5];
-    let mut count = 0usize;
+    let mut count = 0_usize;
     let mut saw_tilde = false;
 
     'outer: for chunk in data.chunks(INFLATE_PART) {
@@ -495,8 +499,8 @@ fn decode_ascii85(data: &[u8], stop: &Stop) -> Option<Vec<u8>> {
 
 fn decode_run_length(data: &[u8], stop: &Stop) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    let mut i = 0usize;
-    let mut emitted_since_poll = 0usize;
+    let mut i = 0_usize;
+    let mut emitted_since_poll = 0_usize;
     while i < data.len() {
         if emitted_since_poll >= INFLATE_PART {
             emitted_since_poll = 0;
@@ -746,7 +750,7 @@ fn scale_jpx(
     let mut input = vec![0; input_len];
     let mut writer = BitWriter::new(&mut input, bit_per_component)?;
     let components_per_row = usize::from(num_components).checked_mul(width as usize)?;
-    let mut processed = 0usize;
+    let mut processed = 0_usize;
 
     for bytes in data.chunks_exact(components_per_row) {
         if processed >= PART_PIXELS {
@@ -777,6 +781,116 @@ fn components(space: ImageColorSpace) -> u8 {
         ImageColorSpace::Cmyk => 4,
         ImageColorSpace::Unknown(num) => num,
     }
+}
+
+fn decode_stream_bytes<'a>(stream: &Stream<'a>, stop: &Stop) -> Option<Cow<'a, [u8]>> {
+    if stop.wanted() {
+        return None;
+    }
+    let filters = stream.filters();
+    if filters.is_empty() {
+        return Some(stream.raw_data());
+    }
+    let Some(param_dicts) = filter_param_dicts(stream.dict(), filters.len()) else {
+        return stream.decoded_data().ok();
+    };
+    let raw = stream.raw_data();
+    match apply_outer_filters(&raw, &filters, &param_dicts, stop) {
+        OuterResult::Decoded(buf) => Some(Cow::Owned(buf.into_owned())),
+        OuterResult::Stopped | OuterResult::Failed => None,
+        OuterResult::Unsupported => {
+            if stop.wanted() {
+                return None;
+            }
+            stream.decoded_data().ok()
+        }
+    }
+}
+
+fn jbig2(
+    data: &[u8],
+    params: &Dict<'_>,
+    image_params: &ImageDecodeParams,
+    stop: &Stop,
+) -> Option<FilterResult<'static>> {
+    if stop.wanted() {
+        return None;
+    }
+    let globals = match params.get::<Stream<'_>>(JBIG2_GLOBALS) {
+        Some(stream) => {
+            let decoded = decode_stream_bytes(&stream, stop);
+            if stop.happened() || stop.wanted() {
+                return None;
+            }
+            decoded
+        }
+        None => None,
+    };
+
+    let mut settings = hayro_jbig2::DecodeSettings::default();
+    if stop.is_possible() {
+        let cancel = stop.clone();
+        settings.cancel = Some(hayro_jbig2::CancelHandle::new(move || cancel.wanted()));
+    }
+    let globals = globals
+        .as_deref()
+        .map(|g| hayro_jbig2::Globals::new(g, &settings))
+        .transpose()
+        .ok()?;
+    if stop.wanted() {
+        return None;
+    }
+    let page = hayro_jbig2::Page::new_embedded(data, globals.as_ref(), &settings).ok()?;
+    if stop.wanted() {
+        return None;
+    }
+    let bitmap = page.decode().ok()?;
+    if stop.wanted() {
+        return None;
+    }
+
+    // Expand to 8 bpc unless indexed, for easier RGBA8 conversion.
+    // JBIG2 uses 1 for black, PDF uses 0.
+    let (decoded, bpc) = if image_params.is_indexed {
+        let width = bitmap.width() as usize;
+        let row_bytes = width.div_ceil(8);
+        let mut packed = Vec::with_capacity(row_bytes * bitmap.height() as usize);
+        let padding_mask = !0_u8 << ((8 - width % 8) % 8);
+
+        for (row_idx, row) in bitmap.rows().enumerate() {
+            if (row_idx & 63) == 0 && stop.wanted() {
+                return None;
+            }
+            let bytes = row.iter().flat_map(|word| word.to_be_bytes());
+            packed.extend(bytes.take(row_bytes).map(|byte| !byte));
+
+            if let Some(last) = packed.last_mut() {
+                *last &= padding_mask;
+            }
+        }
+        if stop.wanted() {
+            return None;
+        }
+
+        (packed, 1)
+    } else {
+        let out = bitmap.data_u8().ok()?;
+        if stop.wanted() {
+            return None;
+        }
+        (out, 8)
+    };
+
+    Some(FilterResult {
+        data: Cow::Owned(decoded),
+        image_data: Some(ImageData {
+            alpha: None,
+            color_space: Some(ImageColorSpace::Gray),
+            bits_per_component: bpc,
+            width: bitmap.width(),
+            height: bitmap.height(),
+        }),
+    })
 }
 
 fn maybe_patch_jpeg_dimensions<'a>(

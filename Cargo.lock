@@ -468,6 +468,7 @@ dependencies = [
  "bitflags",
  "hayro-cmap",
  "hayro-font",
+ "hayro-jbig2",
  "hayro-jpeg2000",
  "hayro-postscript",
  "hayro-syntax",
