@@ -1292,7 +1292,7 @@ impl<'a> AdmissionLexer<'a> {
 
 /// If `bytes` begins with optional whitespace and a token-delimited
 /// `endstream`, returns the offset immediately after `endstream`.
-pub(crate) fn stream_end_at(bytes: &[u8]) -> Option<usize> {
+fn stream_end_at(bytes: &[u8]) -> Option<usize> {
     let i = bytes
         .iter()
         .take_while(|byte| is_pdf_whitespace(**byte))
