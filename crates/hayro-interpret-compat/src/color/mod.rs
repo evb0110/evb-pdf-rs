@@ -181,32 +181,32 @@ impl ColorSpaceType {
                     let num_components = dict.get::<usize>(N)?;
 
                     return cache.get_or_insert_with(icc_stream.cache_key(), || {
-                        if let Some(decoded) = icc_stream.decoded_data().ok().as_ref() {
-                            ICCProfile::new(decoded, num_components)
-                                .map(|icc| {
-                                    // TODO: For SVG and PNG we can assume that the output color space is
-                                    // sRGB. If we ever implement PDF-to-PDF, we probably want to
-                                    // let the user pass the native color type and don't make this optimization
-                                    // if it's not sRGB.
-                                    if icc.is_srgb() {
-                                        Self::DeviceRgb(DeviceRgb)
-                                    } else {
-                                        Self::ICCBased(icc)
-                                    }
-                                })
-                                .or_else(|| {
-                                    dict.get::<Object<'_>>(ALTERNATE)
-                                        .and_then(|o| Self::new(o, cache, depth + 1))
-                                })
-                                .or_else(|| match dict.get::<u8>(N) {
-                                    Some(1) => Some(Self::DeviceGray(DeviceGray)),
-                                    Some(3) => Some(Self::DeviceRgb(DeviceRgb)),
-                                    Some(4) => Some(Self::DeviceCmyk(DeviceCmyk)),
-                                    _ => None,
-                                })
-                        } else {
-                            None
-                        }
+                        // A profile that does not unpack is as good as a broken one.
+                        icc_stream
+                            .decoded_data()
+                            .ok()
+                            .and_then(|decoded| ICCProfile::new(&decoded, num_components))
+                            .map(|icc| {
+                                // TODO: For SVG and PNG we can assume that the output color space is
+                                // sRGB. If we ever implement PDF-to-PDF, we probably want to
+                                // let the user pass the native color type and don't make this optimization
+                                // if it's not sRGB.
+                                if icc.is_srgb() {
+                                    Self::DeviceRgb(DeviceRgb)
+                                } else {
+                                    Self::ICCBased(icc)
+                                }
+                            })
+                            .or_else(|| {
+                                dict.get::<Object<'_>>(ALTERNATE)
+                                    .and_then(|o| Self::new(o, cache, depth + 1))
+                            })
+                            .or_else(|| match dict.get::<u8>(N) {
+                                Some(1) => Some(Self::DeviceGray(DeviceGray)),
+                                Some(3) => Some(Self::DeviceRgb(DeviceRgb)),
+                                Some(4) => Some(Self::DeviceCmyk(DeviceCmyk)),
+                                _ => None,
+                            })
                     });
                 }
                 CALCMYK => return Some(Self::DeviceCmyk(DeviceCmyk)),

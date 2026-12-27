@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
-use hayro_interpret::{Image, InterpreterWarning, WarningSinkFn};
+use hayro_interpret::{Image, InterpreterWarning, Stop, WarningSinkFn};
 use zlib_rs::{Inflate, InflateFlush, Status};
 
 use crate::codec_cut::{is_cut, planes};
@@ -43,20 +43,25 @@ pub struct ImageBudget {
     pub(crate) cache_bytes: Option<usize>,
     pub(crate) content_bytes: usize,
     job: bool,
-    cancelled: Option<Rc<dyn Fn() -> bool>>,
+    /// Whether a picture of the job may lack detail.
+    #[cfg(not(target_family = "wasm"))]
+    less_detail: Arc<AtomicBool>,
+    pub(crate) stop: Stop,
     file: Option<Rc<FileImage>>,
 }
 
 impl ImageBudget {
     /// Maximum aggregate sample bytes to validate on open or process in one tile.
-    pub fn new(max_bytes: usize, cancelled: impl Fn() -> bool + 'static) -> Self {
+    pub fn new(max_bytes: usize, cancelled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self {
             max_bytes,
             scan_bytes: 0,
             cache_bytes: None,
             content_bytes: 0,
             job: false,
-            cancelled: Some(Rc::new(cancelled)),
+            #[cfg(not(target_family = "wasm"))]
+            less_detail: Arc::default(),
+            stop: Stop::new(cancelled),
             file: None,
         }
     }
@@ -116,6 +121,17 @@ impl ImageBudget {
         !cfg!(target_family = "wasm") && self.job
     }
 
+    /// Marks a picture of the job that may lack detail.
+    pub(crate) fn note_less_detail(&self) {
+        #[cfg(not(target_family = "wasm"))]
+        self.less_detail.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn has_less_detail(&self) -> bool {
+        self.less_detail.load(Ordering::Relaxed)
+    }
+
     /// Waits for a job's turn to have a page beyond the default limits open.
     pub(crate) fn large_page_turn(&self) -> Option<MutexGuard<'static, ()>> {
         self.job
@@ -142,14 +158,15 @@ impl ImageBudget {
     }
 
     pub(crate) fn check(&self) -> Result<(), NativeError> {
-        if self.cancelled.as_ref().is_some_and(|cancel| cancel()) {
-            return Err(NativeError::new(
-                NativeErrorCode::Timeout,
-                "Image request cancelled",
-            ));
+        if self.stop.wanted() {
+            return Err(cancelled());
         }
         Ok(())
     }
+}
+
+pub(crate) fn cancelled() -> NativeError {
+    NativeError::new(NativeErrorCode::Timeout, "The request was cancelled")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,8 +422,13 @@ pub(crate) struct Bands {
     partial: RefCell<HashMap<ObjectIdentifier, bool>>,
     /// Whether the current tile drew one that does.
     drew_partial: Cell<bool>,
+    /// Whether the page's own instructions end early, so any tile can lack
+    /// something.
+    pub page_partial: bool,
     /// Whether the current tile lacks a picture that no codec could read.
     lost_picture: Arc<AtomicBool>,
+    /// Shared with the threads that draw strips of the same page.
+    pub lost_text: Arc<AtomicBool>,
     inflater: RefCell<Inflater>,
 }
 
@@ -416,22 +438,31 @@ impl Bands {
             remaining: Cell::new(budget.max_bytes),
             scan_remaining: Cell::new(budget.scan_bytes),
             pixmap_bytes: Cell::new(0),
+            inflater: RefCell::new(Inflater::new(budget.stop.clone())),
             budget,
             layouts: HashMap::new(),
             error: Cell::new(None),
             partial: RefCell::default(),
             drew_partial: Cell::new(false),
+            page_partial: false,
             lost_picture: Arc::default(),
-            inflater: RefCell::default(),
+            lost_text: Arc::default(),
         }
     }
 
     /// For another thread that draws strips of the same page.
-    pub fn with_partial(partial: HashMap<ObjectIdentifier, bool>, job: bool) -> Self {
+    pub fn with_partial(
+        partial: HashMap<ObjectIdentifier, bool>,
+        job: bool,
+        lost_text: Arc<AtomicBool>,
+        stop: Stop,
+    ) -> Self {
         Self {
+            lost_text,
             partial: RefCell::new(partial),
             ..Self::new(ImageBudget {
                 job,
+                stop,
                 ..ImageBudget::default()
             })
         }
@@ -478,20 +509,24 @@ impl Bands {
         }
     }
 
-    /// The interpreter leaves out a picture that it cannot decode, and only
-    /// tells it here.
+    /// The interpreter leaves out a picture that it cannot decode or text that
+    /// it has no font for, and only tells it here.
     pub fn warning_sink(&self) -> WarningSinkFn {
-        let lost = self.lost_picture.clone();
-        Arc::new(move |warning| {
-            if matches!(warning, InterpreterWarning::ImageDecodeFailure) {
-                lost.store(true, Ordering::Relaxed);
-            }
+        let picture = self.lost_picture.clone();
+        let text = self.lost_text.clone();
+        Arc::new(move |warning| match warning {
+            InterpreterWarning::ImageDecodeFailure => picture.store(true, Ordering::Relaxed),
+            InterpreterWarning::TextNotDrawn => text.store(true, Ordering::Relaxed),
+            _ => {}
         })
     }
 
-    /// Whether a partial picture was drawn, or one left out, since the last call.
+    /// Whether a partial picture was drawn, or one left out, since the last
+    /// call. A page that lost instructions is always partial.
     pub fn take_drew_partial(&self) -> bool {
-        self.lost_picture.swap(false, Ordering::Relaxed) | self.drew_partial.take()
+        self.lost_picture.swap(false, Ordering::Relaxed)
+            | self.drew_partial.take()
+            | self.page_partial
     }
 
     pub fn reuse(&mut self, budget: &ImageBudget) -> bool {
@@ -505,7 +540,8 @@ impl Bands {
             return false;
         }
         // The range belongs to the prepared page. Refresh only request state.
-        self.budget.cancelled.clone_from(&budget.cancelled);
+        self.budget.stop.clone_from(&budget.stop);
+        self.inflater = RefCell::new(Inflater::new(budget.stop.clone()));
         true
     }
 
@@ -569,7 +605,10 @@ impl Bands {
     }
 
     pub fn finish_tile(&self) -> Result<(), NativeError> {
-        self.error.take().map_or(Ok(()), Err)
+        let error = self.error.take();
+        // Whatever else went wrong may come from the work that was left out.
+        self.budget.check()?;
+        error.map_or(Ok(()), Err)
     }
 
     pub fn charge(&self, layout: Layout) -> Result<(), NativeError> {
@@ -613,7 +652,7 @@ impl Bands {
             )));
         }
         self.budget.check()?;
-        jpeg::decoder(&stream.raw_data(), layout)?;
+        jpeg::decoder(&jpeg::data(stream, layout), layout, &self.budget.stop)?;
         self.layouts.insert(id, layout);
         Ok(true)
     }

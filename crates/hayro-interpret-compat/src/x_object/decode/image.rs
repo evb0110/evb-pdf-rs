@@ -8,6 +8,9 @@ use hayro_syntax::object::Stream;
 use hayro_syntax::object::dict::keys::*;
 use smallvec::SmallVec;
 
+/// EVB: a multiple of what the converters handle at once.
+const PART_PIXELS: usize = 1 << 16;
+
 pub(crate) struct DecodedImage {
     pub(crate) image: ImageData,
     pub(crate) alpha: Option<LumaData>,
@@ -44,6 +47,9 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
 
     fn decode(mut self) -> Option<DecodedImage> {
         let mut image = self.decode_image()?;
+        if self.obj.stop.wanted() {
+            return None;
+        }
         let alpha = self.decode_alpha(&mut image);
 
         Some(DecodedImage { image, alpha })
@@ -155,14 +161,29 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
     }
 
     fn convert_to_rgb(&self, mut decoded: Vec<u8>) -> Option<RgbData> {
-        if self
-            .ctx
-            .color_space
-            .convert_in_place(&mut decoded)
-            .is_none()
-        {
+        let (space, stop) = (&self.ctx.color_space, &self.obj.stop);
+        // EVB: in parts, so that it can stop between them.
+        let part = PART_PIXELS * space.num_components() as usize;
+        let mut in_place = true;
+        for part in decoded.chunks_mut(part) {
+            if stop.wanted() {
+                return None;
+            }
+            // The first one tells.
+            in_place = space.convert_in_place(part).is_some();
+            if !in_place {
+                break;
+            }
+        }
+        if !in_place {
             let mut output = vec![0; self.ctx.width as usize * self.ctx.height as usize * 3];
-            self.ctx.color_space.convert(&decoded, &mut output)?;
+            let parts = decoded.chunks(part);
+            for (input, output) in parts.zip(output.chunks_mut(PART_PIXELS * 3)) {
+                if stop.wanted() {
+                    return None;
+                }
+                space.convert(input, output)?;
+            }
             decoded = output;
         }
 
@@ -215,7 +236,7 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             .get::<Stream<'_>>(SMASK)
             .or_else(|| dict.get::<Stream<'_>>(MASK))
         {
-            let obj = ImageXObject::new_mask(&s_mask, &self.obj.warning_sink, &self.obj.cache)?;
+            let obj = self.mask_object(&s_mask)?;
 
             decode_mask(&obj, self.target_dimension).map(|decoded| decoded.luma)
         } else if self.color_key_mask.is_some() {
@@ -225,6 +246,11 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         } else {
             None
         }
+    }
+
+    fn mask_object(&self, mask: &Stream<'b>) -> Option<ImageXObject<'b>> {
+        let obj = self.obj;
+        ImageXObject::new_mask(mask, &obj.warning_sink, &obj.cache, &obj.stop)
     }
 
     fn resolve_matte(&self) -> Option<(LumaData, [u8; 3])> {
@@ -239,7 +265,7 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         let mut matte_rgb = [0_u8; 3];
         self.ctx.color_space.convert_values(&matte, &mut matte_rgb);
 
-        let mask_obj = ImageXObject::new_mask(&s_mask, &self.obj.warning_sink, &self.obj.cache)?;
+        let mask_obj = self.mask_object(&s_mask)?;
         let alpha = decode_mask(&mask_obj, self.target_dimension)?.luma;
 
         Some((alpha, matte_rgb))

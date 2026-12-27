@@ -9,6 +9,7 @@ use super::{
     SinglePageSlice, TileBackground, MAX_CACHED_LINEAR_TRANSFORMS, MAX_TILE_PIXELS,
 };
 use hayro_interpret::hayro_syntax::object::ObjectIdentifier;
+use hayro_interpret::Stop;
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -257,25 +258,39 @@ impl SinglePageSlice {
         };
         let pdf = Arc::clone(self.pdf.borrow_owner());
         let drawing = self.drawing.clone();
-        let (partial, job) = (self.pdf)
-            .with_dependent(|_, cache| (cache.bands.partial(), cache.bands.budget.is_job()));
+        let (partial, job, lost_text, budget_stop) = self.pdf.with_dependent(|_, cache| {
+            let bands = &cache.bands;
+            (
+                bands.partial(),
+                bands.budget.is_job(),
+                bands.lost_text.clone(),
+                bands.budget.stop.clone(),
+            )
+        });
         let mut done = Vec::with_capacity(count);
         let cancelled = thread::scope(|scope| {
             let helpers: Vec<_> = (1..threads.min(count))
                 .filter_map(|_| {
                     let (pdf, drawing, draw) = (Arc::clone(&pdf), drawing.clone(), &draw);
-                    let partial = partial.clone();
+                    let (partial, lost_text) = (partial.clone(), lost_text.clone());
+                    let budget_stop = budget_stop.clone();
                     thread::Builder::new()
                         .spawn_scoped(scope, move || {
                             let mut done = Vec::new();
-                            let mut page = Self::strip_painter(pdf, drawing, partial, job);
+                            let mut page = Self::strip_painter(
+                                pdf,
+                                drawing,
+                                partial,
+                                job,
+                                lost_text,
+                                budget_stop,
+                            );
                             while draw(&mut page, &mut done) {}
                             done
                         })
                         .ok()
                 })
                 .collect();
-            // Only this thread can ask whether the request was cancelled.
             let cancelled = loop {
                 let check = self
                     .pdf
@@ -299,7 +314,8 @@ impl SinglePageSlice {
         }
         done.sort_unstable_by_key(|(strip, _)| *strip);
         let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
-        let mut partial = false;
+        // Only this page knows that it lost instructions.
+        let mut partial = self.pdf.with_dependent(|_, cache| cache.bands.page_partial);
         for (_, strip) in done {
             let (rows, cut) = strip.shown();
             pixels.extend_from_slice(&rows);
@@ -314,10 +330,15 @@ impl SinglePageSlice {
         drawing: Option<Arc<crate::drawing::Drawing>>,
         partial: HashMap<ObjectIdentifier, bool>,
         job: bool,
+        lost_text: Arc<AtomicBool>,
+        stop: Stop,
     ) -> Self {
         Self {
             pdf: CachedPdf::new(pdf, |_| {
-                RenderCache::new(false, crate::bands::Bands::with_partial(partial, job))
+                RenderCache::new(
+                    false,
+                    crate::bands::Bands::with_partial(partial, job, lost_text, stop),
+                )
             }),
             drawing,
             view: None,

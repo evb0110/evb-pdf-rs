@@ -2268,3 +2268,73 @@ fn paged_annotations_bound_even_an_empty_batch_by_raw_array_position() {
     assert!(last["nextIndex"].is_null());
     assert_eq!(query(4098), unsupported());
 }
+
+#[cfg(not(any(target_family = "wasm", target_os = "android")))]
+#[test]
+fn an_odd_annotation_costs_no_other_its_link_on_the_desktop() {
+    let link = |url: &str| -> Object {
+        dictionary! {
+            "Subtype" => "Link",
+            "Rect" => vec![0.into(), 50.into(), 100.into(), 70.into()],
+            "A" => dictionary! { "S" => "URI", "URI" => Object::string_literal(url) },
+        }
+        .into()
+    };
+    let odd: Vec<Object> = vec![
+        dictionary! { "Rect" => vec![0.into(), 0.into(), 9.into(), 9.into()] }.into(),
+        dictionary! { "Subtype" => "Link", "Rect" => vec![1.into()] }.into(),
+        7.into(),
+        Object::Reference((30, 0)),
+    ];
+    for odd in odd {
+        let bytes = build_single_page_pdf(
+            vec![odd, link("https://example.org/")],
+            vec![((30, 0), 5.into())],
+            None,
+        );
+        let mut session =
+            ViewerSourceSession::persistent(bytes.as_slice(), bytes.len() as u64).unwrap();
+        let mut read = || -> Value {
+            let query = br#"{"kind":"annotations","pageNumber":1,"intent":"display"}"#;
+            serde_json::from_slice(&session.read_viewer_data(query).unwrap()).unwrap()
+        };
+        // The web app has another reader to ask.
+        assert_eq!(read(), unsupported());
+        session.use_desktop_limits();
+        let query = br#"{"kind":"annotations","pageNumber":1,"intent":"display"}"#;
+        let data: Value =
+            serde_json::from_slice(&session.read_viewer_data(query).unwrap()).unwrap();
+        assert_eq!(data["annotations"].as_array().unwrap().len(), 1);
+        assert_eq!(data["annotations"][0]["url"], "https://example.org/");
+    }
+}
+
+#[test]
+fn addresses_without_a_scheme_or_in_cyrillic_are_links() {
+    use super::sanitize_safe_external_url as url;
+    for (raw, want) in [
+        ("www.example.org/a", "http://www.example.org/a"),
+        ("WWW.example.org:8080", "http://WWW.example.org:8080"),
+        ("http://пример.рф/", "http://пример.рф/"),
+        (
+            "http://%D0%BF%D1%80.%D1%80%D1%84/",
+            "http://%D0%BF%D1%80.%D1%80%D1%84/",
+        ),
+    ] {
+        assert_eq!(url(raw, None).as_deref(), Some(want));
+    }
+    for raw in [
+        "www.a b",
+        "www",
+        "example.org",
+        "http://a\\b/",
+        "javascript:x",
+    ] {
+        assert_eq!(url(raw, None), None, "{raw}");
+    }
+    // With a base the address is relative to it.
+    assert_eq!(
+        url("www.html", Some("https://example.org/a/")).as_deref(),
+        Some("https://example.org/a/www.html")
+    );
+}

@@ -7,7 +7,8 @@ pub(crate) struct CalRgb {
     white_point: [f32; 3],
     black_point: [f32; 3],
     matrix: [f32; 9],
-    gamma: [f32; 3],
+    /// The gamma power of each sample value.
+    linear: Box<[[f32; 256]; 3]>,
 }
 
 // Ported from pdf.js: <https://github.com/mozilla/pdf.js/blob/06f44916c8936b92f464d337fe3a0a6b2b78d5b4/src/core/colorspace.js#L846>
@@ -24,7 +25,12 @@ impl CalRgb {
             white_point,
             black_point,
             matrix,
-            gamma,
+            linear: Box::new(gamma.map(|gamma| {
+                core::array::from_fn(|value| match value {
+                    255 => 1.0,
+                    value => (value as f32 / 255.0).powf(gamma),
+                })
+            })),
         })
     }
 
@@ -135,19 +141,8 @@ impl CalRgb {
     }
 
     fn convert_pixel(&self, input: [u8; 3]) -> [u8; 3] {
-        let input = [
-            input[0] as f32 / 255.0,
-            input[1] as f32 / 255.0,
-            input[2] as f32 / 255.0,
-        ];
-
-        let [r, g, b] = input;
-        let [gr, gg, gb] = self.gamma;
-        let [agr, bgg, cgb] = [
-            if r == 1.0 { 1.0 } else { r.powf(gr) },
-            if g == 1.0 { 1.0 } else { g.powf(gg) },
-            if b == 1.0 { 1.0 } else { b.powf(gb) },
-        ];
+        let [agr, bgg, cgb] =
+            [0, 1, 2].map(|channel| self.linear[channel][usize::from(input[channel])]);
 
         let m = &self.matrix;
         let x = m[0] * agr + m[3] * bgg + m[6] * cgb;
@@ -170,21 +165,30 @@ impl CalRgb {
 
 impl ToRgb for CalRgb {
     fn convert(&self, input: &[u8], output: &mut [u8]) -> Option<()> {
+        // Neighbours are often equal, on paper almost always.
+        let mut last = ([0; 3], self.convert_pixel([0; 3]));
         for (input, output) in input
             .as_chunks::<3>()
             .0
             .iter()
             .zip(output.as_chunks_mut::<3>().0)
         {
-            *output = self.convert_pixel(*input);
+            if last.0 != *input {
+                last = (*input, self.convert_pixel(*input));
+            }
+            *output = last.1;
         }
 
         Some(())
     }
 
     fn convert_in_place(&self, input: &mut [u8]) -> Option<()> {
-        for input in input.as_chunks_mut::<3>().0 {
-            *input = self.convert_pixel(*input);
+        let mut last = ([0; 3], self.convert_pixel([0; 3]));
+        for pixel in input.as_chunks_mut::<3>().0 {
+            if last.0 != *pixel {
+                last = (*pixel, self.convert_pixel(*pixel));
+            }
+            *pixel = last.1;
         }
 
         Some(())

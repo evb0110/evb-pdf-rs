@@ -8,6 +8,7 @@ use hayro_interpret::hayro_syntax::object::{
     Array, Dict, Name, Number, Object, ObjectIdentifier, Stream,
 };
 use hayro_interpret::hayro_syntax::page::{Page, Resources};
+use hayro_interpret::Stop;
 use kurbo::Affine;
 use zlib_rs::{Inflate, InflateFlush, Status};
 
@@ -103,11 +104,25 @@ struct ResourceBudget {
 pub(crate) struct Inflater {
     inflate: Option<Inflate>,
     scratch: Vec<u8>,
+    /// Whether the last stream was read to an end that its writer put there.
+    ended: bool,
+    /// Ends the reading early, see [`crate::bands::cancelled`].
+    stop: Stop,
+}
+
+impl Inflater {
+    pub(crate) fn new(stop: Stop) -> Self {
+        Self {
+            stop,
+            ..Self::default()
+        }
+    }
 }
 
 impl ResourceBudget {
     fn new(images: crate::ImageBudget) -> Self {
         let content_limit = images.content_bytes.max(MAX_CONTENT_STREAM_BYTES);
+        let stop = images.stop.clone();
         let (object_limit, image_decoded_limit) = if content_limit > MAX_CONTENT_STREAM_BYTES {
             (MAX_HOST_RESOURCE_OBJECTS, MAX_HOST_IMAGE_DECODED_BYTES)
         } else {
@@ -130,7 +145,7 @@ impl ResourceBudget {
             max_image_pixels: 0,
             sets_transfer_functions: false,
             large_scan: None,
-            inflater: Inflater::default(),
+            inflater: Inflater::new(stop),
         }
     }
 
@@ -144,6 +159,7 @@ impl ResourceBudget {
     }
 
     fn visit_node(&mut self) -> Result<(), NativeError> {
+        self.bands.budget.check()?;
         self.visited_nodes = self.visited_nodes.saturating_add(1);
         if self.visited_nodes > self.object_limit {
             return Err(too_large(format!(
@@ -235,6 +251,7 @@ pub(crate) fn validate_page_resources(
     images: crate::ImageBudget,
 ) -> Result<PageResources, NativeError> {
     let mut budget = ResourceBudget::new(images);
+    budget.bands.page_partial = page.raw().get::<bool>(PARTIAL_SCAN) == Some(true);
     let streams = page_content_streams(page.raw(), budget.object_limit)?;
     // Page::page_stream concatenates every occurrence, including repeated
     // references. Count them all, even when an early one needs streaming.
@@ -246,7 +263,11 @@ pub(crate) fn validate_page_resources(
     let measured = match measure_page_contents(&streams, MAX_CONTENT_STREAM_BYTES, &mut budget) {
         Err(error) if error.code == NativeErrorCode::TooLarge => {
             large_page_turn = budget.bands.budget.large_page_turn();
-            match crate::drawing::Drawing::compile(page.resources(), &streams) {
+            match crate::drawing::Drawing::compile(
+                page.resources(),
+                &streams,
+                &budget.bands.budget.stop,
+            ) {
                 Some(drawing) => Ok((drawing.program.len(), Some(drawing))),
                 None if budget.content_limit > MAX_CONTENT_STREAM_BYTES => {
                     let limit = budget.content_limit;
@@ -1042,7 +1063,10 @@ fn measure_page_contents(
 ) -> Result<usize, NativeError> {
     let mut bytes = 0;
     for stream in streams {
+        budget.inflater.ended = true;
         bytes += validate_stream_decompression(stream, limit - bytes, false, budget)?;
+        // What was cut off is lost to every tile. The rest is still drawn.
+        budget.bands.page_partial |= !budget.inflater.ended;
     }
     Ok(bytes)
 }
@@ -1475,7 +1499,8 @@ fn scan_non_image_stream(
     budget.charge_decoded(decoded_len)
 }
 
-/// Set by the reader on the tiles of a scan that it had to cut short.
+/// Set by the reader on the tiles of a scan that it had to cut short, and on a
+/// page of which it had to leave something out.
 const PARTIAL_SCAN: &[u8] = b"EVBPartial";
 
 /// Whether an image stream of `decoded` bytes ends before the picture's last
@@ -1533,7 +1558,7 @@ pub(crate) fn misses_rows(
     let mut samples = decoded as u64;
     let expander = filters
         .iter()
-        .find(|(filter, _)| matches!(filter, StreamFilter::Flate | StreamFilter::Lzw));
+        .rfind(|(filter, _)| matches!(filter, StreamFilter::Flate | StreamFilter::Lzw));
     if let Some((_, params)) = expander {
         let param = |key: &[u8], default| params.get::<u32>(key).unwrap_or(default);
         if param(b"Predictor", 1) >= 10 {
@@ -1865,16 +1890,25 @@ fn validate_stream_decompression(
     }
 
     let filters = parse_stream_filters(dict)?;
-    let mut expanding = false;
-    for (filter, params) in &filters {
+    let expands = |filter: StreamFilter| {
+        matches!(
+            filter,
+            StreamFilter::Flate | StreamFilter::Lzw | StreamFilter::RunLength
+        )
+    };
+    let last_expander = filters.iter().rposition(|(filter, _)| expands(*filter));
+    for (index, (filter, params)) in filters.iter().enumerate() {
         match filter {
-            StreamFilter::Flate | StreamFilter::Lzw | StreamFilter::RunLength => {
-                if expanding {
+            // Another expander can only follow plain Flate, whose output is
+            // read here within the same limit.
+            filter if expands(*filter) && Some(index) != last_expander => {
+                if *filter != StreamFilter::Flate
+                    || params.get::<u32>(b"Predictor").unwrap_or(1) > 1
+                {
                     return Err(too_large(
                         "Chained expanding PDF stream filters are not allowed",
                     ));
                 }
-                expanding = true;
             }
             StreamFilter::CcittFax if is_image => check_ccitt_params(dict, params)?,
             _ => {}
@@ -1894,6 +1928,21 @@ fn validate_stream_decompression(
             }
             StreamFilter::Ascii85 => {
                 data = Cow::Owned(decode_ascii85(&data, max_decoded_bytes)?);
+            }
+            StreamFilter::Flate if Some(index) != last_expander => {
+                let mut decoded = Vec::new();
+                let len = inflate(
+                    &data,
+                    max_decoded_bytes,
+                    &mut budget.inflater,
+                    &mut |part| decoded.extend_from_slice(part),
+                )?;
+                if is_image {
+                    budget.charge_image_decoded(len)?;
+                } else {
+                    budget.charge_decoded(len)?;
+                }
+                data = Cow::Owned(decoded);
             }
             StreamFilter::Flate => {
                 return inflate(&data, max_decoded_bytes, &mut budget.inflater, &mut |_| ());
@@ -1926,10 +1975,20 @@ fn validate_stream_decompression(
                 }
                 return Ok(0);
             }
-            StreamFilter::Dct
-            | StreamFilter::Jpx
-            | StreamFilter::CcittFax
-            | StreamFilter::Crypt => {
+            StreamFilter::Dct => {
+                let (width, height) = image_dimensions(dict);
+                if is_image
+                    && hayro_interpret::jpeg::jpeg_headers(&data).is_some_and(|frame| {
+                        frame.resolve_height(&mut data, width, height).is_none()
+                    })
+                {
+                    return Err(invalid_request(
+                        "JPEG with deferred height does not match the PDF image dimensions",
+                    ));
+                }
+                return Ok(0);
+            }
+            StreamFilter::Jpx | StreamFilter::CcittFax | StreamFilter::Crypt => {
                 return Ok(0);
             }
         }
@@ -1985,7 +2044,14 @@ pub(crate) fn inflate(
     each: &mut dyn FnMut(&[u8]),
 ) -> Result<usize, NativeError> {
     let mut input = zlib_body(data).unwrap_or(data);
-    let Inflater { inflate, scratch } = inflater;
+    let Inflater {
+        inflate,
+        scratch,
+        ended,
+        stop,
+    } = inflater;
+    // Some writers flush the compressor and never close it.
+    *ended = data.is_empty() || data.trim_ascii_end().ends_with(&[0, 0, 0xff, 0xff]);
     let inflater = match inflate {
         Some(inflater) => {
             inflater.reset(false);
@@ -1997,6 +2063,9 @@ pub(crate) fn inflate(
     let mut total_out = 0usize;
 
     loop {
+        if stop.wanted() {
+            return Err(crate::bands::cancelled());
+        }
         let before_in = inflater.total_in();
         let before_out = inflater.total_out();
         let res = inflater.decompress(input, scratch, InflateFlush::NoFlush);
@@ -2012,7 +2081,10 @@ pub(crate) fn inflate(
         input = input.get(consumed..).unwrap_or_default();
 
         match res {
-            Ok(Status::StreamEnd) => break,
+            Ok(Status::StreamEnd) => {
+                *ended = true;
+                break;
+            }
             Ok(Status::Ok) => {
                 if consumed == 0 && produced == 0 {
                     break;
@@ -2023,7 +2095,10 @@ pub(crate) fn inflate(
                     break;
                 }
             }
-            Err(_) => break,
+            Err(_) => {
+                *ended = false;
+                break;
+            }
         }
     }
 

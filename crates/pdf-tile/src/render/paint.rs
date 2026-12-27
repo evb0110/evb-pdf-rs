@@ -98,13 +98,17 @@ impl Renderer<'_> {
                             let (width, height) = texture_dimensions(bbox, 1.0);
                             let mut image = Vec::with_capacity(width as usize * height as usize);
                             let mut may_have_transparency = false;
-                            let (width, height, transform) =
-                                encoded.sample_texture(bbox, 1.0, |sample| {
+                            let (width, height, transform) = encoded.sample_texture_until(
+                                bbox,
+                                1.0,
+                                &self.global.bands.budget.stop,
+                                |sample| {
                                     let pixel =
                                         AlphaColor::<Srgb>::new(sample).premultiply().to_rgba8();
                                     may_have_transparency |= pixel.a != 255;
                                     image.push(pixel);
-                                });
+                                },
+                            );
                             paint_transform = path_transform.inverse() * transform;
 
                             let pixmap = Pixmap::from_parts(

@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+mod codec;
 mod image;
 mod mask;
 
@@ -45,11 +47,18 @@ fn decode_context<'a>(
         height: obj.height(),
     };
 
-    let decoded = obj
-        .stream
-        .decoded_image(&decode_params)
-        .map_err(|_| (obj.warning_sink)(InterpreterWarning::ImageDecodeFailure))
-        .ok()?;
+    // EVB: `hayro-syntax` cannot stop in the middle of a JPEG or JPEG 2000 picture.
+    #[cfg(not(target_family = "wasm"))]
+    let decoded = codec::decode(&obj.stream, &decode_params, &obj.stop);
+    #[cfg(target_family = "wasm")]
+    let decoded = obj.stream.decoded_image(&decode_params).ok();
+    let Some(decoded) = decoded else {
+        (obj.warning_sink)(InterpreterWarning::ImageDecodeFailure);
+        return None;
+    };
+    if obj.stop.wanted() {
+        return None;
+    }
 
     let (mut scale_x, mut scale_y) = (1.0, 1.0);
 
@@ -94,11 +103,17 @@ fn decode_context<'a>(
         .or(dict_bpc)
         .unwrap_or(fallback_bpc);
 
-    let decode_arr = dict
+    let mut decode_arr = color_space.default_decode_arr(bits_per_component as f32);
+    let given = dict
         .get::<Array<'_>>(D)
-        .or_else(|| dict.get::<Array<'_>>(DECODE))
-        .map(|a| a.iter::<(f32, f32)>().collect::<SmallVec<_>>())
-        .unwrap_or(color_space.default_decode_arr(bits_per_component as f32));
+        .or_else(|| dict.get::<Array<'_>>(DECODE));
+    // An array that lacks a component is no reason to lose the picture.
+    for (range, given) in decode_arr
+        .iter_mut()
+        .zip(given.iter().flat_map(|array| array.iter::<(f32, f32)>()))
+    {
+        *range = given;
+    }
 
     Some(DecodeContext {
         decoded,

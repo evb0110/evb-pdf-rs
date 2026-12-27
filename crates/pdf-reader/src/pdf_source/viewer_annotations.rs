@@ -548,10 +548,12 @@ fn read_annotations_inner<S: ByteSource + ?Sized>(
                             }
                             (format_pdf_object_ref(resolved_id), dict)
                         }
+                        Some(_) if desktop => continue,
                         Some(_) => return Ok(unsupported()),
                     }
                 }
                 Object::Dictionary(dict) => (format!("inline_{page_number}_{entry_index}"), dict),
+                _ if desktop => continue,
                 _ => return Ok(unsupported()),
             };
 
@@ -590,6 +592,9 @@ fn read_annotations_inner<S: ByteSource + ?Sized>(
                     next_index = Some(entry_index);
                     break;
                 }
+                // One odd annotation costs no other its link. The desktop has
+                // no second reader to turn to.
+                Step::Unsupported if desktop && work.remaining > 0 => {}
                 Step::Unsupported => return Ok(unsupported()),
             }
         }
@@ -1443,6 +1448,14 @@ fn sanitize_safe_external_url(raw: &str, base: Option<&str>) -> Option<String> {
         return None;
     }
 
+    // Writers often leave out the scheme of a "www." address.
+    let is_www = trimmed
+        .get(..4)
+        .is_some_and(|start| start.eq_ignore_ascii_case("www."));
+    if is_www && base.is_none() {
+        return validate_authority_url("http", &format!("//{trimmed}"));
+    }
+
     if let Some(colon_idx) = trimmed.find(':') {
         let before_colon = &trimmed[..colon_idx];
         // A scheme contains only ASCII alpha/digit/+/-/. and appears before /, ?, #.
@@ -1525,10 +1538,9 @@ fn validate_authority_url(scheme: &str, rest: &str) -> Option<String> {
             Some((h, p)) => (h, Some(p)),
             None => (host_port, None),
         };
-        if host.is_empty()
-            || host.contains(['[', ']', ':', '%', ' ', '\t'])
-            || host.bytes().any(|b| b >= 0x80)
-        {
+        // A host in Cyrillic, written plainly or as %XX, is for the caller's
+        // URL parser to bring into its ASCII form.
+        if host.is_empty() || host.contains(['[', ']', ':', ' ', '\t']) {
             return None;
         }
         if let Some(port) = port_opt {

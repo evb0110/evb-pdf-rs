@@ -58,6 +58,8 @@ pub(crate) enum TileRenderOutput {
     Vello {
         /// False if the tile holds more than one scene may.
         complete: bool,
+        /// In how many bands to paint it.
+        bands: u16,
         /// What earlier scenes of this tile already painted.
         painted: Option<Pixmap>,
     },
@@ -579,6 +581,7 @@ impl<'a> TileDevice<'a> {
                                 w,
                                 h,
                                 None,
+                                &self.global.bands.budget.stop,
                             )
                             .unwrap_or_else(|| {
                                 let full = expand_packed_to_luma(packed);
@@ -641,6 +644,7 @@ impl<'a> TileDevice<'a> {
                                 w,
                                 h,
                                 None,
+                                &self.global.bands.budget.stop,
                             )
                             .unwrap_or_else(|| {
                                 let full = expand_packed_to_luma(packed);
@@ -828,6 +832,10 @@ impl<'a> TileDevice<'a> {
         }
         self.note_blend(blend_mode);
         self.with_renderer(draw);
+        self.paint_large_scene();
+    }
+
+    fn paint_large_scene(&mut self) {
         if self.global.load.wants_painting() && self.vello_groups.is_empty() && !self.blends.get() {
             self.paint_scene();
         }
@@ -848,6 +856,8 @@ impl<'a> TileDevice<'a> {
             &mut self.painted,
             self.background,
             &mut Resources::default(),
+            self.global.load.bands(),
+            &self.global.bands.budget.stop,
         );
         let state = ctx.save_current_state();
         ctx.reset();
@@ -1173,6 +1183,7 @@ impl<'a> TileDevice<'a> {
                         w,
                         h,
                         None,
+                        &self.global.bands.budget.stop,
                     )
                     .unwrap_or_else(|| {
                         let full = expand_packed_to_luma(packed);
@@ -1349,6 +1360,7 @@ impl<'a> TileDevice<'a> {
                 plan.size.0,
                 plan.size.1,
                 Some((x0, y0, x1, y1)),
+                &self.global.bands.budget.stop,
             )
             .map(|data| DirectSource::OwnedLuma {
                 data,
@@ -1625,6 +1637,7 @@ impl<'a> TileDevice<'a> {
                     w,
                     h,
                     None,
+                    &self.global.bands.budget.stop,
                 )
                 .unwrap_or_else(|| {
                     let full = expand_packed_to_luma(packed);
@@ -1734,6 +1747,7 @@ impl<'a> TileDevice<'a> {
                 plan.size.0,
                 plan.size.1,
                 Some((x0, y0, x1, y1)),
+                &self.global.bands.budget.stop,
             ),
             DecodedStencil::Luma(luma) => resample_luma_hermite_region(
                 self.global.level,
@@ -1826,6 +1840,7 @@ impl<'a> TileDevice<'a> {
                 }
                 TileRenderOutput::Vello {
                     complete: !self.global.load.overflowed(),
+                    bands: self.global.load.bands(),
                     painted: self.painted,
                 }
             }
@@ -1993,6 +2008,7 @@ impl<'a> Device<'a> for TileDevice<'_> {
         }
         self.with_renderer(|renderer| renderer.pop_transparency_group());
         self.vello_groups.pop();
+        self.paint_large_scene();
     }
 
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, draw_mode: &DrawMode) {
@@ -2098,6 +2114,9 @@ fn detect_cover_image(
 
     let mut ops = page.typed_operations();
     while let Some(op) = ops.next() {
+        if cache.bands.budget.stop.wanted() {
+            return None;
+        }
         match op {
             TypedInstruction::SaveState(_) => {
                 if stack.len() >= 64 {
@@ -2281,7 +2300,7 @@ pub(crate) fn render_tile_into<'a>(
 ) -> TileRenderOutput {
     if drawing.is_some() {
         let ctx = crate::acquire_context(ctx_slot, width, height);
-        let complete = super::render_into(
+        let (complete, bands) = super::render_into(
             page,
             cache,
             interpreter_settings,
@@ -2292,6 +2311,7 @@ pub(crate) fn render_tile_into<'a>(
         );
         return TileRenderOutput::Vello {
             complete,
+            bands,
             painted: None,
         };
     }
@@ -2320,7 +2340,11 @@ pub(crate) fn render_tile_into<'a>(
     {
         let mut slot = cache.cover_image.borrow_mut();
         if slot.is_none() {
-            *slot = Some(detect_cover_image(page, crop_box, cache));
+            let cover = detect_cover_image(page, crop_box, cache);
+            // A cancelled search is no verdict.
+            if !cache.bands.budget.stop.happened() {
+                *slot = Some(cover);
+            }
         }
         slot.as_ref().and_then(|c| c.clone())
     } else {
@@ -2353,7 +2377,9 @@ pub(crate) fn render_tile_into<'a>(
             }
             // Image failed to instantiate or decode: disable fast path and fall back
             // to full interpretation so any prior page content still renders.
-            *cache.cover_image.borrow_mut() = Some(None);
+            if !cache.bands.budget.stop.happened() {
+                *cache.cover_image.borrow_mut() = Some(None);
+            }
             state = Context::new(
                 transform,
                 target,

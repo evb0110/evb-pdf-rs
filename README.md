@@ -171,7 +171,8 @@ This path has independent limits for inflation, dash expansion, graphics-state n
 3. `crates/pdf-tile` (`evb-pdf-tile`): Zero-import Hayro 0.10.0 + Vello CPU tiled RGBA renderer (`evb-pdf-tile.wasm`).
 4. `crates/jpeg-decoder-compat`: Workspace `[patch.crates-io]` shim pinning `zune-jpeg` `0.5.16-rc4` until `0.5.16+` stable ships.
 5. `crates/hayro-interpret-compat`: Local Hayro interpreter with stencil access, invisible-text skipping and page-local continuation for large drawings.
-6. `src/`: TypeScript API, Valibot wire schemas, viewport geometry, sync/Worker/JSPI/Node hosts (compiled into `dist/`).
+6. `crates/hayro-cmap-compat`: Workspace `[patch.crates-io]` copy of `hayro-cmap` 0.1.2 that unpacks its cmaps at build time, so the WASM modules need no Brotli decoder for them.
+7. `src/`: TypeScript API, Valibot wire schemas, viewport geometry, sync/Worker/JSPI/Node hosts (compiled into `dist/`).
 
 ## Building from Source
 

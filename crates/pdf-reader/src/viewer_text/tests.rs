@@ -1621,6 +1621,111 @@ ET";
 }
 
 #[test]
+fn text_drawn_twice_at_one_place_is_given_once() {
+    let layer = "BT 3 Tr /F1 12 Tf 1 0 0 1 72 700 Tm (First line) Tj 1 0 0 1 72 680 Tm (Second line) Tj ET\n";
+    let shown = TextOptions {
+        omit_unmapped_text: true,
+        include_char_metrics: true,
+        ..TextOptions::default()
+    };
+    let text = |content: &str, options: &TextOptions| {
+        let (bytes, page) = single_page_helv_pdf(content.as_bytes());
+        joined_text(&open_and_read_json(&bytes, page, options))
+    };
+    let once = text(layer, &shown);
+    assert_eq!(once.trim_end(), "First line\nSecond line");
+    let twice = layer.repeat(2);
+    assert_eq!(text(&twice, &shown).trim_end(), once.trim_end());
+    // Text after the copy still begins a line of its own.
+    let more = format!("{twice}BT /F1 12 Tf 72 660 Td (Third line) Tj ET");
+    assert_eq!(text(&more, &shown), "First line\nSecond line\nThird line");
+    // Each line can come twice before the next one.
+    let lines = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (One) Tj 1 0 0 1 72 700 Tm (One) Tj 1 0 0 1 72 680 Tm (Two) Tj 1 0 0 1 72 680 Tm (Two) Tj ET";
+    assert_eq!(text(lines, &shown), "One\nTwo");
+    // The same word at another place, or another word at the same one, stays.
+    let kept = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (One) Tj 1 0 0 1 72 680 Tm (One) Tj 1 0 0 1 72 680 Tm (Two) Tj ET";
+    assert_eq!(text(kept, &shown), "One\nOneTwo");
+    // A caller that checks a page gets everything that is on it.
+    let all = text(&twice, &TextOptions::default());
+    assert_eq!(all.matches("First line").count(), 2);
+}
+
+#[test]
+fn text_given_once_has_the_geometry_of_the_visible_run() {
+    let shown = TextOptions {
+        omit_unmapped_text: true,
+        include_char_metrics: true,
+        ..TextOptions::default()
+    };
+    // The same word at one place, with a different space between its letters.
+    let run = |mode: u8, spacing: u8| {
+        format!("BT {mode} Tr {spacing} Tc /F1 12 Tf 1 0 0 1 72 700 Tm (Word) Tj ET\n")
+    };
+    let read = |content: &str| {
+        let (bytes, page) = single_page_helv_pdf(content.as_bytes());
+        open_and_read_json(&bytes, page, &shown)
+    };
+    let widths = |content: String| {
+        let json = read(&content);
+        let items = json["items"].as_array().unwrap().iter();
+        items
+            .filter(|item| item["str"] == "Word")
+            .map(|item| item["width"].as_f64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let (short, long) = (widths(run(0, 0)), widths(run(0, 1)));
+    assert!(short[0] + 2.0 < long[0]);
+    for hidden in [3, 7] {
+        for (seen, other, expected) in [(1, 0, &long), (0, 1, &short)] {
+            let (seen, other) = (run(0, seen), run(hidden, other));
+            assert_eq!(&widths(format!("{seen}{other}")), expected);
+            assert_eq!(&widths(format!("{other}{seen}")), expected);
+        }
+    }
+    // Nothing tells which of two visible or two hidden runs is the right one.
+    for mode in [0, 3] {
+        assert_eq!(widths(run(mode, 0) + &run(mode, 1)).len(), 2);
+        assert_eq!(widths(run(mode, 1) + &run(mode, 0)).len(), 2);
+    }
+    // The gaps of a hidden copy differ too, and must not leave spaces behind.
+    let words = |mode: u8, spacing: u8| {
+        format!("BT {mode} Tr {spacing} Tc /F1 12 Tf 1 0 0 1 72 700 Tm (One) Tj 1 0 0 1 110 700 Tm (Two) Tj 1 0 0 1 150 700 Tm (Six) Tj 1 0 0 1 72 680 Tm (End) Tj ET\n")
+    };
+    for (first, second) in [(words(0, 1), words(3, 0)), (words(3, 0), words(0, 1))] {
+        let text = joined_text(&read(&format!("{first}{second}")));
+        assert_eq!(text.trim_end(), "One Two Six\nEnd");
+    }
+}
+
+#[test]
+fn a_space_at_the_place_of_another_can_part_two_words() {
+    // An accent without width leaves both gaps to start where "One" ends.
+    let content = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (One) Tj 1 0 0 1 102 703 Tm (x) Tj 1 0 0 1 103 700 Tm (Two) Tj ET";
+    let (bytes, page) = single_page_helv_pdf(content.as_bytes());
+    let mut doc = Document::load_mem(&bytes).unwrap();
+    let mut widths: Vec<Object> = vec![600.into(); 91];
+    widths[usize::from(b'x' - b' ')] = 0.into();
+    for object in doc.objects.values_mut() {
+        if let Object::Dictionary(font) = object {
+            if font.has(b"BaseFont") {
+                font.set("FirstChar", 32);
+                font.set("LastChar", 122);
+                font.set("Widths", widths.clone());
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let shown = TextOptions {
+        omit_unmapped_text: true,
+        include_char_metrics: true,
+        ..TextOptions::default()
+    };
+    let text = joined_text(&open_and_read_json(&bytes, page, &shown));
+    assert_eq!(text, "One x Two");
+}
+
+#[test]
 fn macroman_tj_text_rise_extgstate_font_and_rotation_eol() {
     let mut doc = Document::with_version("1.7");
     let f1 = doc.add_object(dictionary! {
@@ -6510,8 +6615,8 @@ fn actual_text_can_cover_unmapped_glyphs_but_cannot_bypass_limits() {
         let flag = env["content"].get("hasUnmappedText");
         assert_eq!(flag, unm.then_some(&json!(true)));
     }
-    // Missing metrics or a damaged font still invalidate the page. A string
-    // whose codes do not come out even loses only itself.
+    // Missing metrics, a damaged font or a string whose codes do not come out
+    // even lose only the text in that font.
     let s_sim: &[u8] = b"BT /FOK 12 Tf 72 700 Td <0041> Tj /FBAD 12 Tf (x) Tj ET";
     let s_cid: &[u8] = b"BT /FOK 12 Tf 72 700 Td <0041> Tj /FBAD 12 Tf <0001> Tj ET";
     let s_odd: &[u8] = b"BT /FOK 12 Tf 72 700 Td <0041> Tj /FBAD 12 Tf <0001FF> Tj ET";
@@ -6538,12 +6643,8 @@ fn actual_text_can_cover_unmapped_glyphs_but_cannot_bypass_limits() {
         let (bytes, _) = build_text_page(&mut d, res, stream, &[]);
         assert_eq!(op54_text(&bytes, json!({})), unsup, "{lbl}");
         let read = op54_text(&bytes, optin.clone());
-        if lbl == "odd_bytes" {
-            assert_eq!(joined_text(&read["content"]), "A");
-            assert_eq!(read["content"]["hasUnmappedText"], true);
-        } else {
-            assert_eq!(read, unsup, "{lbl}");
-        }
+        assert_eq!(joined_text(&read["content"]), "A", "{lbl}");
+        assert_eq!(read["content"]["hasUnmappedText"], true, "{lbl}");
     }
     // Glyph budget is enforced across unmapped glyphs; strict default remains `b"null"`.
     let (mut d, f_ok, f_u) = mixed_pair();
@@ -6563,6 +6664,72 @@ fn actual_text_can_cover_unmapped_glyphs_but_cannot_bypass_limits() {
     assert_eq!(joined_text(&ok), "A");
     let def = TextOptions::default();
     assert_eq!(read_page_text(&pdf, pid, &def).unwrap(), b"null");
+}
+
+/// Codes that a Chinese, Japanese or Korean table does not have, such as a line
+/// break, lose only themselves where the page's readable text is wanted.
+#[test]
+fn an_unknown_cjk_code_loses_only_itself() {
+    use serde_json::json;
+    let stream = Stream::new(
+        dictionary! { "Type" => "CMap", "CMapName" => "Own" },
+        b"begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange \
+          1 begincidchar <4E2D> 4559 endcidchar 1 begincidchar <6587> 3795 endcidchar endcmap"
+            .to_vec(),
+    );
+    for encoding in [
+        Object::Name(b"UniGB-UCS2-H".to_vec()),
+        Object::Stream(stream),
+    ] {
+        let mut doc = Document::with_version("1.7");
+        let info = dictionary! {
+            "Registry" => Object::string_literal("Adobe"),
+            "Ordering" => Object::string_literal("GB1"),
+            "Supplement" => 0,
+        };
+        let cid = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "CIDFontType0", "BaseFont" => "STSong-Light",
+            "CIDSystemInfo" => info, "DW" => 1000,
+        });
+        let encoding = doc.add_object(encoding);
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "STSong-Light",
+            "Encoding" => encoding, "DescendantFonts" => vec![cid.into()],
+        });
+        let show = b"BT /F1 10 Tf 72 700 Td <4E2D000A6587> Tj ET";
+        let (bytes, _) = build_single_page_with_font(font, show, &mut doc);
+        assert_eq!(op54_text(&bytes, json!({}))["kind"], "unsupported");
+        let read = op54_text(&bytes, json!({"omitUnmappedText": true}));
+        let text = joined_text(&read["content"]);
+        assert_eq!(text.replace(' ', ""), "\u{4E2D}\u{6587}");
+        assert_eq!(read["content"]["hasUnmappedText"], true);
+    }
+}
+
+/// A form that lacks a font of its own is drawn with the page's font of that
+/// name, and a name that leads nowhere draws nothing.
+#[test]
+fn a_form_reads_the_fonts_of_its_page_and_lost_names_cost_nothing() {
+    use serde_json::json;
+    let mut doc = Document::with_version("1.7");
+    let font = add_helv_winansi(&mut doc);
+    let form = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "Font" => dictionary! {} },
+        },
+        b"BT /FH 10 Tf 72 650 Td (Form) Tj ET".to_vec(),
+    ));
+    let resources = dictionary! {
+        "Font" => dictionary! { "FH" => font },
+        "XObject" => dictionary! { "Fm" => form },
+    };
+    let content = b"/No gs /No Do BT /FH 10 Tf 72 700 Td (Page) Tj ET /Fm Do";
+    let (bytes, _) = build_text_page(&mut doc, resources, content, &[]);
+    let read = op54_text(&bytes, json!({"omitUnmappedText": true}));
+    assert_eq!(joined_text(&read["content"]), "PageForm");
+    assert_eq!(read["content"].get("hasUnmappedText"), None);
 }
 
 #[test]

@@ -1032,10 +1032,17 @@ fn decompression_and_resource_work_caps_reject_bombs_before_decode() {
         assert_eq!(err.code, NativeErrorCode::TooLarge);
     }
 
-    // 6. Chained expanding filters [/FlateDecode /FlateDecode] rejected
-    {
+    // 6. Chained expanding filters: a bomb behind plain Flate, and one behind
+    // a filter whose output is not read here
+    let bomb = build_deflate_zero_bomb(17 * 1024 * 1024);
+    let packed_bomb = compressed_rows(bomb.len(), bomb.len(), |_, row| row.copy_from_slice(&bomb));
+    for (filters, data) in [
+        ("[/FlateDecode /FlateDecode]", packed_bomb.as_slice()),
+        ("[/LZWDecode /FlateDecode]", b"abc"),
+        ("[/RunLengthDecode /FlateDecode]", b"abc"),
+    ] {
         let mut b = MiniPdfBuilder::new();
-        let c_id = b.add_obj(stream_obj("/Filter [/FlateDecode /FlateDecode]", b"abc"));
+        let c_id = b.add_obj(stream_obj(&format!("/Filter {filters}"), data));
         let p_id = b.add_obj(format!(
             "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents {c_id} 0 R >>"
         ));
@@ -1364,15 +1371,15 @@ fn desktop_reopens_a_24mp_photo_in_an_appearance_form() {
 
 #[test]
 fn desktop_photo_mask_and_cancellation_survive_tile_reuse() {
-    use std::{cell::Cell, rc::Rc};
+    use std::sync::atomic::{AtomicBool, Ordering};
     let plane = flate_plane(72_000_000, 0);
     let mask = flate_plane(24_000_000, 128);
     let pdf = placed_photo(&plane, Some(&mask));
-    let cancelled = Rc::new(Cell::new(false));
+    let cancelled = std::sync::Arc::new(AtomicBool::new(false));
     let flag = cancelled.clone();
     let mut slice = SinglePageSlice::open_with_image_budget(
         pdf,
-        evb_pdf_tile::ImageBudget::new(96_000_000, move || flag.get()),
+        evb_pdf_tile::ImageBudget::new(96_000_000, move || flag.load(Ordering::Relaxed)),
     )
     .unwrap();
     let render = |slice: &mut SinglePageSlice, x: f64| {
@@ -1387,7 +1394,7 @@ fn desktop_photo_mask_and_cancellation_survive_tile_reuse() {
     };
     let left = render(&mut slice, 2968.).unwrap();
     assert_eq!(pixel_at(&left, 32, 31, 16), [0, 0, 0, 128]);
-    cancelled.set(true);
+    cancelled.store(true, Ordering::Relaxed);
     assert_eq!(
         render(&mut slice, 3000.).unwrap_err().code,
         NativeErrorCode::Timeout
@@ -1478,13 +1485,12 @@ fn desktop_rejects_excess_aggregate_work_and_cancelled_validation() {
     let exact = flate_plane(72_000_000, 0);
     let alpha = flate_plane(24_000_000, 128);
     assert_eq!(open(&exact, Some(&alpha)), NativeErrorCode::TooLarge);
-    let checks = std::cell::Cell::new(0);
+    let checks = std::sync::atomic::AtomicUsize::new(0);
     assert_eq!(
         SinglePageSlice::open_with_image_budget(
             placed_photo(&exact, None),
             evb_pdf_tile::ImageBudget::new(72_000_000, move || {
-                checks.set(checks.get() + 1);
-                checks.get() > 3
+                checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 3
             }),
         )
         .unwrap_err()
@@ -2485,6 +2491,69 @@ fn direct_scan(dict: &str, data: &[u8], draw: &str) -> Vec<u8> {
 }
 
 #[test]
+fn a_jpeg_with_deferred_height_must_fit_its_image_dictionary_before_decoding() {
+    let frame = b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x00\xff\x01\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x00\xff\xd9";
+    let dict =
+        "/Width 128 /Height 128 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode";
+    for budget in [
+        ImageBudget::new(128 << 20, || false),
+        ImageBudget::for_job(),
+    ] {
+        let error =
+            SinglePageSlice::open_with_image_budget(direct_scan(dict, frame, SCAN_DRAW), budget)
+                .unwrap_err();
+        assert_eq!(error.code, NativeErrorCode::InvalidRequest);
+        assert!(error.message.contains("JPEG"));
+    }
+}
+
+#[test]
+fn a_jpeg_with_deferred_height_draws_every_row_of_a_real_picture() {
+    let original = include_bytes!("fixtures/red-blue-interleaved.jpg");
+    let frame = original
+        .windows(2)
+        .position(|pair| pair == [0xff, 0xc0])
+        .unwrap();
+    let mut deferred = original.to_vec();
+    deferred[frame + 5..frame + 7].fill(0);
+    let dict = "/Width 43 /Height 49 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode";
+    let render = |bytes: &[u8], budget| {
+        let mut page =
+            SinglePageSlice::open_with_image_budget(direct_scan(dict, bytes, SCAN_DRAW), budget)
+                .unwrap();
+        page.render_tile(
+            100,
+            100,
+            TileBackground::OpaqueWhite,
+            [1., 0., 0., -1., 0., 100.],
+        )
+        .and_then(Rendered::complete)
+        .unwrap()
+    };
+    let reference = render(original, ImageBudget::for_job());
+    assert!(pixel_at(&reference, 100, 50, 5)[0] > 200);
+    assert!(pixel_at(&reference, 100, 50, 98)[2] > 200);
+    for dnl in [true, false] {
+        let mut data = deferred.clone();
+        if dnl {
+            data.splice(data.len() - 2..data.len() - 2, [0xff, 0xdc, 0, 4, 0, 49]);
+        }
+        for budget in [
+            ImageBudget::new(128 << 20, || false),
+            ImageBudget::for_job(),
+        ] {
+            let actual = render(&data, budget);
+            assert!(actual == reference, "DNL present: {dnl}");
+        }
+    }
+    let mut inconsistent = deferred;
+    let end = inconsistent.len() - 2;
+    inconsistent.splice(end..end, [0xff, 0xdc, 0, 4, 0, 50]);
+    let error = SinglePageSlice::open(direct_scan(dict, &inconsistent, SCAN_DRAW)).unwrap_err();
+    assert_eq!(error.code, NativeErrorCode::InvalidRequest);
+}
+
+#[test]
 fn desktop_direct_scans_decode_oversized_pages_in_rows() {
     use evb_pdf_tile::ImageBudget;
     for (w, h, cs, bits, value, expected) in [
@@ -3455,91 +3524,124 @@ fn a_job_with_its_own_decoder_gets_the_same_verdict() {
     }
 }
 
-fn jpeg_is_whole(jpeg: &[u8], (width, height): (u32, u32)) -> bool {
+/// The verdict on a JPEG in a job. `Err` tells that rows are missing, `Ok(true)`
+/// that detail may be.
+fn jpeg_verdict(jpeg: &[u8], (width, height): (u32, u32)) -> Result<bool, ()> {
     let image = scan_image(
         &format!("/Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode"),
         jpeg,
     );
     let page = scan_pdf(&[&image], &[SCAN_DRAW], "/XObject << /Scan 1 0 R >>");
-    let accepted = job_accepts(page);
+    let accepted = job_accepts(page.clone());
+    let mut page =
+        SinglePageSlice::open_with_image_budget(page, evb_pdf_tile::ImageBudget::for_job())
+            .unwrap();
+    assert!(!page.may_lack_detail());
+    let (white, matrix) = (TileBackground::OpaqueWhite, [1., 0., 0., -1., 0., 100.]);
+    let _ = page.render_tile(100, 100, white, matrix).unwrap();
     let data = CodecData::Jpeg {
         data: jpeg,
         width,
         height,
     };
     assert_eq!(!data.is_cut(), accepted);
-    accepted
+    assert_eq!(data.may_lack_detail(), page.may_lack_detail());
+    if accepted {
+        Ok(page.may_lack_detail())
+    } else {
+        assert!(!page.may_lack_detail());
+        Err(())
+    }
 }
 
-/// A name, the JPEG, its size, and where to cut it.
-type CutCase<'a> = (&'a str, &'a [u8], (u32, u32), &'a [usize]);
+fn jpeg_is_whole(jpeg: &[u8], size: (u32, u32)) -> bool {
+    jpeg_verdict(jpeg, size) == Ok(false)
+}
+
+/// A name, the JPEG, its size, where a cut loses rows, and where it may cost no
+/// more than detail.
+type CutCase<'a> = (&'a str, &'a [u8], (u32, u32), &'a [usize], &'a [usize]);
 
 #[test]
 fn an_end_marker_does_not_make_a_cut_jpeg_whole() {
     let (base, progressive) = (codec_data("base.jpg"), codec_data("prog.jpg"));
     let (spectral, gray) = (codec_data("spectral.jpg"), codec_data("prog-gray.jpg"));
     let small = (43, 49);
-    // The cuts lie inside of scans and between them. The last scan of the
-    // progressive picture begins at 4233, and only adds precision.
+    // A cut between two scans of a progressive picture is also what a whole
+    // file looks like whose encoder left out the detail. A scan that only adds
+    // bits (from 2744 in the first progressive one) is not followed. A cut in a
+    // table (3934 in the gray one) hides the end marker.
     let cases: [CutCase; 8] = [
-        ("base", &base, (128, 128), &[900, 2000, 3700, 6000, 7180]),
+        (
+            "base",
+            &base,
+            (128, 128),
+            &[900, 2000, 3700, 6000, 7180],
+            &[],
+        ),
         (
             "progressive",
             &progressive,
             (128, 128),
-            &[
-                487, 900, 1346, 1379, 1426, 2000, 2744, 3400, 4069, 4153, 4233,
-            ],
+            &[300, 456, 900, 1322, 1356, 1389, 2000, 2707],
+            &[458, 487, 1346, 1379, 1426, 2744, 3400, 4069, 4153, 4233],
         ),
         // This one sends the color at once and then all detail of a component.
-        // A cut between its scans is also what a whole file looks like whose
-        // encoder left out the detail, so that is refused as well.
         (
             "progressive without later bits",
             &spectral,
             (128, 128),
-            &[314, 536, 3628, 6710, 6743],
+            &[314, 485, 3628, 6686],
+            &[487, 536, 6710, 6743],
         ),
         (
             "gray progressive",
             &gray,
             (128, 128),
-            &[257, 815, 1911, 3232, 3934, 3968],
+            &[257, 815, 1911, 3934],
+            &[374, 1247, 2565, 3232, 3968],
         ),
         (
             "interleaved",
             include_bytes!("fixtures/red-blue-interleaved.jpg"),
             small,
             &[320, 347, 370],
+            &[],
         ),
         (
             "planar",
             include_bytes!("fixtures/red-blue-planar.jpg"),
             small,
             &[262, 285, 360, 372, 447],
+            &[],
         ),
         (
             "mixed, with restarts",
             include_bytes!("fixtures/red-blue-mixed.jpg"),
             small,
             &[350, 397, 480],
+            &[],
         ),
         (
             "restarts",
             include_bytes!("fixtures/red-blue-restart.jpg"),
             small,
             &[300, 357, 440, 461, 545],
+            &[],
         ),
     ];
-    for (name, jpeg, size, cuts) in cases {
+    for (name, jpeg, size, cuts, doubtful) in cases {
         assert!(jpeg_is_whole(jpeg, size), "{name}");
         // Bytes that do not belong there cost nothing.
         let header = 4 + usize::from(jpeg[5]);
         let odd = [&jpeg[..header], &[0x11; 8], &jpeg[header..]].concat();
         assert!(jpeg_is_whole(&odd, size), "{name}: odd header");
+        let closed = |cut| [&jpeg[..cut], &[0xff, 0xd9]].concat();
         for &cut in cuts {
-            let closed = [&jpeg[..cut], &[0xff, 0xd9]].concat();
-            assert!(!jpeg_is_whole(&closed, size), "{name}: {cut}");
+            assert_eq!(jpeg_verdict(&closed(cut), size), Err(()), "{name}: {cut}");
+        }
+        for &cut in doubtful {
+            assert_eq!(jpeg_verdict(&closed(cut), size), Ok(true), "{name}: {cut}");
         }
     }
 }
@@ -3668,5 +3770,128 @@ fn a_job_refuses_a_page_without_its_unreadable_picture() {
             !job_accepts(codec_page(64, &dict, &[0x55; 500], b"")),
             "{filter}"
         );
+    }
+}
+
+fn job_tile(pdf: Vec<u8>, size: u32) -> Rendered {
+    let mut page =
+        SinglePageSlice::open_with_image_budget(pdf, evb_pdf_tile::ImageBudget::for_job()).unwrap();
+    page.render_tile(
+        size,
+        size,
+        TileBackground::OpaqueWhite,
+        [1., 0., 0., -1., 0., f64::from(size)],
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_page_of_instructions_in_two_expanding_filters_is_drawn() {
+    // Run-length data: ten literal bytes at a time.
+    let mut packed = Vec::new();
+    for part in b"1 0 0 rg 0 0 100 100 re f ".chunks(10) {
+        packed.push(part.len() as u8 - 1);
+        packed.extend_from_slice(part);
+    }
+    packed.push(128);
+    let flate = |data: &[u8]| {
+        let data = data.to_vec();
+        compressed_rows(data.len(), data.len(), move |_, row| {
+            row.copy_from_slice(&data)
+        })
+    };
+    let once = flate(&packed);
+    for (filters, data) in [
+        ("[/FlateDecode /RunLengthDecode]", once.clone()),
+        ("[/FlateDecode /FlateDecode /RunLengthDecode]", flate(&once)),
+    ] {
+        let mut b = MiniPdfBuilder::new();
+        let content = b.add_obj(stream_obj(&format!("/Filter {filters}"), &data));
+        let pdf = finish_drawing(b, &format!("{content} 0 R"), "");
+        let rgba = job_tile(pdf, 100).complete().unwrap();
+        assert_eq!(pixel_at(&rgba, 100, 50, 50), [255, 0, 0, 255], "{filters}");
+    }
+}
+
+#[test]
+fn a_page_whose_instructions_break_off_is_partial() {
+    let mut text = b"1 0 0 rg 0 0 100 100 re f\n".to_vec();
+    for step in 0..4000 {
+        text.extend_from_slice(format!("0 0 1 rg {} 0 .1 .1 re f\n", step % 97).as_bytes());
+    }
+    let whole = compressed_rows(text.len(), text.len(), |_, row| row.copy_from_slice(&text));
+    // A writer that flushed its compressor and never closed it.
+    let start = &text[..26];
+    let mut flushed = vec![0x78, 0x9c, 0, 26, 0, 229, 255];
+    flushed.extend_from_slice(start);
+    flushed.extend_from_slice(&[0, 0, 0, 0xff, 0xff]);
+    let half = whole[..whole.len() / 2].to_vec();
+    for (name, data, partial) in [
+        ("whole", whole, false),
+        ("without a last block", flushed, false),
+        ("empty", Vec::new(), false),
+        ("cut off", half, true),
+    ] {
+        let mut b = MiniPdfBuilder::new();
+        let empty = data.is_empty();
+        let content = b.add_obj(stream_obj("/Filter /FlateDecode", &data));
+        let tile = job_tile(finish_drawing(b, &format!("{content} 0 R"), ""), 100);
+        assert_eq!(tile.clone().complete().is_err(), partial, "{name}");
+        let (rgba, says) = tile.shown();
+        assert_eq!(says, partial, "{name}");
+        // What could be read is there.
+        let want = if empty { [255; 4] } else { [255, 0, 0, 255] };
+        assert_eq!(pixel_at(&rgba, 100, 50, 50), want, "{name}");
+    }
+}
+
+#[test]
+fn a_page_that_the_reader_marked_is_partial() {
+    let mut b = MiniPdfBuilder::new();
+    b.add_obj(stream_obj("", b"1 0 0 rg 0 0 100 100 re f"));
+    b.add_obj(
+        "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 100 100] /Contents 1 0 R /EVBPartial true >>",
+    );
+    b.add_obj("<< /Type /Pages /Kids [2 0 R] /Count 1 >>");
+    let catalog = b.add_obj("<< /Type /Catalog /Pages 3 0 R >>");
+    let (rgba, partial) = job_tile(b.finish(catalog), 100).shown();
+    assert!(partial);
+    assert_eq!(pixel_at(&rgba, 100, 50, 50), [255, 0, 0, 255]);
+}
+
+#[test]
+fn a_job_draws_a_flate_scan_larger_than_one_decoded_picture() {
+    let (w, h) = (9000, 9000);
+    let dict = format!(
+        "/Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"
+    );
+    let scan = |rows: usize| direct_scan(&dict, &flate_plane(w * rows, 53), SCAN_DRAW);
+    let rgba = job_tile(scan(h), 100).complete().unwrap();
+    assert_eq!(pixel_at(&rgba, 100, 50, 99), [53, 53, 53, 255]);
+    // One that lacks rows must not get into a file.
+    assert!(job_tile(scan(h / 2), 100).complete().is_err());
+}
+
+#[test]
+fn multiply_in_a_plain_group_sees_the_page_below() {
+    for (group, want) in [
+        ("/S /Transparency", [0, 0, 0, 255]),
+        ("/S /Transparency /I false /K false", [0, 0, 0, 255]),
+        // An isolated group starts from nothing, so its yellow covers the blue.
+        ("/S /Transparency /I true", [255, 255, 0, 255]),
+    ] {
+        let mut b = MiniPdfBuilder::new();
+        let form = b.add_obj(stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << {group} >> \
+                 /Resources << /ExtGState << /M << /BM /Multiply >> >> >>"
+            ),
+            b"/M gs 1 1 0 rg 0 0 100 100 re f",
+        ));
+        let content = b.add_obj(stream_obj("", b"0 0 1 rg 0 0 100 100 re f /G Do"));
+        let resources = format!("/XObject << /G {form} 0 R >>");
+        let pdf = finish_drawing(b, &format!("{content} 0 R"), &resources);
+        let rgba = job_tile(pdf, 100).complete().unwrap();
+        assert_eq!(pixel_at(&rgba, 100, 50, 50), want, "{group}");
     }
 }
