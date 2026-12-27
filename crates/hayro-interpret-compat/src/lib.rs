@@ -40,6 +40,7 @@ mod function_shading;
 mod interpret;
 mod mesh;
 mod ocg;
+mod stop;
 mod types;
 mod x_object;
 
@@ -59,6 +60,7 @@ pub use hayro_cmap;
 pub use hayro_syntax;
 pub use interpret::*;
 pub use kurbo;
+pub use stop::Stop;
 pub use types::*;
 pub use util::{RectExt, TransformExt};
 pub use x_object::soft_mask::*;

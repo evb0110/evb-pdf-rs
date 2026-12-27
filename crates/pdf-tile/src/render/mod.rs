@@ -203,7 +203,13 @@ impl<'r> Renderer<'r> {
 
 impl<'a, 'r> Device<'a> for Renderer<'r> {
     fn draw_image(&mut self, image: hayro_interpret::Image<'a, '_>, props: ImageDrawProps<'a>) {
+        if self.global.bands.budget.stop.wanted() {
+            return;
+        }
         self.global.bands.note_draw(&image);
+        if self.global.bands.budget.stop.wanted() {
+            return;
+        }
         Self::draw_pdf_image(self, image, props);
     }
 
@@ -276,7 +282,11 @@ impl<'a> RenderCache<'a> {
     /// Create a new render cache.
     // EVB: whether the page sets transfer functions decides if images may be cached.
     pub(crate) fn new(page_sets_transfer_functions: bool, bands: crate::bands::Bands) -> Self {
-        let image_cache = ImageCache::new(page_sets_transfer_functions, bands.budget.cache_bytes);
+        let image_cache = ImageCache::new(
+            page_sets_transfer_functions,
+            bands.budget.cache_bytes,
+            bands.budget.stop.clone(),
+        );
         Self {
             bands: Rc::new(bands),
             interpreter_cache: InterpreterCache::new(),

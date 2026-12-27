@@ -4,6 +4,7 @@
 //! That suits a screen. A job that writes a file must know it.
 use std::borrow::Cow;
 
+use evb_pdf_wasm_support::NativeErrorCode;
 use hayro_interpret::hayro_syntax::object::{Dict, Object, Stream};
 use zune_jpeg::zune_core::{bytestream::ZCursor, options::DecoderOptions};
 use zune_jpeg::JpegDecoder;
@@ -349,20 +350,21 @@ fn jpeg_is_cut(data: &[u8], width: u32, height: u32, budget: &ImageBudget) -> bo
         .set_max_height(usize::from(u16::MAX))
         .set_strict_mode(true);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data.as_slice()), options);
+    jpeg::stop_with(&mut decoder, &budget.stop);
     // A few rows at a time: a large picture does not fit in memory as a whole.
     let mut rows = decoder.scanline_output();
     let height = u16_at(&data, frame + 5).unwrap_or(0);
     jpeg::skip_to(&mut rows, height, budget).is_err_and(|error| {
-        // A strict decoder also refuses whole pictures that break other rules.
-        !has_end
-            || [
-                "Premature marker",
-                "No more bytes left",
-                "Exhausted data",
-                "Missing JPEG rows",
-            ]
-            .iter()
-            .any(|cause| error.message.contains(cause))
+        error.code != NativeErrorCode::Timeout
+            && (!has_end
+                || [
+                    "Premature marker",
+                    "No more bytes left",
+                    "Exhausted data",
+                    "Missing JPEG rows",
+                ]
+                .iter()
+                .any(|cause| error.message.contains(cause)))
     })
 }
 

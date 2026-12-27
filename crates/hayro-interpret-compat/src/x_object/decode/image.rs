@@ -1,9 +1,11 @@
 use super::mask::decode_mask;
-use super::{DecodeContext, decode_context, decode_u8_samples, fix_image_length, unpack_samples};
+use super::{
+    DecodeContext, PART_PIXELS, decode_context, decode_u8_samples, fix_image_length, unpack_samples,
+};
 use crate::color::{ColorComponents, ToLuma, ToRgb};
 use crate::interpret::state::ActiveTransferFunction;
 use crate::x_object::image::ImageXObject;
-use crate::{ImageData, LumaData, RgbData};
+use crate::{ImageData, LumaData, RgbData, Stop};
 use hayro_syntax::object::Stream;
 use hayro_syntax::object::dict::keys::*;
 use smallvec::SmallVec;
@@ -44,7 +46,13 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
 
     fn decode(mut self) -> Option<DecodedImage> {
         let mut image = self.decode_image()?;
+        if self.obj.stop.wanted() {
+            return None;
+        }
         let alpha = self.decode_alpha(&mut image);
+        if self.obj.stop.wanted() {
+            return None;
+        }
 
         Some(DecodedImage { image, alpha })
     }
@@ -100,8 +108,17 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             }
 
             if invert {
-                for value in self.ctx.decoded.data.to_mut() {
-                    *value = 255 - *value;
+                for chunk in self
+                    .ctx
+                    .decoded
+                    .data
+                    .to_mut()
+                    .chunks_mut(PART_PIXELS * num_components)
+                {
+                    if self.obj.stop.wanted() {
+                        return None;
+                    }
+                    chunk.iter_mut().for_each(|v| *v = 255 - *v);
                 }
             }
 
@@ -114,6 +131,7 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
                 &self.ctx.color_space,
                 self.ctx.bits_per_component,
                 &self.ctx.decode_arr,
+                &self.obj.stop,
             )?;
 
             fix_image_length(
@@ -127,17 +145,29 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             components
         };
 
-        if self
+        let (space, stop) = (&self.ctx.color_space, &self.obj.stop);
+        let mut to_luma_ok = self
             .obj
             .transfer_function
             .as_ref()
             .is_none_or(|t| matches!(t, ActiveTransferFunction::Single(_)))
-            && self.ctx.color_space.to_luma(&mut components).is_some()
-        {
-            if let Some(transfer_function) = &self.obj.transfer_function {
-                transfer_function.apply_to(&mut components);
+            && num_components == 1;
+        if to_luma_ok && !space.is_identity_luma() {
+            for (i, chunk) in components.chunks_mut(PART_PIXELS).enumerate() {
+                if stop.wanted() {
+                    return None;
+                }
+                if space.to_luma(chunk).is_none() {
+                    if i > 0 {
+                        return None;
+                    }
+                    to_luma_ok = false;
+                    break;
+                }
             }
-
+        }
+        if to_luma_ok {
+            self.apply_transfer_function(&mut components, 1)?;
             return Some(ImageData::Luma(LumaData {
                 data: components,
                 width: self.ctx.width,
@@ -148,22 +178,40 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         }
 
         let mut rgb_data = self.convert_to_rgb(components)?;
-
-        self.apply_transfer_function(&mut rgb_data);
-
+        self.apply_transfer_function(&mut rgb_data.data, 3)?;
         Some(ImageData::Rgb(rgb_data))
     }
 
     fn convert_to_rgb(&self, mut decoded: Vec<u8>) -> Option<RgbData> {
-        if self
-            .ctx
-            .color_space
-            .convert_in_place(&mut decoded)
-            .is_none()
-        {
-            let mut output = vec![0; self.ctx.width as usize * self.ctx.height as usize * 3];
-            self.ctx.color_space.convert(&decoded, &mut output)?;
-            decoded = output;
+        let (space, stop) = (&self.ctx.color_space, &self.obj.stop);
+        if !space.is_identity_rgb() {
+            let part = PART_PIXELS * space.num_components() as usize;
+            let mut in_place = true;
+            for (i, chunk) in decoded.chunks_mut(part).enumerate() {
+                if stop.wanted() {
+                    return None;
+                }
+                if space.convert_in_place(chunk).is_none() {
+                    if i > 0 {
+                        return None;
+                    }
+                    in_place = false;
+                    break;
+                }
+            }
+            if !in_place {
+                let mut output = vec![0; self.ctx.width as usize * self.ctx.height as usize * 3];
+                for (src, dst) in decoded.chunks(part).zip(output.chunks_mut(PART_PIXELS * 3)) {
+                    if stop.wanted() {
+                        return None;
+                    }
+                    space.convert(src, dst)?;
+                }
+                decoded = output;
+            }
+        }
+        if stop.wanted() {
+            return None;
         }
 
         Some(RgbData {
@@ -175,10 +223,16 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         })
     }
 
-    fn apply_transfer_function(&self, rgb_data: &mut RgbData) {
-        if let Some(transfer_function) = &self.obj.transfer_function {
-            transfer_function.apply_to(&mut rgb_data.data);
+    fn apply_transfer_function(&self, data: &mut [u8], channels: usize) -> Option<()> {
+        if let Some(tf) = &self.obj.transfer_function {
+            for chunk in data.chunks_mut(PART_PIXELS * channels) {
+                if self.obj.stop.wanted() {
+                    return None;
+                }
+                tf.apply_to(chunk);
+            }
         }
+        Some(())
     }
 
     fn decode_alpha(&mut self, image: &mut ImageData) -> Option<LumaData> {
@@ -186,7 +240,7 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             && alpha.width == self.ctx.width
             && alpha.height == self.ctx.height
         {
-            unpremultiply(image, &alpha.data, &matte_rgb);
+            unpremultiply(image, &alpha.data, &matte_rgb, &self.obj.stop)?;
 
             return Some(alpha);
         }
@@ -215,7 +269,7 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             .get::<Stream<'_>>(SMASK)
             .or_else(|| dict.get::<Stream<'_>>(MASK))
         {
-            let obj = ImageXObject::new_mask(&s_mask, &self.obj.warning_sink, &self.obj.cache)?;
+            let obj = self.mask_object(&s_mask)?;
 
             decode_mask(&obj, self.target_dimension).map(|decoded| decoded.luma)
         } else if self.color_key_mask.is_some() {
@@ -225,6 +279,15 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         } else {
             None
         }
+    }
+
+    fn mask_object(&self, mask: &Stream<'b>) -> Option<ImageXObject<'b>> {
+        ImageXObject::new_mask(
+            mask,
+            &self.obj.warning_sink,
+            &self.obj.cache,
+            &self.obj.stop,
+        )
     }
 
     fn resolve_matte(&self) -> Option<(LumaData, [u8; 3])> {
@@ -239,7 +302,7 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         let mut matte_rgb = [0_u8; 3];
         self.ctx.color_space.convert_values(&matte, &mut matte_rgb);
 
-        let mask_obj = ImageXObject::new_mask(&s_mask, &self.obj.warning_sink, &self.obj.cache)?;
+        let mask_obj = self.mask_object(&s_mask)?;
         let alpha = decode_mask(&mask_obj, self.target_dimension)?.luma;
 
         Some((alpha, matte_rgb))
@@ -257,16 +320,21 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         )?;
         let mut data = Vec::with_capacity(self.ctx.width as usize * self.ctx.height as usize);
 
-        for pixel in components.chunks_exact(num_components) {
-            let mut value = 0;
-
-            for (component, min_max) in pixel.iter().zip(color_key_mask.as_chunks::<2>().0) {
-                if *component > min_max[1] || *component < min_max[0] {
-                    value = 255;
-                }
+        for chunk in components.chunks(PART_PIXELS * num_components) {
+            if self.obj.stop.wanted() {
+                return None;
             }
+            for pixel in chunk.chunks_exact(num_components) {
+                let mut value = 0;
 
-            data.push(value);
+                for (component, min_max) in pixel.iter().zip(color_key_mask.as_chunks::<2>().0) {
+                    if *component > min_max[1] || *component < min_max[0] {
+                        value = 255;
+                    }
+                }
+
+                data.push(value);
+            }
         }
 
         let mut height = self.ctx.height;
@@ -282,29 +350,50 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
     }
 }
 
-fn unpremultiply(image: &mut ImageData, alpha: &[u8], matte_rgb: &[u8]) {
+fn unpremultiply(image: &mut ImageData, alpha: &[u8], matte_rgb: &[u8], stop: &Stop) -> Option<()> {
     match image {
         ImageData::Rgb(rgb) => {
-            for (pixel, &a) in rgb.data.as_chunks_mut::<3>().0.iter_mut().zip(alpha.iter()) {
-                if a == 0 {
-                    continue;
+            for (pixels, alphas) in rgb
+                .data
+                .as_chunks_mut::<3>()
+                .0
+                .chunks_mut(PART_PIXELS)
+                .zip(alpha.chunks(PART_PIXELS))
+            {
+                if stop.wanted() {
+                    return None;
                 }
-                let inv_alpha = 255.0 / a as f32;
-                for (c, &m) in pixel.iter_mut().zip(matte_rgb.iter()) {
-                    let m = m as f32;
-                    *c = (m + (*c as f32 - m) * inv_alpha) as u8;
+                for (pixel, &a) in pixels.iter_mut().zip(alphas.iter()) {
+                    if a == 0 {
+                        continue;
+                    }
+                    let inv_alpha = 255.0 / a as f32;
+                    for (c, &m) in pixel.iter_mut().zip(matte_rgb.iter()) {
+                        let m = m as f32;
+                        *c = (m + (*c as f32 - m) * inv_alpha) as u8;
+                    }
                 }
             }
         }
         ImageData::Luma(luma) => {
             let m = matte_rgb[0] as f32;
-            for (c, &a) in luma.data.iter_mut().zip(alpha.iter()) {
-                if a == 0 {
-                    continue;
+            for (pixels, alphas) in luma
+                .data
+                .chunks_mut(PART_PIXELS)
+                .zip(alpha.chunks(PART_PIXELS))
+            {
+                if stop.wanted() {
+                    return None;
                 }
-                let inv_alpha = 255.0 / a as f32;
-                *c = (m + (*c as f32 - m) * inv_alpha) as u8;
+                for (c, &a) in pixels.iter_mut().zip(alphas.iter()) {
+                    if a == 0 {
+                        continue;
+                    }
+                    let inv_alpha = 255.0 / a as f32;
+                    *c = (m + (*c as f32 - m) * inv_alpha) as u8;
+                }
             }
         }
     }
+    Some(())
 }

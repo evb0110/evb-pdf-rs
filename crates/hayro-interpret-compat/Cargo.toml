@@ -80,6 +80,13 @@ version = "1"
 [dependencies.smallvec]
 version = "1"
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies.zune-jpeg]
+version = "=0.5.16-rc4"
+git = "https://github.com/etemesi254/zune-image"
+rev = "8fa2e50c31750f50768bd2eb919f4b7fc0c9e745"
+default-features = false
+features = ["std", "neon", "x86"]
+
 [dev-dependencies.image]
 version = "0.25"
 features = ["png"]

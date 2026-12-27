@@ -48,6 +48,8 @@ pub struct InterpreterSettings {
     pub warning_sink: WarningSinkFn,
     /// Which parts of a page should be rendered.
     pub render_content: RenderContent,
+    /// Tells long work to stop because nobody wants its result any more.
+    pub stop: crate::Stop,
 }
 
 impl Default for InterpreterSettings {
@@ -66,6 +68,7 @@ impl Default for InterpreterSettings {
             cmap_resolver: Arc::new(|_| None),
             warning_sink: Arc::new(|_| {}),
             render_content: RenderContent::all(),
+            stop: crate::Stop::default(),
         }
     }
 }
@@ -107,9 +110,13 @@ pub fn interpret_page<'a>(
     }
 
     if render_content.contains(RenderContent::ANNOTATIONS)
+        && !context.settings.stop.wanted()
         && let Some(annot_arr) = page.raw().get::<Array<'_>>(ANNOTS)
     {
         for annot in annot_arr.filter_iter::<Dict<'_>>() {
+            if context.settings.stop.wanted() {
+                break;
+            }
             interpret_annotation(&annot, resources, context, device);
         }
     }
@@ -189,6 +196,7 @@ pub fn draw_single_image_xobject<'a>(
 ) -> bool {
     let cache = context.interpreter_cache.object_cache.clone();
     let warning_sink = context.settings.warning_sink.clone();
+    let stop = context.settings.stop.clone();
     let transfer_function = context.compositing().transfer_function.clone();
     let Some(x_object) = ImageXObject::new(
         stream,
@@ -196,6 +204,7 @@ pub fn draw_single_image_xobject<'a>(
         &warning_sink,
         &cache,
         transfer_function,
+        &stop,
     ) else {
         return false;
     };
@@ -235,6 +244,9 @@ pub fn interpret_with_continuation<'a, 'b, D: Device<'a>>(
     context.save_state();
 
     loop {
+        if context.settings.stop.wanted() {
+            break;
+        }
         let Some(op) = ops.next() else {
             let Some(chunk) = next(device) else { break };
             ops = chunk;
@@ -622,12 +634,14 @@ pub fn interpret_with_continuation<'a, 'b, D: Device<'a>>(
                 let warning_sink = context.settings.warning_sink.clone();
                 let transfer_function = context.compositing().transfer_function.clone();
                 if let Some(x_object) = resources.get_x_object(x.0).and_then(|s| {
+                    let stop = context.settings.stop.clone();
                     XObject::new(
                         &s,
                         |name| context.get_color_space(resources, name),
                         &warning_sink,
                         &cache,
                         transfer_function.clone(),
+                        &stop,
                     )
                 }) {
                     x_object.draw(resources, context, device);
@@ -635,6 +649,7 @@ pub fn interpret_with_continuation<'a, 'b, D: Device<'a>>(
             }
             TypedInstruction::InlineImage(i) => {
                 let warning_sink = context.settings.warning_sink.clone();
+                let stop = context.settings.stop.clone();
                 let transfer_function = context.compositing().transfer_function.clone();
                 let cache = context.interpreter_cache.object_cache.clone();
                 if let Some(x_object) = ImageXObject::new(
@@ -643,6 +658,7 @@ pub fn interpret_with_continuation<'a, 'b, D: Device<'a>>(
                     &warning_sink,
                     &cache,
                     transfer_function,
+                    &stop,
                 ) {
                     x_object.draw(context, device);
                 }

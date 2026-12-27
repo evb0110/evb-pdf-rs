@@ -1048,7 +1048,9 @@ impl<'a> TileDevice<'a> {
             Some(decoded) => decoded,
             None => {
                 let Some(decoded) = decode_raster_for_cache(self.global, &r, target) else {
-                    self.decode_failed = true;
+                    if !self.global.bands.budget.stop.happened() {
+                        self.decode_failed = true;
+                    }
                     return;
                 };
                 match key {
@@ -1787,6 +1789,9 @@ impl<'a> TileDevice<'a> {
     }
 
     fn finish(self) -> TileRenderOutput {
+        if self.global.bands.budget.stop.happened() || self.global.bands.budget.stop.wanted() {
+            return TileRenderOutput::Direct(Vec::new());
+        }
         match self.state {
             DirectState::Clean { .. } => {
                 let fill = match self.background {
@@ -1835,7 +1840,13 @@ impl<'a> TileDevice<'a> {
 
 impl<'a> Device<'a> for TileDevice<'_> {
     fn draw_image(&mut self, image: hayro_interpret::Image<'a, '_>, props: ImageDrawProps<'a>) {
+        if self.global.bands.budget.stop.wanted() {
+            return;
+        }
         self.global.bands.note_draw(&image);
+        if self.global.bands.budget.stop.wanted() {
+            return;
+        }
         // Off-tile images have no effect; skip without materializing Vello.
         let local = Rect::new(
             0.0,
@@ -2320,9 +2331,14 @@ pub(crate) fn render_tile_into<'a>(
     {
         let mut slot = cache.cover_image.borrow_mut();
         if slot.is_none() {
-            *slot = Some(detect_cover_image(page, crop_box, cache));
+            let detected = detect_cover_image(page, crop_box, cache);
+            if !cache.bands.budget.stop.happened() && !cache.bands.budget.stop.wanted() {
+                *slot = Some(detected.clone());
+            }
+            detected
+        } else {
+            slot.as_ref().and_then(|c| c.clone())
         }
-        slot.as_ref().and_then(|c| c.clone())
     } else {
         None
     };
@@ -2348,7 +2364,10 @@ pub(crate) fn render_tile_into<'a>(
                 &mut state,
                 &mut device,
             );
-            if drawn && !device.decode_failed {
+            if (drawn && !device.decode_failed)
+                || cache.bands.budget.stop.happened()
+                || cache.bands.budget.stop.wanted()
+            {
                 return device.finish();
             }
             // Image failed to instantiate or decode: disable fast path and fall back

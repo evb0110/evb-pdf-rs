@@ -6,7 +6,7 @@ use crate::color::ColorSpace;
 use crate::context::Context;
 use crate::device::Device;
 use crate::interpret::state::ActiveTransferFunction;
-use crate::{BlendMode, CacheKey, Image, ImageDrawProps, RasterImage, StencilImage};
+use crate::{BlendMode, CacheKey, Image, ImageDrawProps, RasterImage, StencilImage, Stop};
 use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::{Name, Object, Stream};
 use kurbo::Affine;
@@ -22,6 +22,7 @@ pub(crate) struct ImageXObject<'a> {
     pub(crate) stream: Stream<'a>,
     pub(crate) transfer_function: Option<ActiveTransferFunction>,
     pub(crate) warning_sink: WarningSinkFn,
+    pub(crate) stop: Stop,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,6 +45,7 @@ impl<'a> ImageXObject<'a> {
         warning_sink: &WarningSinkFn,
         cache: &Cache,
         transfer_function: Option<ActiveTransferFunction>,
+        stop: &Stop,
     ) -> Option<Self> {
         Self::new_inner(
             stream,
@@ -52,6 +54,7 @@ impl<'a> ImageXObject<'a> {
             cache,
             ImageKind::Image,
             transfer_function,
+            stop,
         )
     }
 
@@ -59,8 +62,17 @@ impl<'a> ImageXObject<'a> {
         stream: &Stream<'a>,
         warning_sink: &WarningSinkFn,
         cache: &Cache,
+        stop: &Stop,
     ) -> Option<Self> {
-        Self::new_inner(stream, |_| None, warning_sink, cache, ImageKind::Mask, None)
+        Self::new_inner(
+            stream,
+            |_| None,
+            warning_sink,
+            cache,
+            ImageKind::Mask,
+            None,
+            stop,
+        )
     }
 
     fn new_inner(
@@ -70,6 +82,7 @@ impl<'a> ImageXObject<'a> {
         cache: &Cache,
         mut kind: ImageKind,
         transfer_function: Option<ActiveTransferFunction>,
+        stop: &Stop,
     ) -> Option<Self> {
         let dict = stream.dict();
 
@@ -122,11 +135,12 @@ impl<'a> ImageXObject<'a> {
             interpolate,
             stream: stream.clone(),
             kind,
+            stop: stop.clone(),
         })
     }
 
     pub(crate) fn draw<'b>(&self, context: &mut Context<'b>, device: &mut impl Device<'b>) {
-        if !context.ocg_state.is_visible() {
+        if self.stop.wanted() || !context.ocg_state.is_visible() {
             return;
         }
 

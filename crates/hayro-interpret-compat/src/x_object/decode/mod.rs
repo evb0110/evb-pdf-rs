@@ -1,19 +1,24 @@
+#[cfg(not(target_family = "wasm"))]
+mod codec;
 mod image;
 mod mask;
 
 pub(crate) use image::{DecodedImage, decode_image};
 pub(crate) use mask::{DecodedMask, decode_mask};
 
-use crate::InterpreterWarning;
 use crate::color::ColorSpace;
 use crate::function::interpolate;
 use crate::x_object::image::{ImageKind, ImageXObject};
+use crate::{InterpreterWarning, Stop};
 use hayro_syntax::bit_reader::BitReader;
 use hayro_syntax::object::Array;
 use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::stream::{FilterResult, ImageColorSpace, ImageDecodeParams};
 use smallvec::SmallVec;
 use std::iter;
+
+/// Pixel chunk size between cooperative stop checks in post-decode passes.
+pub(super) const PART_PIXELS: usize = 1 << 16;
 
 struct DecodeContext<'a> {
     decoded: FilterResult<'a>,
@@ -45,11 +50,22 @@ fn decode_context<'a>(
         height: obj.height(),
     };
 
+    #[cfg(not(target_family = "wasm"))]
+    let decoded = codec::decode(&obj.stream, &decode_params, &obj.stop).or_else(|| {
+        if !obj.stop.happened() && !obj.stop.wanted() {
+            (obj.warning_sink)(InterpreterWarning::ImageDecodeFailure);
+        }
+        None
+    })?;
+    #[cfg(target_family = "wasm")]
     let decoded = obj
         .stream
         .decoded_image(&decode_params)
         .map_err(|_| (obj.warning_sink)(InterpreterWarning::ImageDecodeFailure))
         .ok()?;
+    if obj.stop.wanted() {
+        return None;
+    }
 
     let (mut scale_x, mut scale_y) = (1.0, 1.0);
 
@@ -145,6 +161,7 @@ fn decode_u8_samples(
     color_space: &ColorSpace,
     bits_per_component: u8,
     decode: &[(f32, f32)],
+    stop: &Stop,
 ) -> Option<Vec<u8>> {
     let source_max = 2.0_f32.powi(bits_per_component as i32) - 1.0;
     let num_components = color_space.num_components() as usize;
@@ -182,18 +199,18 @@ fn decode_u8_samples(
                 })
                 .collect::<Option<Vec<_>>>()?;
 
-            Some(if bits_per_component == 8 {
-                decode_8bit_samples(data, num_components, &lut)
+            if bits_per_component == 8 {
+                decode_8bit_samples(data, num_components, &lut, stop)
             } else {
-                decode_packed_samples(
+                Some(decode_packed_samples(
                     data,
                     width,
                     height,
                     num_components,
                     bits_per_component,
                     &lut,
-                )
-            })
+                ))
+            }
         }
         1..16 => {
             let mut buf = Vec::with_capacity(capacity);
@@ -228,19 +245,28 @@ fn decode_u8_samples(
     }
 }
 
-fn decode_8bit_samples(data: &[u8], num_components: usize, lut: &[u8]) -> Vec<u8> {
-    if num_components == 1 {
-        return data.iter().map(|value| lut[*value as usize]).collect();
-    }
-
-    let mut buf = Vec::with_capacity(data.len());
-    for pixel in data.chunks(num_components) {
-        for (component, value) in pixel.iter().enumerate() {
-            buf.push(lut[component * 256 + *value as usize]);
+fn decode_8bit_samples(
+    data: &[u8],
+    num_components: usize,
+    lut: &[u8],
+    stop: &Stop,
+) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(data.len());
+    for chunk in data.chunks(PART_PIXELS * num_components) {
+        if stop.wanted() {
+            return None;
+        }
+        if num_components == 1 {
+            decoded.extend(chunk.iter().map(|v| lut[*v as usize]));
+        } else {
+            for pixel in chunk.chunks(num_components) {
+                for (c, v) in pixel.iter().enumerate() {
+                    decoded.push(lut[c * 256 + *v as usize]);
+                }
+            }
         }
     }
-
-    buf
+    Some(decoded)
 }
 
 fn decode_packed_samples(

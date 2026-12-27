@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
-use hayro_interpret::{Image, InterpreterWarning, WarningSinkFn};
+use hayro_interpret::{Image, InterpreterWarning, Stop, WarningSinkFn};
 use zlib_rs::{Inflate, InflateFlush, Status};
 
 use crate::codec_cut::{is_cut, planes};
@@ -43,20 +43,20 @@ pub struct ImageBudget {
     pub(crate) cache_bytes: Option<usize>,
     pub(crate) content_bytes: usize,
     job: bool,
-    cancelled: Option<Rc<dyn Fn() -> bool>>,
+    pub(crate) stop: Stop,
     file: Option<Rc<FileImage>>,
 }
 
 impl ImageBudget {
     /// Maximum aggregate sample bytes to validate on open or process in one tile.
-    pub fn new(max_bytes: usize, cancelled: impl Fn() -> bool + 'static) -> Self {
+    pub fn new(max_bytes: usize, cancelled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self {
             max_bytes,
             scan_bytes: 0,
             cache_bytes: None,
             content_bytes: 0,
             job: false,
-            cancelled: Some(Rc::new(cancelled)),
+            stop: Stop::new(cancelled),
             file: None,
         }
     }
@@ -142,14 +142,15 @@ impl ImageBudget {
     }
 
     pub(crate) fn check(&self) -> Result<(), NativeError> {
-        if self.cancelled.as_ref().is_some_and(|cancel| cancel()) {
-            return Err(NativeError::new(
-                NativeErrorCode::Timeout,
-                "Image request cancelled",
-            ));
+        if self.stop.wanted() {
+            return Err(cancelled());
         }
         Ok(())
     }
+}
+
+pub(crate) fn cancelled() -> NativeError {
+    NativeError::new(NativeErrorCode::Timeout, "Image request cancelled")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -427,11 +428,12 @@ impl Bands {
     }
 
     /// For another thread that draws strips of the same page.
-    pub fn with_partial(partial: HashMap<ObjectIdentifier, bool>, job: bool) -> Self {
+    pub fn with_partial(partial: HashMap<ObjectIdentifier, bool>, job: bool, stop: Stop) -> Self {
         Self {
             partial: RefCell::new(partial),
             ..Self::new(ImageBudget {
                 job,
+                stop,
                 ..ImageBudget::default()
             })
         }
@@ -455,6 +457,9 @@ impl Bands {
     /// Every draw of a picture passes here, even one that misses the tile:
     /// where rows are missing, nothing else tells that they were there.
     pub fn note_draw(&self, image: &Image<'_, '_>) {
+        if self.budget.stop.wanted() {
+            return;
+        }
         let stream = image.stream();
         let id = stream.dict().obj_id();
         let known = id.and_then(|id| self.partial.borrow().get(&id).copied());
@@ -505,7 +510,7 @@ impl Bands {
             return false;
         }
         // The range belongs to the prepared page. Refresh only request state.
-        self.budget.cancelled.clone_from(&budget.cancelled);
+        self.budget.stop.clone_from(&budget.stop);
         true
     }
 
@@ -569,7 +574,9 @@ impl Bands {
     }
 
     pub fn finish_tile(&self) -> Result<(), NativeError> {
-        self.error.take().map_or(Ok(()), Err)
+        let error = self.error.take();
+        self.budget.check()?;
+        error.map_or(Ok(()), Err)
     }
 
     pub fn charge(&self, layout: Layout) -> Result<(), NativeError> {
@@ -613,7 +620,7 @@ impl Bands {
             )));
         }
         self.budget.check()?;
-        jpeg::decoder(&stream.raw_data(), layout)?;
+        jpeg::decoder(&stream.raw_data(), layout, &self.budget.stop)?;
         self.layouts.insert(id, layout);
         Ok(true)
     }

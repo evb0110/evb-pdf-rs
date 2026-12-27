@@ -475,6 +475,7 @@ dependencies = [
  "rustc-hash",
  "siphasher",
  "smallvec",
+ "zune-jpeg 0.5.16-rc4",
 ]
 
 [[package]]

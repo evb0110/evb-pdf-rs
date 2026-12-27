@@ -1254,12 +1254,26 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
 /// question whether the picture is cut reads its data.
 #[test]
 fn a_request_can_be_cancelled_while_a_large_jpeg_is_judged() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
     let jpeg = miniz_oxide::inflate::decompress_to_vec_zlib(include_bytes!(
         "../tests/fixtures/large-red-blue.jpg.zlib"
     ))
     .unwrap();
     // Allowed budget checks before the request is cancelled.
-    let left = std::rc::Rc::new(std::cell::Cell::new(usize::MAX));
+    let left = Arc::new(AtomicUsize::new(usize::MAX));
+    let budget = || {
+        let left = left.clone();
+        super::ImageBudget::new(128 << 20, move || {
+            left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            })
+            .unwrap()
+                <= 1
+        })
+    };
     let open = |jpeg: &[u8]| {
         let pdf = page_pdf(
             vec![stream(
@@ -1270,12 +1284,7 @@ fn a_request_can_be_cancelled_while_a_large_jpeg_is_judged() {
             "/XObject << /Im 1 0 R >>",
             "q 500 0 0 1600 0 0 cm /Im Do Q",
         );
-        let left = left.clone();
-        let budget = super::ImageBudget::new(128 << 20, move || {
-            left.set(left.get().saturating_sub(1));
-            left.get() == 0
-        });
-        SinglePageSlice::open_with_image_budget(pdf, budget).unwrap()
+        SinglePageSlice::open_with_image_budget(pdf, budget()).unwrap()
     };
     let render = |page: &mut SinglePageSlice| {
         let matrix = [1.0, 0.0, 0.0, -1.0, -600.0, 1600.0];
@@ -1284,11 +1293,12 @@ fn a_request_can_be_cancelled_while_a_large_jpeg_is_judged() {
     // Without its end marker the picture has to be decoded.
     for (len, cut) in [(jpeg.len() - 2, false), (jpeg.len() / 2, true)] {
         let mut page = open(&jpeg[..len]);
-        left.set(10);
+        left.store(10, Ordering::Relaxed);
         let error = render(&mut page).expect_err("cancelled");
         assert_eq!(error.code, NativeErrorCode::Timeout);
         // The next request does not take that for a verdict.
-        left.set(usize::MAX);
+        left.store(usize::MAX, Ordering::Relaxed);
+        assert!(page.reuse_with_image_budget(&budget()));
         assert_eq!(render(&mut page).unwrap().shown().1, cut);
     }
 }
@@ -1370,4 +1380,470 @@ fn a_blend_after_an_early_part_still_sees_all_of_the_backdrop() {
             TileBackground::OpaqueWhite,
         );
     }
+}
+
+/// Minimal valid JPEG encoder (DC-only 8x8 blocks, 1x1 sampling) for deterministic
+/// cooperative-cancellation tests across baseline, progressive, CMYK/YCCK, and grayscale.
+fn synthetic_jpeg(
+    width: u16,
+    height: u16,
+    comps: u8,
+    progressive: bool,
+    adobe_transform: Option<u8>,
+) -> Vec<u8> {
+    struct BitOut<'a> {
+        out: &'a mut Vec<u8>,
+        buf: u32,
+        bits: u8,
+    }
+    impl BitOut<'_> {
+        fn put(&mut self, code: u16, len: u8) {
+            self.buf = (self.buf << len) | u32::from(code);
+            self.bits += len;
+            while self.bits >= 8 {
+                self.bits -= 8;
+                let byte = ((self.buf >> self.bits) & 0xff) as u8;
+                self.out.push(byte);
+                if byte == 0xff {
+                    self.out.push(0x00);
+                }
+            }
+        }
+        fn flush(&mut self) {
+            if self.bits > 0 {
+                let pad = 8 - self.bits;
+                self.put((1u16 << pad) - 1, pad);
+            }
+        }
+    }
+    // Standard Annex K DC luminance codes for categories 0..=11.
+    const DC_CODE: [(u16, u8); 12] = [
+        (0b00, 2),
+        (0b010, 3),
+        (0b011, 3),
+        (0b100, 3),
+        (0b101, 3),
+        (0b110, 3),
+        (0b1110, 4),
+        (0b11110, 5),
+        (0b111110, 6),
+        (0b1111110, 7),
+        (0b11111110, 8),
+        (0b111111110, 9),
+    ];
+    let emit_dc = |bw: &mut BitOut<'_>, diff: i16| {
+        let abs = diff.unsigned_abs();
+        let cat = if abs == 0 {
+            0
+        } else {
+            (16 - abs.leading_zeros()) as usize
+        };
+        let (code, len) = DC_CODE[cat];
+        bw.put(code, len);
+        if cat > 0 {
+            let amp = if diff < 0 {
+                (diff + ((1 << cat) - 1)) as u16
+            } else {
+                diff as u16
+            };
+            bw.put(amp, cat as u8);
+        }
+    };
+    let dc_val = |bx: usize, by: usize, c: usize, bw_blocks: usize, bh_blocks: usize| -> i16 {
+        let right = bx >= bw_blocks / 2;
+        let bottom = by >= bh_blocks / 2;
+        match (c, right, bottom) {
+            (0, false, false) => 64,
+            (0, true, false) => -48,
+            (0, false, true) => 16,
+            (0, true, true) => -80,
+            (1, false, false) => -60,
+            (1, true, false) => 70,
+            (1, false, true) => -20,
+            (1, true, true) => 40,
+            (2, false, false) => 50,
+            (2, true, false) => -30,
+            (2, false, true) => 80,
+            (2, true, true) => -50,
+            _ => {
+                if right ^ bottom {
+                    30
+                } else {
+                    -30
+                }
+            }
+        }
+    };
+
+    let mut out = vec![0xff, 0xd8];
+    if let Some(transform) = adobe_transform {
+        out.extend_from_slice(&[
+            0xff, 0xee, 0x00, 0x0e, b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, transform,
+        ]);
+    }
+    // DQT table 0: q[0] = 8 so DC coeff maps directly to sample - 128.
+    out.extend_from_slice(&[0xff, 0xdb, 0x00, 0x43, 0x00, 8]);
+    out.extend(std::iter::repeat_n(1u8, 63));
+    // SOF0 (baseline) or SOF2 (progressive), 1x1 sampling for all components.
+    let sof_marker = if progressive { 0xc2 } else { 0xc0 };
+    let sof_len = 8 + 3 * u16::from(comps);
+    out.extend_from_slice(&[0xff, sof_marker]);
+    out.extend_from_slice(&sof_len.to_be_bytes());
+    out.push(8);
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&width.to_be_bytes());
+    out.push(comps);
+    for c in 1..=comps {
+        out.extend_from_slice(&[c, 0x11, 0]);
+    }
+    // DHT DC table 0.
+    out.extend_from_slice(&[
+        0xff, 0xc4, 0x00, 31, 0x00, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4,
+        5, 6, 7, 8, 9, 10, 11,
+    ]);
+    // DHT AC table 0: 00 = EOB (0x00), 01 = ZRL (0xf0).
+    out.extend_from_slice(&[
+        0xff, 0xc4, 0x00, 21, 0x10, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0xf0,
+    ]);
+
+    let bw_blocks = usize::from(width).div_ceil(8);
+    let bh_blocks = usize::from(height).div_ceil(8);
+    let comps_usize = usize::from(comps);
+    if !progressive {
+        let sos_len = 6 + 2 * u16::from(comps);
+        out.extend_from_slice(&[0xff, 0xda]);
+        out.extend_from_slice(&sos_len.to_be_bytes());
+        out.push(comps);
+        for c in 1..=comps {
+            out.extend_from_slice(&[c, 0x00]);
+        }
+        out.extend_from_slice(&[0, 63, 0]);
+        let mut bw = BitOut {
+            out: &mut out,
+            buf: 0,
+            bits: 0,
+        };
+        let mut prev = [0i16; 4];
+        for by in 0..bh_blocks {
+            for bx in 0..bw_blocks {
+                for (c, prev_dc) in prev.iter_mut().enumerate().take(comps_usize) {
+                    let v = dc_val(bx, by, c, bw_blocks, bh_blocks);
+                    emit_dc(&mut bw, v - *prev_dc);
+                    *prev_dc = v;
+                    bw.put(0b00, 2); // AC EOB
+                }
+            }
+        }
+        bw.flush();
+    } else {
+        // Scan 1: interleaved DC scan (Ss=0, Se=0).
+        let sos_len = 6 + 2 * u16::from(comps);
+        out.extend_from_slice(&[0xff, 0xda]);
+        out.extend_from_slice(&sos_len.to_be_bytes());
+        out.push(comps);
+        for c in 1..=comps {
+            out.extend_from_slice(&[c, 0x00]);
+        }
+        out.extend_from_slice(&[0, 0, 0]);
+        let mut bw = BitOut {
+            out: &mut out,
+            buf: 0,
+            bits: 0,
+        };
+        let mut prev = [0i16; 4];
+        for by in 0..bh_blocks {
+            for bx in 0..bw_blocks {
+                for (c, prev_dc) in prev.iter_mut().enumerate().take(comps_usize) {
+                    let v = dc_val(bx, by, c, bw_blocks, bh_blocks);
+                    emit_dc(&mut bw, v - *prev_dc);
+                    *prev_dc = v;
+                }
+            }
+        }
+        bw.flush();
+        // Scans 2..: per-component AC scan (Ss=1, Se=63).
+        for c in 1..=comps {
+            out.extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 1, c, 0x00, 1, 63, 0]);
+            let mut bw = BitOut {
+                out: &mut out,
+                buf: 0,
+                bits: 0,
+            };
+            for _ in 0..(bw_blocks * bh_blocks) {
+                bw.put(0b00, 2); // AC EOB
+            }
+            bw.flush();
+        }
+    }
+    out.extend_from_slice(&[0xff, 0xd9]);
+    out
+}
+
+fn gated_jpeg_stop_case(
+    label: &str,
+    pdf: &[u8],
+    bg: TileBackground,
+    stop_polls: &[usize],
+    require_empty_cache: bool,
+) -> (usize, Vec<u8>) {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let matrix = [1.0, 0.0, 0.0, -1.0, 0.0, 128.0];
+    // 1. Uncancelled baseline run: count exact polls and verify byte-identical stock hayro parity.
+    let probe_polls = Arc::new(AtomicUsize::new(0));
+    let p = probe_polls.clone();
+    let mut baseline = SinglePageSlice::open_with_image_budget(
+        pdf.to_vec(),
+        super::ImageBudget::new(128 << 20, move || {
+            p.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    let expected = baseline
+        .render_tile(128, 128, bg, matrix)
+        .unwrap()
+        .complete()
+        .unwrap_or_else(|e| panic!("{label}: uncancelled render marked partial: {e:?}"));
+    let total_polls = probe_polls.load(Ordering::Relaxed);
+    assert!(
+        total_polls > 12,
+        "{label}: expected > 12 cooperative stop polls, got {total_polls}"
+    );
+    assert_tiles_match_stock(&mut baseline, pdf, (128.0, 128.0), 1.0, (1, 1), bg);
+
+    // 2. For every requested stop point (mid-decode, mid-conversion, mid-mask, after-last-row):
+    //    verify Timeout (never damaged/partial), empty cache, and byte-identical recovery on reuse.
+    for &stop_at in stop_polls {
+        let stop_at = stop_at.clamp(1, total_polls);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let p = polls.clone();
+        let mut page = SinglePageSlice::open_with_image_budget(
+            pdf.to_vec(),
+            super::ImageBudget::new(128 << 20, move || {
+                p.fetch_add(1, Ordering::Relaxed) + 1 >= stop_at
+            }),
+        )
+        .unwrap();
+        let err = page.render_tile(128, 128, bg, matrix).expect_err(&format!(
+            "{label}: expected stop at poll {stop_at}/{total_polls}"
+        ));
+        assert_eq!(
+            err.code,
+            NativeErrorCode::Timeout,
+            "{label}: stop at {stop_at} reported wrong error: {err:?}"
+        );
+        if stop_at < total_polls {
+            assert!(
+                polls.load(Ordering::Relaxed) < total_polls,
+                "{label}: stop at {stop_at} did not abort early (ran {} of {total_polls} polls)",
+                polls.load(Ordering::Relaxed)
+            );
+        }
+        if require_empty_cache {
+            assert_eq!(
+                page.image_cache_stats(),
+                (0, 0, 0),
+                "{label}: stop at {stop_at} leaked into image cache"
+            );
+        }
+        // Old request stays latched; a fresh budget on the same slice recovers cleanly.
+        assert!(page.reuse_with_image_budget(&super::ImageBudget::new(128 << 20, || false)));
+        let recovered = page
+            .render_tile(128, 128, bg, matrix)
+            .unwrap()
+            .complete()
+            .unwrap_or_else(|e| panic!("{label}: recovery after stop {stop_at} failed: {e:?}"));
+        assert_eq!(
+            recovered, expected,
+            "{label}: recovery pixels after stop {stop_at} diverged"
+        );
+    }
+
+    (total_polls, expected)
+}
+
+#[test]
+fn jpeg_stop_cancels_mid_decode_conversion_mask_and_after_last_row() {
+    // 1024x1024 = 16,384 8x8 MCUs (~16 zune-jpeg polls at 1024-MCU interval)
+    // and 1,048,576 pixels (16 PART_PIXELS chunks in colour conversion).
+    let baseline_jpg = synthetic_jpeg(1024, 1024, 3, false, None);
+    let baseline_pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+            &baseline_jpg,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    let (base_polls, _) = gated_jpeg_stop_case(
+        "baseline",
+        &baseline_pdf,
+        TileBackground::OpaqueWhite,
+        &[8, 16],
+        true,
+    );
+    // Stop arriving after the last JPEG row (during post-decode / before cache insert)
+    // and at the very last polls (after image build, before tile delivery).
+    gated_jpeg_stop_case(
+        "baseline-after-last-row",
+        &baseline_pdf,
+        TileBackground::OpaqueWhite,
+        &[base_polls - 4, base_polls - 3],
+        true,
+    );
+    gated_jpeg_stop_case(
+        "baseline-at-finish",
+        &baseline_pdf,
+        TileBackground::OpaqueWhite,
+        &[base_polls - 2, base_polls - 1, base_polls],
+        false,
+    );
+
+    // Progressive RGB JPEG (SOF2, DC + 3 AC scans).
+    let progressive_jpg = synthetic_jpeg(1024, 1024, 3, true, None);
+    let progressive_pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+            &progressive_jpg,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    let (prog_polls, _) = gated_jpeg_stop_case(
+        "progressive",
+        &progressive_pdf,
+        TileBackground::OpaqueWhite,
+        &[8, 24],
+        true,
+    );
+    gated_jpeg_stop_case(
+        "progressive-after-last-row",
+        &progressive_pdf,
+        TileBackground::OpaqueWhite,
+        &[prog_polls - 4, prog_polls - 3],
+        true,
+    );
+    gated_jpeg_stop_case(
+        "progressive-at-finish",
+        &progressive_pdf,
+        TileBackground::OpaqueWhite,
+        &[prog_polls - 2, prog_polls - 1, prog_polls],
+        false,
+    );
+
+    // CMYK + ICCBased(4) JPEG: tests mid-JPEG decode AND mid-ICC/CMYK colour conversion chunks.
+    let icc_bytes =
+        include_bytes!("../../hayro-interpret-compat/assets/CGATS001Compat-v2-micro.icc");
+    let cmyk_jpg = synthetic_jpeg(1024, 1024, 4, false, Some(0));
+    let icc_pdf = page_pdf(
+        vec![
+            stream("/N 4", icc_bytes),
+            stream(
+                "/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace [/ICCBased 1 0 R] /BitsPerComponent 8 /Filter /DCTDecode",
+                &cmyk_jpg,
+            ),
+        ],
+        (128.0, 128.0),
+        "/XObject << /Im 2 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    // Mid-JPEG decode (poll 8), mid-ICC colour conversion (base_polls + 8), and after last row.
+    let (icc_polls, _) = gated_jpeg_stop_case(
+        "cmyk-icc",
+        &icc_pdf,
+        TileBackground::OpaqueWhite,
+        &[8, base_polls + 8],
+        true,
+    );
+    assert!(
+        icc_polls >= base_polls + 14,
+        "CMYK/ICC should poll during colour conversion chunks too (icc={icc_polls}, base={base_polls})"
+    );
+    gated_jpeg_stop_case(
+        "cmyk-icc-after-last-row",
+        &icc_pdf,
+        TileBackground::OpaqueWhite,
+        &[icc_polls - 4, icc_polls - 3],
+        true,
+    );
+    gated_jpeg_stop_case(
+        "cmyk-icc-at-finish",
+        &icc_pdf,
+        TileBackground::OpaqueWhite,
+        &[icc_polls - 2, icc_polls - 1, icc_polls],
+        false,
+    );
+
+    // YCCK JPEG (APP14 transform=2) with DeviceCMYK: checks YCCK chunked pass + CMYK ICC pass.
+    let ycck_jpg = synthetic_jpeg(1024, 1024, 4, false, Some(2));
+    let ycck_pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode",
+            &ycck_jpg,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    gated_jpeg_stop_case(
+        "ycck-cmyk",
+        &ycck_pdf,
+        TileBackground::OpaqueWhite,
+        &[8, base_polls + 8, base_polls + 24],
+        true,
+    );
+
+    // JPEG with a JPEG /SMask: stop strictly AFTER main image decoded, in the middle of mask decode.
+    let mask_jpg = synthetic_jpeg(1024, 1024, 1, false, None);
+    let masked_pdf = page_pdf(
+        vec![
+            stream(
+                "/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode",
+                &mask_jpg,
+            ),
+            stream(
+                "/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /SMask 1 0 R",
+                &baseline_jpg,
+            ),
+        ],
+        (128.0, 128.0),
+        "/XObject << /Im 2 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    let (mask_polls, masked_pixels) = gated_jpeg_stop_case(
+        "smask",
+        &masked_pdf,
+        TileBackground::Transparent,
+        &[8, base_polls + 8],
+        true,
+    );
+    assert!(
+        mask_polls >= base_polls + 12,
+        "SMask decode should add its own stop polls (mask={mask_polls}, base={base_polls})"
+    );
+    // Confirm the recovered image genuinely carries non-opaque alpha from /SMask.
+    assert!(
+        masked_pixels.chunks_exact(4).any(|px| px[3] != 255),
+        "recovered SMask image lost alpha"
+    );
+    gated_jpeg_stop_case(
+        "smask-after-last-row",
+        &masked_pdf,
+        TileBackground::Transparent,
+        &[mask_polls - 7],
+        true,
+    );
+    gated_jpeg_stop_case(
+        "smask-at-finish",
+        &masked_pdf,
+        TileBackground::Transparent,
+        &[mask_polls - 5, mask_polls - 2, mask_polls],
+        false,
+    );
 }
