@@ -6,15 +6,20 @@ use std::borrow::Cow;
 
 use evb_pdf_wasm_support::NativeErrorCode;
 use hayro_interpret::hayro_syntax::object::{Dict, Object, Stream};
+use hayro_interpret::jpeg::{jpeg_headers, JpegHeaders};
+use hayro_interpret::Stop;
 use zune_jpeg::zune_core::{bytestream::ZCursor, options::DecoderOptions};
 use zune_jpeg::JpegDecoder;
 
 use crate::bands::{jpeg, ImageBudget};
+use crate::render::ccitt_fast::try_decode_group4_packed;
 use crate::validate::{
     decode_ascii85, decode_ascii_hex, image_dimensions, inflate, measure_lzw_bounded,
     measure_run_length_bounded, misses_rows, parse_stream_filters, Inflater, StreamFilter,
 };
 use crate::MAX_IMAGE_DECODED_BYTES;
+
+mod jpeg_scan;
 
 /// The data of one codec, without the filters around it.
 #[derive(Debug, Clone, Copy)]
@@ -55,6 +60,7 @@ impl CodecData<'_> {
                     strict: false,
                     cancel: None,
                 },
+                &Stop::default(),
             ),
             Self::Jpeg {
                 data,
@@ -63,6 +69,23 @@ impl CodecData<'_> {
             } => jpeg_is_cut(data, width, height, &ImageBudget::for_job()),
             Self::Jpx(data) => jpx_is_cut(data),
         }
+    }
+
+    /// Whether a picture that is not cut may still lack detail, see
+    /// [`crate::SinglePageSlice::may_lack_detail`].
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn may_lack_detail(self) -> bool {
+        let Self::Jpeg {
+            data,
+            width,
+            height,
+        } = self
+        else {
+            return false;
+        };
+        let budget = ImageBudget::for_job();
+        !jpeg_is_cut(data, width, height, &budget) && budget.has_less_detail()
     }
 }
 
@@ -118,7 +141,7 @@ pub(crate) fn is_cut(
             StreamFilter::RunLength => {
                 return measure_run_length_bounded(&data, limit).is_ok_and(plain);
             }
-            StreamFilter::CcittFax => return fax_is_cut(&data, dict, params),
+            StreamFilter::CcittFax => return fax_is_cut(&data, dict, params, &budget.stop),
             StreamFilter::Dct => {
                 let (width, height) = image_dimensions(dict);
                 return jpeg_is_cut(&data, width, height, budget);
@@ -158,7 +181,19 @@ impl hayro_ccitt::Decoder for FaxRows<'_> {
     }
 }
 
-fn fax_is_cut(data: &[u8], dict: &Dict<'_>, params: &Dict<'_>) -> bool {
+/// The browser build cannot be told to stop.
+pub(crate) fn fax_cancel(stop: &Stop) -> Option<hayro_ccitt::CancelHandle> {
+    #[cfg(target_family = "wasm")]
+    let handle = (stop, None).1;
+    #[cfg(not(target_family = "wasm"))]
+    let handle = {
+        let stop = stop.clone();
+        Some(hayro_ccitt::CancelHandle::new(move || stop.wanted()))
+    };
+    handle
+}
+
+fn fax_is_cut(data: &[u8], dict: &Dict<'_>, params: &Dict<'_>, stop: &Stop) -> bool {
     use hayro_ccitt::{DecodeSettings, EncodingMode};
     let flag = |key: &[u8], default| params.get::<bool>(key).unwrap_or(default);
     let (_, rows) = image_dimensions(dict);
@@ -174,12 +209,26 @@ fn fax_is_cut(data: &[u8], dict: &Dict<'_>, params: &Dict<'_>) -> bool {
             1.. => EncodingMode::Group3_2D,
         },
         strict: false,
-        cancel: None,
+        cancel: fax_cancel(stop),
     };
-    fax_rows_are_missing(data, &settings)
+    fax_rows_are_missing(data, &settings, stop)
 }
 
-fn fax_rows_are_missing(data: &[u8], settings: &hayro_ccitt::DecodeSettings) -> bool {
+fn fax_rows_are_missing(data: &[u8], settings: &hayro_ccitt::DecodeSettings, stop: &Stop) -> bool {
+    // The fast decoder gives rows only when it could read every one of them.
+    if settings.encoding == hayro_ccitt::EncodingMode::Group4
+        && try_decode_group4_packed(
+            data,
+            settings.columns,
+            settings.rows,
+            settings.rows_are_byte_aligned,
+            0xFF,
+            stop,
+        )
+        .is_some()
+    {
+        return false;
+    }
     let mut count = 0;
     let read = hayro_ccitt::decode(data, &mut FaxRows(&mut |_| count += 1), settings);
     // Fewer rows than the dictionary says, but closed by the encoder: the
@@ -210,66 +259,35 @@ fn u32_at(data: &[u8], at: usize) -> Option<usize> {
     usize::try_from(u32::from_be_bytes(*bytes)).ok()
 }
 
-struct JpegHeaders {
-    /// The offset of the frame header.
-    frame: usize,
-    /// The offset of the first scan header.
-    scan: usize,
-    /// Markers inside the compressed data: restarts, or further scans, which
-    /// also follow a first scan without all components.
-    has_inner_markers: bool,
+/// What a JPEG with an end marker lacks in front of it.
+enum JpegLoss {
+    Nothing,
+    /// Coefficients without a scan, or without their last bits. An encoder may
+    /// leave them out on purpose, and then the file looks the same as one that
+    /// was cut between two scans.
+    Detail,
+    /// A component without any scan, or the end of a scan.
+    Rows,
 }
 
-fn jpeg_headers(data: &[u8]) -> Option<JpegHeaders> {
-    let mut at = data.windows(2).position(|pair| pair == [0xff, 0xd8])? + 2;
-    let mut frame = None;
-    let mut has_inner_markers = false;
-    loop {
-        at += data.get(at..)?.iter().position(|byte| *byte == 0xff)?;
-        match data.get(at + 1)? {
-            0xff => at += 1,
-            0x00 | 0x01 | 0xd0..=0xd8 => at += 2,
-            0xd9 => return None,
-            0xda => {
-                let frame = frame?;
-                has_inner_markers |= data.get(at + 4)? < data.get(frame + 9)?;
-                return Some(JpegHeaders {
-                    frame,
-                    scan: at,
-                    has_inner_markers,
-                });
-            }
-            marker => {
-                has_inner_markers |= *marker == 0xc2;
-                has_inner_markers |= *marker == 0xdd && u16_at(data, at + 4)? > 0;
-                if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
-                    frame = Some(at);
-                }
-                at += 2 + u16_at(data, at + 2)?;
-            }
-        }
-    }
-}
-
-/// Whether scans are missing in front of the end marker: a component without
-/// any, or, in a progressive picture, coefficients without a scan or without
-/// their last bits. An encoder may leave out a scan that holds only zeros, but
-/// such a file looks the same as a cut one, and common encoders never do it.
-fn jpeg_lacks_scans(data: &[u8], frame: usize, scan: usize) -> Option<bool> {
+/// `None` if the scans cannot be followed.
+fn jpeg_loss(data: &[u8], frame: usize, scan: usize) -> Option<JpegLoss> {
+    const NO_SCAN: u8 = u8::MAX;
     let progressive = is_progressive(data, frame);
     let count = usize::from(*data.get(frame + 9)?);
     let components = data.get(frame + 10..frame + 10 + 3 * count)?;
-    // How many low bits of each coefficient are still to come, or one if it
-    // had no scan yet.
-    let mut open = vec![[1u8; 64]; count];
+    // How many low bits of each coefficient are still to come.
+    let mut open = vec![[NO_SCAN; 64]; count];
+    let mut last_scan = scan;
     let mut at = scan;
     loop {
         at += data.get(at..)?.iter().position(|byte| *byte == 0xff)?;
         match data.get(at + 1)? {
             0xff => at += 1,
             0x00 | 0x01 | 0xd0..=0xd8 => at += 2,
-            0xd9 => return Some(open.iter().flatten().any(|bits| *bits > 0)),
+            0xd9 => break,
             0xda => {
+                last_scan = at;
                 let end = at + 5 + 2 * usize::from(*data.get(at + 4)?);
                 let [first, last, precision] = *data.get(end..)?.first_chunk::<3>()?;
                 let (coefficients, bits) = if progressive {
@@ -290,6 +308,15 @@ fn jpeg_lacks_scans(data: &[u8], frame: usize, scan: usize) -> Option<bool> {
             _ => at += 2 + u16_at(data, at + 2)?,
         }
     }
+    Some(if open.iter().flatten().all(|bits| *bits == 0) {
+        JpegLoss::Nothing
+    } else if open.iter().any(|open| open[0] == NO_SCAN)
+        || jpeg_scan::holds_all_blocks(data, frame, last_scan).is_none()
+    {
+        JpegLoss::Rows
+    } else {
+        JpegLoss::Detail
+    })
 }
 
 fn is_progressive(data: &[u8], frame: usize) -> bool {
@@ -298,11 +325,13 @@ fn is_progressive(data: &[u8], frame: usize) -> bool {
 
 fn jpeg_is_cut(data: &[u8], width: u32, height: u32, budget: &ImageBudget) -> bool {
     // Without a scan nothing can be drawn, which the interpreter reports.
-    let Some(JpegHeaders {
-        frame,
-        scan,
-        has_inner_markers,
-    }) = jpeg_headers(data)
+    let Some(
+        headers @ JpegHeaders {
+            frame,
+            scan,
+            has_inner_markers,
+        },
+    ) = jpeg_headers(data)
     else {
         return false;
     };
@@ -318,14 +347,19 @@ fn jpeg_is_cut(data: &[u8], width: u32, height: u32, budget: &ImageBudget) -> bo
         if !budget.is_job() {
             return false;
         }
-        if jpeg_lacks_scans(data, frame, scan).unwrap_or(true) {
-            return true;
-        }
-        // The decoder does not tell where a progressive scan ran out of data.
-        // Since a later scan is then missing too, only the last one can hide
-        // it, and that one holds no more than detail of one component.
-        if is_progressive(data, frame) {
-            return false;
+        match jpeg_loss(data, frame, scan) {
+            None | Some(JpegLoss::Rows) => return true,
+            Some(JpegLoss::Detail) => {
+                budget.note_less_detail();
+                return false;
+            }
+            // The decoder does not tell where a progressive scan ran out of
+            // data. If that was not the last one, scans are missing too. A cut
+            // inside the last one stays unseen. What it costs depends on what
+            // the encoder sent last: often the last bits of one component, but
+            // it can be more, and of several components.
+            Some(JpegLoss::Nothing) if is_progressive(data, frame) => return false,
+            Some(JpegLoss::Nothing) => {}
         }
     } else if has_inner_markers {
         // The decoder takes any marker for the end of a part, so with more than
@@ -334,16 +368,13 @@ fn jpeg_is_cut(data: &[u8], width: u32, height: u32, budget: &ImageBudget) -> bo
     }
     // Only the end marker may be missing. With it in place, the decoder knows
     // whether it had all the data it needed.
-    let mut data = data.to_vec();
+    let mut data = Cow::Borrowed(data);
+    if headers.prepare(&mut data, width, height).is_none() {
+        return true;
+    }
+    let mut data = data.into_owned();
     if !has_end {
         data.extend_from_slice(&[0xff, 0xd9]);
-    }
-    // The interpreter corrects a frame larger than the dictionary says.
-    if let (Some(rows), Some(columns)) = (u16_at(&data, frame + 5), u16_at(&data, frame + 7)) {
-        if rows as u64 * columns as u64 > u64::from(width) * u64::from(height) {
-            data[frame + 5..frame + 7].copy_from_slice(&(height as u16).to_be_bytes());
-            data[frame + 7..frame + 9].copy_from_slice(&(width as u16).to_be_bytes());
-        }
     }
     let options = DecoderOptions::default()
         .set_max_width(usize::from(u16::MAX))

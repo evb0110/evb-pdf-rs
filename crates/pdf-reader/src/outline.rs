@@ -14,6 +14,14 @@ pub mod names;
 use actions::kept_bookmark_action;
 use names::{find_named_destination, pdf_name_or_string, read_named_dest};
 
+/// What the destinations of one document share.
+#[derive(Default)]
+pub(crate) struct DestinationLookup<'a> {
+    names: Option<HashMap<String, &'a Object>>,
+    /// The page tree, once a destination gives a page by its number.
+    pages: Option<PageTreeResolver>,
+}
+
 type BookmarkPageTarget = (ObjectId, Option<f64>, Option<BookmarkOriginalDestination>);
 
 struct RawPdfCombineBookmarkEntry {
@@ -35,7 +43,7 @@ fn read_outline_items<'a>(
     first: Option<&Object>,
     depth: usize,
     state: &mut CatalogWalkState,
-    named_destinations: &mut Option<HashMap<String, &'a Object>>,
+    lookup: &mut DestinationLookup<'a>,
     page_ids: &mut HashSet<ObjectId>,
 ) -> Result<Vec<RawPdfCombineBookmarkEntry>> {
     if depth >= CATALOG_WALK_DEPTH_LIMIT {
@@ -75,9 +83,9 @@ fn read_outline_items<'a>(
                 .filter(|_| is_go_to)
                 .and_then(|action| action.get(b"D").ok().cloned())
         });
-        let page_target = destination.as_ref().and_then(|value| {
-            destination_page_target(document, catalog, named_destinations, value)
-        });
+        let page_target = destination
+            .as_ref()
+            .and_then(|value| destination_page_target(document, catalog, lookup, value));
         let page_id = page_target.as_ref().map(|(page_id, _, _)| *page_id);
         if let Some(page_id) = page_id {
             page_ids.insert(page_id);
@@ -107,7 +115,7 @@ fn read_outline_items<'a>(
                 first_child.as_ref(),
                 depth + 1,
                 state,
-                named_destinations,
+                lookup,
                 page_ids,
             )?,
             bold: flags & 2 != 0,
@@ -128,19 +136,31 @@ fn read_outline_items<'a>(
 pub(crate) fn destination_page_target<'a>(
     document: &'a impl PdfObjectSource,
     catalog: &'a Dictionary,
-    named_destinations: &mut Option<HashMap<String, &'a Object>>,
+    lookup: &mut DestinationLookup<'a>,
     value: &Object,
 ) -> Option<BookmarkPageTarget> {
     let mut destination = document.resolved(value).ok()?.clone();
     if let Some(name) = pdf_name_or_string(&destination) {
-        let named = find_named_destination(document, catalog, named_destinations, &name).ok()??;
+        let named = find_named_destination(document, catalog, &mut lookup.names, &name).ok()??;
         destination = document.resolved(&named).ok()?.clone();
     }
     if let Object::Dictionary(dictionary) = &destination {
         destination = document.resolved(dictionary.get(b"D").ok()?).ok()?.clone();
     }
     let array = destination.as_array().ok()?;
-    let page_id = array.first()?.as_reference().ok()?;
+    let page_id = match array.first()? {
+        Object::Reference(id) => *id,
+        // Only a place in another file is given by a page number, but some
+        // writers do so here too, and links are read the same way.
+        Object::Integer(index) => {
+            if lookup.pages.is_none() {
+                lookup.pages = Some(PageTreeResolver::for_viewer(document).ok()?);
+            }
+            let number = u32::try_from(*index).ok()?.checked_add(1)?;
+            lookup.pages.as_ref()?.page_id(document, number).ok()?
+        }
+        _ => return None,
+    };
     let ratio = destination_page_y_ratio(document, page_id, array)
         .ok()
         .flatten();
@@ -269,7 +289,7 @@ pub fn read_pdf_outline(
         first.as_ref(),
         0,
         &mut CatalogWalkState::new(),
-        &mut None,
+        &mut DestinationLookup::default(),
         &mut page_ids,
     )?;
     let page_indices = if page_ids.is_empty() {

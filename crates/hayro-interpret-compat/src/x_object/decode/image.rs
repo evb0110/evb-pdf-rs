@@ -282,12 +282,8 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
     }
 
     fn mask_object(&self, mask: &Stream<'b>) -> Option<ImageXObject<'b>> {
-        ImageXObject::new_mask(
-            mask,
-            &self.obj.warning_sink,
-            &self.obj.cache,
-            &self.obj.stop,
-        )
+        let obj = self.obj;
+        ImageXObject::new_mask(mask, &obj.warning_sink, &obj.cache, &obj.stop)
     }
 
     fn resolve_matte(&self) -> Option<(LumaData, [u8; 3])> {

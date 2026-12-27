@@ -126,6 +126,10 @@ const STRIPPED_NON_PAINT_KEYS: &[&[u8]] = &[
     b"PTData",
 ];
 
+/// Tells the renderer that the page lacks something. The page dictionary of a
+/// slice holds known keys only, so a file cannot set it.
+const PARTIAL_PAGE: &str = "EVBPartial";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VisitKind {
     General,
@@ -202,12 +206,17 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
         output.set(None);
     }
     let mut candidate = None;
-    let (catalog_dict, page_dict, admitted, alias_map, forbidden_ids, parts) = {
+    // Whether something the page needs is unreadable and left out of the slice.
+    let mut partial = false;
+    let (catalog_dict, mut page_dict, admitted, alias_map, forbidden_ids, parts) = {
         let page_tree = indexes.page_tree_cache();
         let (reader, index, object_streams) = indexes.reader(source, len, ObjectHeaders::Viewer)?;
         let mut target = TargetedLoader::sharing_object_streams(&reader, index, object_streams);
         let (verified_page_id, raw_ancestors) =
             target.load_verified_viewer_page_branch(page_number, &page_tree)?;
+        // The page itself is sound. One unreadable font or picture of it is no
+        // reason to show nothing.
+        target.loader.skip_malformed = true;
 
         let mut alias_map: HashMap<ObjectId, Option<ObjectId>> = HashMap::new();
         let mut forbidden_ids: HashSet<ObjectId> = HashSet::new();
@@ -252,6 +261,13 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
             &mut page_dict,
             Some(&resolved_ancestors),
         )?;
+        if page_dict
+            .get_deref(b"Resources", &target.document)
+            .is_ok_and(|value| !matches!(value, Object::Dictionary(_) | Object::Null))
+        {
+            page_dict.remove(b"Resources");
+            partial = true;
+        }
 
         // Copy only direct non-inheritable paint-relevant page keys (never
         // clone the full page dictionary, which may carry a large inline /Annots).
@@ -282,16 +298,27 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
         }
 
         options.select(&mut target, resolved_page_id, page_number, &mut page_dict)?;
-        let streams =
-            validate_page_contents(&mut target, &mut page_dict, &mut alias_map, &forbidden_ids)?;
-        // A single-annotation slice has no page content and edits may
-        // introduce new references. Selected appearances that inherit page
-        // resources are scanned with the page content.
-        if !streams.is_empty() && !options.has_edits() {
+        let streams = validate_page_contents(
+            &mut target,
+            &mut page_dict,
+            &mut alias_map,
+            &forbidden_ids,
+            &mut partial,
+        )?;
+        // A single-annotation slice has no page content. An edit removes
+        // annotations or adds an appearance from a document of its own, which
+        // names none of the page's pictures. Selected appearances that inherit
+        // page resources are scanned with the page content.
+        let inherited = !target
+            .document
+            .get_dictionary(resolved_page_id)?
+            .has(b"Resources");
+        if !streams.is_empty() || (inherited && !partial) {
             if let Some(resources) = scan_image_resources(
                 &mut target,
                 &page_dict,
                 &streams,
+                inherited,
                 &mut alias_map,
                 &forbidden_ids,
                 max_bytes,
@@ -315,7 +342,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
         let mut admitted_set: HashSet<ObjectId> = HashSet::new();
         let mut admitted_stream_bytes: u64 = 0;
 
-        while let Some((raw_id, kind)) = pending.pop() {
+        while let Some((raw_id, mut kind)) = pending.pop() {
             if forbidden_ids.contains(&raw_id) {
                 continue;
             }
@@ -341,7 +368,9 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
                         Some(Object::Dictionary(_))
                     ) =>
                 {
-                    return Err(corrupt("PDF /Resources must be a dictionary"));
+                    // The form or font draws what it can without them.
+                    kind = VisitKind::General;
+                    partial = true;
                 }
                 VisitKind::OcConfig
                     if !matches!(
@@ -410,6 +439,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
             }
         }
 
+        partial |= target.loader.skipped;
         (
             catalog_dict,
             page_dict,
@@ -419,6 +449,10 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
             target.into_parts(),
         )
     };
+
+    if partial {
+        page_dict.set(PARTIAL_PAGE, true);
+    }
 
     let mut source_objects = parts.document.objects;
     let source_streams = parts.streams;
@@ -824,19 +858,17 @@ fn preload_inherited_page_keys<S: ByteSource + ?Sized>(
         };
         match value {
             Object::Null => continue,
-            Object::Dictionary(_) => break,
             Object::Reference(id) => {
                 let Some(terminal) = resolve_alias_strict(target, id, alias_map, forbidden_ids)?
                 else {
                     continue;
                 };
                 match target.document.objects.get(&terminal) {
-                    Some(Object::Dictionary(_)) => break,
                     Some(Object::Null) | None => continue,
-                    Some(_) => return Err(corrupt("PDF page /Resources must be a dictionary")),
+                    Some(_) => break,
                 }
             }
-            _ => return Err(corrupt("PDF page /Resources must be a dictionary")),
+            _ => break,
         }
     }
     Ok(())
@@ -846,6 +878,32 @@ fn preload_inherited_page_keys<S: ByteSource + ?Sized>(
 const MAX_SCAN_STREAMS: usize = 32;
 const MAX_SCAN_BYTES: usize = 256 * 1024;
 
+/// A graphics state can select another program through a font or a soft mask.
+fn check_scan_states(
+    resources: &Dictionary,
+    mut resolve: impl FnMut(&Object) -> Option<Object>,
+) -> Option<()> {
+    if let Ok(states) = resources.get(b"ExtGState") {
+        let states = resolve(states)?;
+        let states = states.as_dict().ok()?;
+        if states.len() > 256 {
+            return None;
+        }
+        for (_, state) in states {
+            let state = resolve(state)?;
+            let state = state.as_dict().ok()?;
+            let masks = match state.get(b"SMask") {
+                Ok(mask) => !matches!(resolve(mask)?, Object::Name(name) if name == b"None"),
+                Err(_) => false,
+            };
+            if masks || state.has(b"Font") {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
 /// A book of scans may put all of its images in one inherited dictionary.
 /// Only narrow the page-local copy if every possible Do is accounted for.
 /// Declining this optimization leaves the original graph walk in charge.
@@ -853,6 +911,7 @@ fn scan_image_resources<S: ByteSource + ?Sized>(
     target: &mut TargetedLoader<'_, '_, S>,
     page: &Dictionary,
     streams: &[ObjectId],
+    inherited: bool,
     aliases: &mut HashMap<ObjectId, Option<ObjectId>>,
     forbidden: &HashSet<ObjectId>,
     max_bytes: usize,
@@ -890,7 +949,7 @@ fn scan_image_resources<S: ByteSource + ?Sized>(
     let Object::Dictionary(images) = resolve(resources.get(b"XObject").ok()?)? else {
         return None;
     };
-    if !(2..=16_384).contains(&images.len()) {
+    if images.is_empty() || images.len() > 16_384 || (!inherited && images.len() == 1) {
         return None;
     }
     if let Ok(group) = page.get(b"Group") {
@@ -898,7 +957,8 @@ fn scan_image_resources<S: ByteSource + ?Sized>(
             return None;
         }
     }
-    for key in [b"Pattern".as_slice(), b"ExtGState", b"Shading"] {
+    check_scan_states(&resources, &mut resolve)?;
+    for key in [b"Pattern".as_slice(), b"Shading"] {
         if let Ok(value) = resources.get(key) {
             if !resolve(value)?.as_dict().ok()?.is_empty() {
                 return None;
@@ -929,7 +989,8 @@ fn scan_image_resources<S: ByteSource + ?Sized>(
     }
 
     let names = painted_image_names(target, streams, &appearances, max_bytes)?;
-    if names.is_empty() || names.len() >= images.len() {
+    // A text-only page can inherit the sole scan drawn by its neighbour.
+    if (!inherited && names.is_empty()) || names.len() >= images.len() {
         return None;
     }
     let mut used = Dictionary::new();
@@ -1052,8 +1113,10 @@ fn painted_image_names<S: ByteSource + ?Sized>(
     let page_streams = streams
         .iter()
         .enumerate()
-        .map(|(i, id)| (id, i + 1 == streams.len()));
-    for (id, ends_stream) in page_streams.chain(appearances.iter().map(|id| (id, true))) {
+        .map(|(i, id)| (id, i + 1 == streams.len(), true));
+    // The page states were checked above. Check each appearance separately.
+    let appearances = appearances.iter().map(|id| (id, true, false));
+    for (id, ends_stream, allow_states) in page_streams.chain(appearances) {
         let (offset, length) = *target.loader.streams.get(id)?;
         let length = usize::try_from(length).ok()?;
         raw_left = raw_left.checked_sub(length)?;
@@ -1065,6 +1128,18 @@ fn painted_image_names<S: ByteSource + ?Sized>(
             .ok()?
             .dict
             .clone();
+        // A highlight can set its blend mode without drawing the inherited scan.
+        // Limit this proof to local, direct states with no further resource graph.
+        let allow_states = allow_states
+            || dict
+                .get(b"Resources")
+                .and_then(Object::as_dict)
+                .is_ok_and(|resources| {
+                    resources
+                        .iter()
+                        .all(|(key, _)| matches!(key.as_slice(), b"ExtGState" | b"ProcSet"))
+                        && check_scan_states(resources, |value| Some(value.clone())).is_some()
+                });
         if dict.has(b"F") {
             return None;
         }
@@ -1091,7 +1166,7 @@ fn painted_image_names<S: ByteSource + ?Sized>(
         if ends_stream {
             bytes.push(b'\n');
         }
-        crate::content_parse::collect_direct_image_names(&bytes, &mut names)?;
+        crate::content_parse::collect_direct_image_names(&bytes, allow_states, &mut names)?;
     }
     Some(names)
 }
@@ -1101,54 +1176,68 @@ fn validate_page_contents<S: ByteSource + ?Sized>(
     page_dict: &mut Dictionary,
     alias_map: &mut HashMap<ObjectId, Option<ObjectId>>,
     forbidden_ids: &HashSet<ObjectId>,
+    partial: &mut bool,
 ) -> Result<Vec<ObjectId>> {
-    let Some(contents_value) = page_dict.get(b"Contents").ok().cloned() else {
-        return Ok(Vec::new());
+    // A null part draws nothing. One that the index does not list may still be
+    // in the file, where a repair finds it.
+    let mut resolve = |target: &mut TargetedLoader<'_, '_, S>, id: ObjectId| {
+        let terminal = resolve_alias_strict(target, id, alias_map, forbidden_ids)?;
+        if terminal.is_none() && target.loader.index.entry(id.0).is_none() {
+            return Err(corrupt("PDF page /Contents reference is missing"));
+        }
+        Ok(terminal)
     };
-    let resolved = match contents_value {
-        Object::Null => {
+    let resolved = match page_dict.get(b"Contents").ok().cloned() {
+        None => return Ok(Vec::new()),
+        Some(Object::Reference(id)) => match resolve(target, id)? {
+            None => Object::Null,
+            Some(terminal) => match target.document.objects.get(&terminal) {
+                Some(Object::Stream(_)) => return Ok(vec![terminal]),
+                other => other.cloned().unwrap_or(Object::Null),
+            },
+        },
+        Some(other) => other,
+    };
+
+    let items = match resolved {
+        Object::Array(items) => items,
+        other => {
+            *partial |= !matches!(other, Object::Null);
             page_dict.remove(b"Contents");
             return Ok(Vec::new());
         }
-        Object::Reference(id) => {
-            let terminal = resolve_alias_strict(target, id, alias_map, forbidden_ids)?
-                .ok_or_else(|| corrupt("PDF page /Contents reference is missing or null"))?;
-            match target.document.objects.get(&terminal) {
-                Some(Object::Stream(_)) => return Ok(vec![terminal]),
-                other => other.cloned(),
-            }
-        }
-        other => Some(other),
     };
-
-    match resolved {
-        Some(Object::Array(items)) => {
-            let mut streams = Vec::new();
-            let collect = items.len() <= MAX_SCAN_STREAMS;
-            for item in items {
-                let Object::Reference(item_id) = item else {
-                    return Err(corrupt(
-                        "PDF page /Contents array entry must be a stream reference",
-                    ));
-                };
-                let terminal = resolve_alias_strict(target, item_id, alias_map, forbidden_ids)?
-                    .ok_or_else(|| corrupt("PDF page /Contents stream is missing or null"))?;
-                if !matches!(
-                    target.document.objects.get(&terminal),
-                    Some(Object::Stream(_))
-                ) {
-                    return Err(corrupt("PDF page /Contents entry is not a readable stream"));
-                }
-                if collect {
-                    streams.push(terminal);
-                }
+    let count = items.len();
+    let mut kept = Vec::with_capacity(count);
+    let mut streams = Vec::new();
+    for item in items {
+        let terminal = match item {
+            Object::Reference(id) => resolve(target, id)?,
+            Object::Null => None,
+            _ => {
+                *partial = true;
+                None
             }
-            Ok(streams)
+        };
+        let Some(terminal) = terminal else {
+            continue;
+        };
+        if matches!(
+            target.document.objects.get(&terminal),
+            Some(Object::Stream(_))
+        ) {
+            kept.push(item);
+            streams.push(terminal);
+        } else {
+            *partial = true;
         }
-        _ => Err(corrupt(
-            "PDF page /Contents must be a stream or array of streams",
-        )),
     }
+    if kept.len() != count {
+        page_dict.set("Contents", kept);
+    }
+    // scan_image_resources checks the stream limit. An empty list means a
+    // genuinely blank page and must never stand for an over-limit array.
+    Ok(streams)
 }
 
 fn build_sanitized_catalog<S: ByteSource + ?Sized>(
@@ -1190,21 +1279,17 @@ fn build_sanitized_catalog<S: ByteSource + ?Sized>(
                 }
                 other => Some(other),
             };
-            match resolved_kind {
-                None | Some(Object::Null) => {}
-                Some(Object::Array(_)) => {
-                    let mut entry = intents_obj;
-                    sanitize_and_collect_object(
-                        &mut entry,
-                        VisitKind::General,
-                        forbidden_ids,
-                        pending,
-                    )?;
-                    catalog.set("OutputIntents", entry);
-                }
-                Some(_) => {
-                    return Err(corrupt("PDF catalog /OutputIntents must be an array"));
-                }
+            // A print shop's color target, not something to draw. One of the
+            // wrong kind is left out.
+            if let Some(Object::Array(_)) = resolved_kind {
+                let mut entry = intents_obj;
+                sanitize_and_collect_object(
+                    &mut entry,
+                    VisitKind::General,
+                    forbidden_ids,
+                    pending,
+                )?;
+                catalog.set("OutputIntents", entry);
             }
         }
     }
@@ -1645,3 +1730,7 @@ fn rewrite_dict_references<'a>(
 #[cfg(all(test, not(any(target_family = "wasm", target_os = "android"))))]
 #[path = "viewer_file_scan_tests.rs"]
 mod file_scan_tests;
+
+#[cfg(test)]
+#[path = "viewer_partial_tests.rs"]
+mod partial_tests;

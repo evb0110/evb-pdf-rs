@@ -49,7 +49,7 @@ pub(crate) fn show_text_array<'a>(
                 while cur_idx < bytes.len() {
                     let code = font.read_code(bytes, cur_idx);
                     cur_idx += code.len as usize;
-                    let cached = table.get_or_compute(&font, code);
+                    let cached = table.get_or_compute(&font, code, emit_visible);
                     let advance = cached.advance;
                     if emit_visible {
                         let origin_displacement = cached.origin_displacement;
@@ -116,7 +116,7 @@ pub(crate) fn append_text_string<'a>(
         let code = font.read_code(bytes, cur_idx);
         cur_idx += code.len as usize;
 
-        let cached = table.get_or_compute(&font, code);
+        let cached = table.get_or_compute(&font, code, emit_visible);
         let advance = cached.advance;
 
         if emit_visible {

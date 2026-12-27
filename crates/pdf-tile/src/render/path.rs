@@ -14,7 +14,10 @@ impl Renderer<'_> {
         let mut line_width = stroke_props.line_width.max(0.01 / min_factor);
         let transformed_width = line_width * min_factor;
 
-        if transformed_width < threshold && !self.inside_pattern {
+        // The lines of a pattern keep their own width, or a dense hatch turns
+        // solid. Zero is not a width: it asks for the thinnest line there is.
+        if transformed_width < threshold && (!self.inside_pattern || stroke_props.line_width == 0.0)
+        {
             line_width /= transformed_width;
             line_width *= threshold;
         }
@@ -89,12 +92,11 @@ impl Renderer<'_> {
 
     pub(super) fn fill_path(&mut self, path: &BezPath, props: DrawProps<'_>, fill_rule: FillRule) {
         // EVB: skip paint setup and outline generation for off-tile fills.
-        if self.misses_target(props.transform.transform_rect_bbox(path.control_box())) {
+        let bbox = props.transform.transform_rect_bbox(path.control_box());
+        if self.misses_target(bbox) || !self.charge_path(path, props.transform, None) {
             return;
         }
-        if !self.charge_path(path, props.transform, None) {
-            return;
-        }
+        self.note_inside(bbox);
         self.ctx.set_fill_rule(convert_fill_rule(fill_rule));
         self.apply_draw_props(&props);
 

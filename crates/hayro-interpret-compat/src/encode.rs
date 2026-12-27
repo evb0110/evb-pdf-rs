@@ -1,5 +1,6 @@
 //! Encoding shading patterns for easy sampling.
 
+use crate::Stop;
 use crate::canvas::Canvas;
 use crate::color::{AlphaColor, ColorSpace};
 use crate::function::MAX_COMPONENTS;
@@ -118,11 +119,22 @@ impl EncodedShadingPattern {
         scale: f32,
         f: impl FnMut([f32; 4]),
     ) -> (u32, u32, Affine) {
+        self.sample_texture_until(bbox, scale, &Stop::default(), f)
+    }
+
+    /// EVB: as above, but the rest is background once `stop` is wanted.
+    pub fn sample_texture_until(
+        &self,
+        bbox: Rect,
+        scale: f32,
+        stop: &Stop,
+        f: impl FnMut([f32; 4]),
+    ) -> (u32, u32, Affine) {
         let (width, height) = texture_dimensions(bbox, scale);
         let grid_transform =
             Affine::translate((bbox.x0, bbox.y0)) * Affine::scale(1.0 / scale as f64);
         let background = self.finish(self.background_color.components());
-        let mut canvas = Canvas::new(width, height, background);
+        let mut canvas = Canvas::new(width, height, background, stop.clone());
         let transform = grid_transform.inverse() * self.base_transform.inverse();
 
         match &self.shading_type {
@@ -307,6 +319,9 @@ impl EncodedRadialAxialShading {
         let mut row_start = to_shading * Point::new(0.5, 0.5);
 
         for row in canvas.pixels.chunks_exact_mut(canvas.width) {
+            if canvas.stop.wanted() {
+                return;
+            }
             let mut point = row_start;
 
             for pixel in row {

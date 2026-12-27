@@ -223,7 +223,9 @@ pub(super) fn tile_oversized_bilevel_scan<S: ByteSource>(
     };
     program.push(b'\n');
     let mut names = HashSet::new();
-    if collect_direct_image_names(&program, &mut names) != Some(1) || !names.contains(&scan.name) {
+    if collect_direct_image_names(&program, false, &mut names) != Some(1)
+        || !names.contains(&scan.name)
+    {
         return Ok(());
     }
 

@@ -1,6 +1,6 @@
 use super::actions::{bookmark_action_value, bookmark_name_object};
 use crate::catalog::{resolve_catalog_dictionary, CatalogWalkState, CATALOG_WALK_DEPTH_LIMIT};
-use crate::outline::{collect_catalog_page_indices, destination_page_target};
+use crate::outline::{collect_catalog_page_indices, destination_page_target, DestinationLookup};
 use crate::types::{
     encode_pdf_text_string, pdf_string_to_text, PdfObjectSource, Result, MAX_BOOKMARK_ACTION_SIZE,
 };
@@ -155,14 +155,14 @@ pub fn resolve_bookmark_source_targets(
         }
     }
     let catalog = document.dictionary(document.root_id()?)?;
-    let mut names = None;
+    let mut lookup = DestinationLookup::default();
     let mut targets = Vec::new();
     each(items, &mut |item| {
         targets.push(if let Some(name) = item.named_dest.as_deref() {
             destination_page_target(
                 document,
                 catalog,
-                &mut names,
+                &mut lookup,
                 &named_dest_object(name, item.original_named_dest.as_ref()),
             )
             .map(|target| target.0)

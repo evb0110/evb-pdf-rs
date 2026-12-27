@@ -716,6 +716,8 @@ impl ResolvedFont {
             FontUnicode::Type0ToUnicode { to_unicode } => {
                 to_unicode.lookup_decoded_or_else(code, || None)
             }
+            // The table names CID 0, the glyph of a missing character, U+FFFD.
+            FontUnicode::Type0CidUcs2 { .. } if omit_unmapped && cid == 0 => None,
             FontUnicode::Type0CidUcs2 { collection } => {
                 collection.lookup_unicode(cid).map(DecodedText::Owned)
             }
@@ -804,7 +806,7 @@ impl ResolvedFont {
                 Ok(())
             }
             ResolvedFontMetrics::Type0CMap(cmap_font) => {
-                let measured = cmap_font.decode_glyphs(bytes, glyphs_left)?;
+                let measured = cmap_font.decode_glyphs(bytes, glyphs_left, omit_unmapped)?;
                 let count = measured.len();
                 for (i, (code, cid, advance)) in measured.into_iter().enumerate() {
                     let (text, from_encoding) = self.decode_code_text(code, cid, omit_unmapped)?;
@@ -879,7 +881,7 @@ impl ResolvedFont {
                 Ok(out)
             }
             ResolvedFontMetrics::Type0CMap(cmap_font) => {
-                cmap_font.decode_glyphs(bytes, glyphs_left)
+                cmap_font.decode_glyphs(bytes, glyphs_left, omit_unmapped)
             }
             ResolvedFontMetrics::Type3(metrics) => {
                 *glyphs_left = glyphs_left
@@ -956,6 +958,8 @@ pub(crate) type SharedTextFontCache = Rc<RefCell<SessionTextFontCache>>;
 
 pub(super) struct FontCache {
     by_id: HashMap<ObjectId, Rc<ResolvedFont>>,
+    /// A refused font is read once, however many strings and forms use it.
+    refused: HashMap<ObjectId, Decline>,
     session: Option<SharedTextFontCache>,
     inline_count: usize,
     max_fonts: usize,
@@ -973,6 +977,7 @@ impl FontCache {
     ) -> Self {
         Self {
             by_id: HashMap::new(),
+            refused: HashMap::new(),
             session,
             inline_count: 0,
             max_fonts: limits.max_fonts,
@@ -1001,6 +1006,24 @@ impl FontCache {
     }
 
     pub(super) fn resolve<S: ByteSource>(
+        &mut self,
+        pdf: &SourcePdf<S>,
+        font_obj: &Object,
+    ) -> Result<Rc<ResolvedFont>, Decline> {
+        let Object::Reference(id) = font_obj else {
+            return self.resolve_new(pdf, font_obj);
+        };
+        if let Some(decline) = self.refused.get(id) {
+            return Err(*decline);
+        }
+        let resolved = self.resolve_new(pdf, font_obj);
+        if let Err(decline) = &resolved {
+            self.refused.insert(*id, *decline);
+        }
+        resolved
+    }
+
+    fn resolve_new<S: ByteSource>(
         &mut self,
         pdf: &SourcePdf<S>,
         font_obj: &Object,

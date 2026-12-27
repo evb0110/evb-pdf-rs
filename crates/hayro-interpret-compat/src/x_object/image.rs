@@ -22,6 +22,7 @@ pub(crate) struct ImageXObject<'a> {
     pub(crate) stream: Stream<'a>,
     pub(crate) transfer_function: Option<ActiveTransferFunction>,
     pub(crate) warning_sink: WarningSinkFn,
+    /// EVB: ends the decoding early.
     pub(crate) stop: Stop,
 }
 
@@ -186,13 +187,17 @@ impl<'a> ImageXObject<'a> {
         // The transparency group already applies the fill alpha.
         context.fill_paint_mut().alpha = 1.0;
 
+        let image_xobject = Self {
+            stop: context.settings.stop.clone(),
+            ..self.clone()
+        };
         let image = if self.kind.is_mask() {
             Image::Stencil(StencilImage {
                 paint: context.get_paint(false),
-                image_xobject: self.clone(),
+                image_xobject,
             })
         } else {
-            Image::Raster(RasterImage(self.clone()))
+            Image::Raster(RasterImage(image_xobject))
         };
 
         device.draw_image(
@@ -246,7 +251,10 @@ impl<'a> ImageXObject<'a> {
     fn has_mask(&self) -> bool {
         let dict = self.stream.dict();
 
-        dict.contains_key(SMASK_IN_DATA) || dict.contains_key(SMASK) || dict.contains_key(MASK)
+        // Zero, the default, says that the data has no mask.
+        dict.get::<u8>(SMASK_IN_DATA).is_some_and(|kind| kind > 0)
+            || dict.contains_key(SMASK)
+            || dict.contains_key(MASK)
     }
 }
 

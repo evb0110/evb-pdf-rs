@@ -30,6 +30,11 @@ impl Indexed {
 
             let num_components = base_color_space.num_components();
 
+            // A table that ends early leaves its last colours at zero, as in
+            // other viewers. An empty one is no table.
+            if data.is_empty() {
+                return None;
+            }
             let mut byte_iter = data.iter().copied();
 
             let mut vals = vec![];
@@ -37,7 +42,7 @@ impl Indexed {
                 let mut temp = vec![];
 
                 for _ in 0..num_components {
-                    temp.push(byte_iter.next()?);
+                    temp.push(byte_iter.next().unwrap_or(0));
                 }
 
                 vals.push(temp);
