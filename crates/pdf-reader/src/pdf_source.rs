@@ -1364,7 +1364,8 @@ pub fn verify_written<'a, S: ByteSource + 'a, O: ByteSource>(
     output: &O,
     len: u64,
 ) -> Result<()> {
-    let reader = Reader::new(output, len)?;
+    let mut reader = Reader::new(output, len)?;
+    reader.strict = true;
     if !Reader::read(output, len, len.saturating_sub(6), 6)?.ends_with(b"%%EOF\n") {
         return Err(corrupt("The written PDF does not end with %%EOF"));
     }
@@ -3356,18 +3357,14 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
                 }
                 let before_at = at.saturating_sub(2);
                 let prefix_len = (at - before_at) as usize;
-                let around = Self::read(self.bytes, end, before_at, 64)?;
-                let eol = match &around[..prefix_len.min(around.len())] {
+                let prefix = Self::read(self.bytes, end, before_at, prefix_len)?;
+                let eol = match prefix.as_slice() {
                     [b'\r', b'\n'] => 2,
                     [_, b'\n' | b'\r'] | [b'\n' | b'\r'] => 1,
                     _ => continue,
                 };
                 if ends_object {
-                    let after_endobj = &around[(prefix_len + ENDOBJ.len()).min(around.len())..];
-                    if !after_endobj
-                        .first()
-                        .is_none_or(|&byte| is_pdf_whitespace(byte) || is_pdf_delimiter(byte))
-                    {
+                    if !self.keyword_at(at, end, ENDOBJ)? {
                         continue;
                     }
                     // Chunks overlap, so one end can be found twice.
@@ -3376,9 +3373,7 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
                     object_end = object_end.or(candidate);
                     continue;
                 }
-                if at - eol < start
-                    || stream_end_at(&around[prefix_len.min(around.len())..], true).is_none()
-                {
+                if at - eol < start || !self.matches_stream_end(at, end, true)? {
                     continue;
                 }
                 if found.is_some() {
@@ -3401,16 +3396,47 @@ impl<'a, S: ByteSource + ?Sized> Reader<'a, S> {
             .ok_or_else(|| corrupt("PDF stream has no endstream"))
     }
 
+    fn keyword_at(&self, pos: u64, limit: u64, word: &[u8]) -> Result<bool> {
+        let buf = Self::read(self.bytes, limit, pos, word.len() + 1)?;
+        Ok(buf.starts_with(word) && buf.get(word.len()).is_none_or(|&b| is_pdf_sep(b)))
+    }
+
+    fn skip_trivia(&self, mut pos: u64, limit: u64, comments: bool) -> Result<u64> {
+        let mut comment = false;
+        while pos < limit {
+            let chunk = Self::read(self.bytes, limit, pos, 4096)?;
+            for (i, &b) in chunk.iter().enumerate() {
+                if comment {
+                    comment = !matches!(b, b'\r' | b'\n');
+                } else if comments && b == b'%' {
+                    comment = true;
+                } else if !is_pdf_whitespace(b) {
+                    return Ok(pos + i as u64);
+                }
+            }
+            pos += chunk.len() as u64;
+        }
+        Ok(limit)
+    }
+
+    fn matches_stream_end(&self, pos: u64, limit: u64, require_endobj: bool) -> Result<bool> {
+        let at = self.skip_trivia(pos, limit, false)?;
+        if !self.keyword_at(at, limit, b"endstream")? {
+            return Ok(false);
+        }
+        Ok(!require_endobj
+            || self.keyword_at(self.skip_trivia(at + 9, limit, true)?, limit, b"endobj")?)
+    }
+
     /// Whether `len` bytes of stream data from absolute offset `start` end
     /// at a token-delimited `endstream` inside `bound` (and followed by a
-    /// token-delimited `endobj` for `Write` or strict verification).
+    /// token-delimited `endobj` for strict verification).
     fn ends_at_endstream(&self, start: u64, len: u64, bound: Option<u64>) -> Result<bool> {
         let limit = bound.map_or(self.len, |bound| (self.base + bound).min(self.len));
         let Some(end) = start.checked_add(len).filter(|end| *end <= limit) else {
             return Ok(false);
         };
-        let after = Self::read(self.bytes, limit, end, 256)?;
-        Ok(stream_end_at(&after, self.strict || self.policy == ReadPolicy::Write).is_some())
+        self.matches_stream_end(end, limit, self.strict)
     }
 
     /// A stream's decoded data, for the cross-reference and object streams
@@ -4028,6 +4054,8 @@ pub struct IndirectStreamEnds<'a> {
     indexed: Option<RevisionHistory<'a>>,
     /// The file has no cross-references to measure by.
     unindexed: bool,
+    /// Lazily collected `<num> <gen> obj <u64> endobj` lengths for unindexed recovery.
+    unindexed_lengths: Option<HashMap<ObjectId, u64>>,
     /// Cumulative byte budget for unindexed forward marker scans.
     scan_budget: usize,
     #[cfg(test)]
@@ -4080,10 +4108,47 @@ impl<'a> IndirectStreamEnds<'a> {
             bytes,
             indexed: None,
             unindexed: false,
-            scan_budget: bytes.len().saturating_mul(2).max(4096),
+            unindexed_lengths: None,
+            scan_budget: bytes.len().saturating_mul(3).max(4096),
             #[cfg(test)]
             scanned_bytes: 0,
         }
+    }
+
+    fn unindexed_length(&mut self, id: ObjectId) -> Option<u64> {
+        fn num<T: std::str::FromStr>(b: &[u8]) -> Option<T> {
+            std::str::from_utf8(b).ok()?.parse().ok()
+        }
+        let map = self.unindexed_lengths.get_or_insert_with(|| {
+            let budget = self.bytes.len().min(self.scan_budget);
+            let mut end = budget;
+            if end < self.bytes.len() && !is_pdf_sep(self.bytes[end]) {
+                end = self.bytes[..end]
+                    .iter()
+                    .rposition(|&b| is_pdf_sep(b))
+                    .map_or(0, |i| i + 1);
+            }
+            let (mut map, mut r) = (HashMap::new(), [&b""[..]; 5]);
+            for tok in self.bytes[..end]
+                .split(|&b| is_pdf_sep(b))
+                .filter(|t| !t.is_empty())
+            {
+                r.rotate_left(1);
+                r[4] = tok;
+                if r[2] == b"obj" && r[4] == b"endobj" {
+                    if let (Some(n), Some(g), Some(v)) = (num(r[0]), num(r[1]), num(r[3])) {
+                        map.entry((n, g)).or_insert(v);
+                    }
+                }
+            }
+            #[cfg(test)]
+            {
+                self.scanned_bytes = self.scanned_bytes.saturating_add(budget);
+            }
+            self.scan_budget = self.scan_budget.saturating_sub(budget);
+            map
+        });
+        map.get(&id).copied()
     }
 
     #[cfg(test)]
@@ -4164,42 +4229,43 @@ impl<'a> IndirectStreamEnds<'a> {
             }
         }
         if self.unindexed {
-            // Single forward, delimiter-aware scan for `endstream` and `endobj`
-            // stopping at the first decisive marker within a bounded total scan budget.
-            const ENDSTREAM: &[u8] = b"endstream";
-            const ENDOBJ: &[u8] = b"endobj";
             let body = usize::try_from(data)
                 .ok()
                 .and_then(|data| self.bytes.get(data..))
                 .unwrap_or_default();
+            if let Some(len) = length
+                .and_then(|id| self.unindexed_length(id))
+                .and_then(|len| usize::try_from(len).ok())
+            {
+                if body.get(len..).and_then(stream_end_at).is_some() {
+                    return Ok(len as u64);
+                }
+            }
+            let window = &body[..body.len().min(self.scan_budget)];
             let mut pos = 0_usize;
             let (result, checked) = loop {
-                let Some(hit) = find_bytes(&body[pos..], b"end") else {
-                    break (Err(corrupt("PDF stream has no endstream")), body.len());
+                let Some(hit) = find_bytes(&window[pos..], b"end") else {
+                    let msg = if window.len() < body.len() {
+                        "PDF stream scan exceeded its budget"
+                    } else {
+                        "PDF stream has no endstream"
+                    };
+                    break (Err(corrupt(msg)), window.len());
                 };
                 let at = pos + hit;
-                let rest = &body[at..];
-                let before_ok =
-                    at == 0 || is_pdf_whitespace(body[at - 1]) || is_pdf_delimiter(body[at - 1]);
+                let rest = &window[at..];
+                let before_ok = at == 0 || is_pdf_sep(window[at - 1]);
                 let is_token = |word: &[u8]| {
                     before_ok
                         && rest.starts_with(word)
-                        && rest
-                            .get(word.len())
-                            .is_none_or(|&byte| is_pdf_whitespace(byte) || is_pdf_delimiter(byte))
+                        && body.get(at + word.len()).is_none_or(|&b| is_pdf_sep(b))
                 };
-                if is_token(ENDSTREAM) {
-                    break (Ok(at as u64), at + ENDSTREAM.len());
-                } else if is_token(ENDOBJ) {
-                    break (
-                        Err(corrupt("PDF stream has no endstream")),
-                        at + ENDOBJ.len(),
-                    );
+                if is_token(b"endstream") {
+                    break (Ok(at as u64), at + 9);
+                } else if is_token(b"endobj") {
+                    break (Err(corrupt("PDF stream has no endstream")), at + 6);
                 }
                 pos = at + 3;
-                if pos > self.scan_budget {
-                    break (Err(corrupt("PDF stream scan exceeded its budget")), pos);
-                }
             };
             #[cfg(test)]
             {
@@ -4246,6 +4312,10 @@ impl<'a> IndirectStreamEnds<'a> {
         indexed.object_streams = object_streams;
         Ok(extent?.1)
     }
+}
+
+fn is_pdf_sep(byte: u8) -> bool {
+    is_pdf_whitespace(byte) || is_pdf_delimiter(byte)
 }
 
 #[derive(Debug)]
@@ -5955,9 +6025,13 @@ mod tests {
             "Preflight must reject endstreamJUNK when no real endstream follows"
         );
 
-        // (b) Declared length ends before `endstreamJUNK`, or before an inner `endstream`
-        // not followed by `endobj`: Write must NOT accept the shortened 5-byte slice.
-        for inner_body in ["0 0 m\nendstreamJUNK\n1 1 l", "0 0 m\nendstream\n1 1 l"] {
+        // (b) Glued `endstreamJUNK` at declared `/Length 5` is rejected and full body recovered;
+        // wrong `/Length 999` with an inner `endstream` skips the inner marker without `endobj`;
+        // strict verification rejects `/Length 5` before an inner `endstream` lacking `endobj`.
+        for (decl, inner_body) in [
+            (5usize, "0 0 m\nendstreamJUNK\n1 1 l"),
+            (999usize, "0 0 m\nendstream\n1 1 l"),
+        ] {
             let with_tail = build(&[
                 (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
                 (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
@@ -5967,7 +6041,7 @@ mod tests {
                 ),
                 (
                     4,
-                    format!("<< /Length 5 >>\nstream\n{inner_body}\nendstream"),
+                    format!("<< /Length {decl} >>\nstream\n{inner_body}\nendstream"),
                 ),
             ]);
             let source = SourcePdf::open(with_tail.as_slice(), with_tail.len() as u64).unwrap();
@@ -5977,6 +6051,23 @@ mod tests {
                 "Write must reject false endstream and keep the full body for {inner_body:?}"
             );
         }
+        let inner_strict = build(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R >>".into(),
+            ),
+            (
+                4,
+                "<< /Length 5 >>\nstream\n0 0 m\nendstream\n1 1 l\nendstream".into(),
+            ),
+        ]);
+        assert!(
+            SourcePdf::open_strict_verify(inner_strict.as_slice(), inner_strict.len() as u64)
+                .is_err(),
+            "strict verification must reject /Length 5 ending at endstream without endobj"
+        );
 
         // (c) Out-of-bound `endstream`: declared `/Length` reaches into object 5's `endstream`.
         let out_of_bound = build(&[
@@ -6075,6 +6166,178 @@ mod tests {
         assert!(
             super::viewer::load_viewer_image_source(out.as_slice(), len, 1, b"Im0").is_ok(),
             "PageRead::Image must use Display policy"
+        );
+    }
+
+    #[test]
+    fn ordinary_write_accepts_missing_endobj_and_long_comment_while_strict_requires_endobj() {
+        let build = |entries: &[(u32, String, bool)]| -> Vec<u8> {
+            let mut out = b"%PDF-1.7\n".to_vec();
+            let mut offsets = vec![0usize; entries.len() + 1];
+            for (id, body, with_endobj) in entries {
+                offsets[*id as usize] = out.len();
+                out.extend_from_slice(format!("{id} 0 obj\n{body}\n").as_bytes());
+                if *with_endobj {
+                    out.extend_from_slice(b"endobj\n");
+                }
+            }
+            let xref = out.len();
+            out.extend_from_slice(
+                format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes(),
+            );
+            for off in offsets.iter().skip(1) {
+                out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+            out.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                    offsets.len()
+                )
+                .as_bytes(),
+            );
+            out
+        };
+
+        // (a) Omitted `endobj` after a valid `/Length` + token-delimited `endstream`:
+        // ordinary Write and preflight accept; strict verification refuses.
+        let no_endobj = build(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into(), true),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), true),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R >>".into(),
+                true,
+            ),
+            (4, "<< /Length 5 >>\nstream\n0 0 m\nendstream".into(), false),
+            (5, "<< /Marker true >>".into(), true),
+        ]);
+        assert!(
+            SourcePdf::open(no_endobj.as_slice(), no_endobj.len() as u64).is_ok(),
+            "ordinary Write must accept valid /Length + endstream when endobj is omitted"
+        );
+        assert!(
+            crate::load_policy::load_pdf_bytes(&no_endobj).is_ok(),
+            "preflight must accept valid /Length + endstream when endobj is omitted"
+        );
+        assert!(
+            SourcePdf::open_strict_verify(no_endobj.as_slice(), no_endobj.len() as u64).is_err(),
+            "strict verification must still refuse omitted endobj"
+        );
+
+        // (b) Legal 300-byte comment (and >256-byte whitespace) before `endobj`:
+        // Write, preflight, strict verification, and wrong-length recovery must all accept.
+        let long_comment = format!("% {}\n", "c".repeat(300));
+        let long_ws = " ".repeat(300);
+        let with_comment = build(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into(), true),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), true),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R >>".into(),
+                true,
+            ),
+            (
+                4,
+                format!("<< /Length 5 >>\nstream\n0 0 m{long_ws}endstream\n{long_comment}"),
+                true,
+            ),
+        ]);
+        assert!(
+            SourcePdf::open(with_comment.as_slice(), with_comment.len() as u64).is_ok(),
+            "ordinary Write must accept >256-byte whitespace and 300-byte comment"
+        );
+        assert!(
+            SourcePdf::open_strict_verify(with_comment.as_slice(), with_comment.len() as u64)
+                .is_ok(),
+            "strict verification must accept >256-byte whitespace and 300-byte comment before endobj"
+        );
+
+        let wrong_len_with_comment = build(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into(), true),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), true),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R >>".into(),
+                true,
+            ),
+            (
+                4,
+                format!("<< /Length 999 >>\nstream\n0 0 m\nendstream\n{long_comment}"),
+                true,
+            ),
+        ]);
+        assert!(
+            SourcePdf::open(
+                wrong_len_with_comment.as_slice(),
+                wrong_len_with_comment.len() as u64
+            )
+            .is_ok(),
+            "recovery must accept 300-byte comment between endstream and endobj"
+        );
+
+        // (c) `endobject` straddling the old 256-byte window boundary must be refused by strict.
+        let pad = " ".repeat(240);
+        let glued_at_256 = build(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into(), true),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), true),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R >>".into(),
+                true,
+            ),
+            (
+                4,
+                format!("<< /Length 5 >>\nstream\n0 0 m\nendstream{pad}endobject"),
+                false,
+            ),
+        ]);
+        assert!(
+            SourcePdf::open_strict_verify(glued_at_256.as_slice(), glued_at_256.len() as u64)
+                .is_err(),
+            "strict verification must distinguish buffer end from object end on endobject"
+        );
+    }
+
+    #[test]
+    fn unindexed_recovery_accepts_adjacent_endstream_only_with_resolved_length() {
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Length 2 0 R >>\nstream\nABCendstream\nendobj\n2 0 obj\n3\nendobj\n";
+        let data = crate::types::find_bytes(pdf, b"ABC").unwrap() as u64;
+        let mut ends = super::IndirectStreamEnds::new(pdf);
+        assert_eq!(
+            ends.body_len(Some((2, 0)), data).unwrap(),
+            3,
+            "resolved indirect /Length must accept adjacent data+endstream"
+        );
+        // Without a resolved length, do not guess from adjoining `ABCendstream`.
+        let mut no_len = super::IndirectStreamEnds::new(pdf);
+        assert!(
+            no_len.body_len(None, data).is_err(),
+            "unindexed scan without a resolved length must not guess from adjoining data+endstream"
+        );
+        // Direct `/Length 3` with adjoining `ABCendstream` is also accepted by preflight.
+        let direct = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 3 >>\nstream\nABCendstream\nendobj\n";
+        assert!(
+            crate::load_policy::load_pdf_bytes(direct).is_ok(),
+            "direct /Length with adjacent data+endstream must pass preflight"
+        );
+    }
+
+    #[test]
+    fn unindexed_scan_budget_caps_search_before_scanning() {
+        let mut pdf = b"%PDF-1.7\n1 0 obj\n<< /Length 99999 >>\nstream\n".to_vec();
+        let data = pdf.len() as u64;
+        pdf.extend(std::iter::repeat_n(b'A', 20_000));
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let mut ends = super::IndirectStreamEnds::new(&pdf);
+        ends.scan_budget = 64;
+        assert!(
+            ends.body_len(None, data).is_err(),
+            "scan must fail when endstream lies past remaining scan_budget"
+        );
+        assert!(
+            ends.scanned_bytes() <= 64,
+            "scan must cap search range BEFORE scanning: scanned {} bytes with budget 64",
+            ends.scanned_bytes()
         );
     }
 }
