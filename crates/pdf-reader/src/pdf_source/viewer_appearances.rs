@@ -797,8 +797,8 @@ fn inherited_checkbox_value_does_not_select_radio_siblings() {
     use super::viewer_index;
     use lopdf::Stream;
     let mut doc = Document::with_version("1.7");
-    let on = doc.add_object(Stream::new(dictionary! {}, b"on".to_vec()));
-    let off = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let on = doc.add_object(Stream::new(dictionary! { "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] }, b"0 0 m 1 1 l S".to_vec()));
+    let off = doc.add_object(Stream::new(dictionary! { "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] }, Vec::new()));
     let checkbox = doc.add_object(dictionary! { "FT" => "Btn", "V" => "Yes" });
     let radio = doc.add_object(dictionary! { "FT" => "Btn", "Ff" => 1 << 15, "V" => "Yes" });
     let root = doc.add_object(dictionary! { "Type" => "Catalog" });
@@ -832,14 +832,22 @@ fn inherited_checkbox_value_does_not_select_radio_siblings() {
     }
 }
 
-// The selected group's /V is only enough to pick a normal appearance when
-// its state names identify a single child.
-fn radio_group_paint(equal_states: bool, override_value: bool) -> [bool; 2] {
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum RadioSiblingDefect {
+    MissingAppearance,
+    DanglingState,
+    InvalidBox,
+    InvalidMatrix,
+}
+
+#[cfg(test)]
+fn radio_group_paint(equal_states: bool, override_value: bool, defect: Option<RadioSiblingDefect>) -> [bool; 2] {
     use super::viewer_index;
     use lopdf::Stream;
     let mut doc = Document::with_version("1.7");
-    let on = doc.add_object(Stream::new(dictionary! {}, b"on".to_vec()));
-    let off = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let on = doc.add_object(Stream::new(dictionary! { "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] }, b"0 0 m 1 1 l S".to_vec()));
+    let off = doc.add_object(Stream::new(dictionary! { "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] }, Vec::new()));
     let outer = doc.add_object(dictionary! { "FT" => "Btn", "Ff" => 1 << 15, "V" => "Yes" });
     let group = doc.add_object(dictionary! { "Parent" => outer });
     if override_value {
@@ -851,10 +859,26 @@ fn radio_group_paint(equal_states: bool, override_value: bool) -> [bool; 2] {
     });
     let mut other = dictionary! { "Off" => off };
     other.set(if equal_states { "Yes" } else { "No" }, on);
-    let second = doc.add_object(dictionary! {
-        "Subtype" => "Widget", "Parent" => group,
-        "AP" => dictionary! { "N" => other },
-    });
+    let mut second = dictionary! { "Subtype" => "Widget", "Parent" => group };
+    match defect {
+        Some(RadioSiblingDefect::DanglingState) => other.set("Yes", Object::Reference((999, 0))),
+        Some(RadioSiblingDefect::InvalidBox) => {
+            let invalid = doc.add_object(Stream::new(dictionary! {}, b"0 0 m 1 1 l S".to_vec()));
+            other.set("Yes", invalid);
+        }
+        Some(RadioSiblingDefect::InvalidMatrix) => {
+            let invalid = doc.add_object(Stream::new(
+                dictionary! { "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()], "Matrix" => vec![0.into(); 6] },
+                b"0 0 m 1 1 l S".to_vec(),
+            ));
+            other.set("Yes", invalid);
+        }
+        _ => {}
+    }
+    if !matches!(defect, Some(RadioSiblingDefect::MissingAppearance)) {
+        second.set("AP", dictionary! { "N" => other });
+    }
+    let second = doc.add_object(second);
     let root = doc.add_object(dictionary! { "Type" => "Catalog" });
     doc.get_dictionary_mut(group)
         .unwrap()
@@ -876,22 +900,35 @@ fn radio_group_paint(equal_states: bool, override_value: bool) -> [bool; 2] {
         let selected = paint
             .select(&mut target, &widget, &mut Dictionary::new())
             .unwrap();
-        assert!(matches!(selected, Some(id) if id == on || id == off));
+        assert!(matches!(selected, Some(id) if id == on || id == off)
+            || (matches!(defect, Some(RadioSiblingDefect::MissingAppearance)) && selected.is_none()));
         selected == Some(on)
     })
 }
 
 #[test]
 fn radio_without_as_selects_unique_inherited_state() {
-    assert_eq!(radio_group_paint(false, false), [true, false]);
+    assert_eq!(radio_group_paint(false, false, None), [true, false]);
 }
 
 #[test]
 fn radio_without_as_leaves_equal_matches_off() {
-    assert_eq!(radio_group_paint(true, false), [false, false]);
+    assert_eq!(radio_group_paint(true, false, None), [false, false]);
 }
 
 #[test]
 fn radio_without_as_respects_intervening_value() {
-    assert_eq!(radio_group_paint(false, true), [false, true]);
+    assert_eq!(radio_group_paint(false, true, None), [false, true]);
+}
+
+#[test]
+fn radio_without_as_ignores_definitely_unusable_sibling_states() {
+    for defect in [
+        RadioSiblingDefect::MissingAppearance,
+        RadioSiblingDefect::DanglingState,
+        RadioSiblingDefect::InvalidBox,
+        RadioSiblingDefect::InvalidMatrix,
+    ] {
+        assert_eq!(radio_group_paint(true, false, Some(defect)), [true, false]);
+    }
 }
