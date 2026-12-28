@@ -4,7 +4,7 @@ use super::{
     annotations, collect_widget_chain, flatten_readonly_viewer_appearances, inherited_value,
     layers, slice, ViewerIndexes, ViewerSourceSession,
 };
-use crate::page_geometry::{intersect_rect, read_normalized_rect};
+use crate::page_geometry::{intersect_rect, object_to_f64, read_normalized_rect};
 use crate::pdf_source::{ByteSource, ReadPolicy, TargetedLoader};
 use crate::types::{
     annotation_print_flags, domain_error, format_pdf_object_ref, parse_default_appearance_bytes,
@@ -593,6 +593,67 @@ fn widget_font<S: ByteSource + ?Sized>(
     Ok(fonts.get(name).ok().cloned())
 }
 
+// Match the print rule: empty streams are valid; nonempty streams need a
+// finite positive BBox and, if present, a nonsingular finite Matrix. The
+// targeted reader stores empty stream skeletons, so consult the source extent.
+fn usable_radio_state<S: ByteSource + ?Sized>(
+    target: &mut TargetedLoader<'_, '_, S>,
+    widget: &Dictionary,
+    state: &[u8],
+) -> Result<bool> {
+    let Ok(ap) = widget.get(b"AP") else { return Ok(false) };
+    let Object::Dictionary(ap) = target.ensure_resolved_object(ap.clone())? else {
+        return Ok(false);
+    };
+    let Ok(normal) = ap.get(b"N") else { return Ok(false) };
+    let Object::Dictionary(states) = target.ensure_resolved_object(normal.clone())? else {
+        return Ok(false);
+    };
+    let Ok(raw) = states.get(state) else { return Ok(false) };
+    let Object::Stream(stream) = target.ensure_resolved_object(raw.clone())? else {
+        return Ok(false);
+    };
+    let id = raw
+        .as_reference()
+        .ok()
+        .map(|id| target.resolve_object_id(id))
+        .transpose()?;
+    if stream.content.is_empty()
+        && !id
+            .and_then(|id| target.stream_range(id))
+            .is_some_and(|(_, len)| len > 0)
+    {
+        return Ok(true);
+    }
+    target.load_dict_keys_shallow(&stream.dict, &[b"BBox", b"Matrix"])?;
+    if stream
+        .dict
+        .get(b"BBox")
+        .ok()
+        .and_then(|bbox| read_normalized_rect(&target.document, bbox).ok().flatten())
+        .is_none()
+    {
+        return Ok(false);
+    }
+    if let Ok(matrix) = stream.dict.get(b"Matrix") {
+        let numbers = (|| {
+            let values = target.document.dereference(matrix).ok()?.1.as_array().ok()?;
+            if values.len() != 6 {
+                return None;
+            }
+            values
+                .iter()
+                .map(|value| object_to_f64(target.document.dereference(value).ok()?.1).ok())
+                .collect::<Option<Vec<_>>>()
+        })();
+        let Some(m) = numbers else { return Ok(false) };
+        if !m.iter().all(|v| v.is_finite()) || m[0] * m[3] - m[1] * m[2] == 0.0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Inherit the button answer only when it identifies an unambiguous state.
 fn inherited_button_value<S: ByteSource + ?Sized>(
     target: &mut TargetedLoader<'_, '_, S>,
@@ -629,23 +690,22 @@ fn inherited_button_value<S: ByteSource + ?Sized>(
         *remaining = left;
         let mut selected = false;
         for kid in kids {
-            let Ok(Object::Dictionary(kid)) = target.ensure_resolved_object(kid) else {
-                return Ok(None);
+            let kid = match target.ensure_resolved_object(kid) {
+                Ok(Object::Dictionary(kid)) => kid,
+                Ok(_) => continue,
+                Err(error) if super::super::is_parse_error(error.as_ref()) => continue,
+                Err(_) => return Ok(None),
             };
-            let Ok(ap) = kid.get(b"AP") else { return Ok(None) };
-            let Ok(Object::Dictionary(ap)) = target.ensure_resolved_object(ap.clone()) else {
-                return Ok(None);
-            };
-            let Ok(normal) = ap.get(b"N") else { return Ok(None) };
-            let Ok(Object::Dictionary(states)) = target.ensure_resolved_object(normal.clone()) else {
-                return Ok(None);
-            };
-            if states.has(&name) {
-                if selected || &kid != widget {
-                    return Ok(None);
-                }
-                selected = true;
+            match usable_radio_state(target, &kid, &name) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) if super::super::is_parse_error(error.as_ref()) => continue,
+                Err(_) => return Ok(None),
             }
+            if selected || &kid != widget {
+                return Ok(None);
+            }
+            selected = true;
         }
         if !selected {
             return Ok(None);
