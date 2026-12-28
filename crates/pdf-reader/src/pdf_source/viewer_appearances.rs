@@ -666,7 +666,7 @@ fn usable_radio_state<S: ByteSource + ?Sized>(
     Ok(true)
 }
 
-/// Inherit the button answer only when it identifies an unambiguous state.
+/// Inherit the button answer for an unambiguous state or radios in unison.
 fn inherited_button_value<S: ByteSource + ?Sized>(
     target: &mut TargetedLoader<'_, '_, S>,
     widget: &Dictionary,
@@ -690,6 +690,7 @@ fn inherited_button_value<S: ByteSource + ?Sized>(
         return Ok(None);
     };
     if flags & i64::from(annotations::FIELD_FLAG_RADIO) != 0 && name != b"Off" {
+        let in_unison = flags & (1 << 25) != 0;
         let Some(kids) = chain.get(1).and_then(|parent| parent.get(b"Kids").ok()) else {
             return Ok(None);
         };
@@ -714,10 +715,10 @@ fn inherited_button_value<S: ByteSource + ?Sized>(
                 Err(error) if super::super::is_parse_error(error.as_ref()) => continue,
                 Err(_) => return Ok(None),
             }
-            if selected || &kid != widget {
+            if !in_unison && (selected || &kid != widget) {
                 return Ok(None);
             }
-            selected = true;
+            selected |= &kid == widget;
         }
         if !selected {
             return Ok(None);
