@@ -126,10 +126,7 @@ impl TextState {
         }
     }
 
-    fn clipped(&self, width: f64, vertical: bool) -> bool {
-        let Some([l, b, r, t]) = self.clip else {
-            return false;
-        };
+    fn clipped(&self, [l, b, r, t]: Bounds, width: f64, vertical: bool) -> bool {
         let advance = width / self.font_size;
         if !advance.is_finite() || advance == 0.0 {
             return false;
@@ -1543,6 +1540,10 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         }
 
         let mut glyphs_left = self.glyphs_left;
+        // Both are constant across a text-showing operation. Ordinary runs
+        // need no per-glyph transform for visibility.
+        let hidden_layer = state.hidden_at.is_some();
+        let clip = state.clip;
         let res = font.for_each_decoded_glyph(
             raw_bytes,
             &mut glyphs_left,
@@ -1563,7 +1564,8 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 if font.word_spacing_applies(code) {
                     char_spacing += state.word_spacing;
                 }
-                let hidden = state.hidden_at.is_some() || state.clipped(scaled_dim, vertical);
+                let hidden = hidden_layer
+                    || clip.is_some_and(|bounds| state.clipped(bounds, scaled_dim, vertical));
                 if category.is_whitespace || omitted || hidden {
                     if hidden {
                         self.flush_chunk(chunk)?;
