@@ -270,6 +270,68 @@ impl ImagePlanes<'_> {
     }
 }
 
+// At these device-coordinate magnitudes the two-pixel margin also
+// covers the rasterizer's coordinate quantization.
+pub(super) fn bounded_geometry(r: Rect) -> bool {
+    [r.x0, r.y0, r.x1, r.y1]
+        .iter()
+        .all(|v| v.is_finite() && v.abs() <= 1_048_576.0)
+}
+
+fn alpha_layer_bounds(image: Rect, mask: Rect, clip: Rect) -> Option<Rect> {
+    if !bounded_geometry(image) || !bounded_geometry(mask) {
+        return None;
+    }
+    let bounds = image.union(mask);
+    Some(
+        Rect::new(
+            bounds.x0.floor() - 2.0,
+            bounds.y0.floor() - 2.0,
+            bounds.x1.ceil() + 2.0,
+            bounds.y1.ceil() + 2.0,
+        )
+        .intersect(clip),
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static ALPHA_LAYER_COST: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    static UNBOUNDED_ALPHA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DISABLE_WORK_BOUNDS_ALPHA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn force_unbounded_alpha(force: bool) -> bool {
+    UNBOUNDED_ALPHA.with(|old| old.replace(force))
+}
+
+#[cfg(test)]
+pub(crate) fn force_disable_work_bounds_alpha(force: bool) -> bool {
+    DISABLE_WORK_BOUNDS_ALPHA.with(|old| old.replace(force))
+}
+
+pub(super) fn bounded_alpha_enabled() -> bool {
+    #[cfg(test)]
+    if UNBOUNDED_ALPHA.with(|flag| flag.get()) {
+        return false;
+    }
+    true
+}
+
+fn work_bounds_alpha_enabled() -> bool {
+    #[cfg(test)]
+    if DISABLE_WORK_BOUNDS_ALPHA.with(|flag| flag.get()) {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn take_alpha_layer_cost() -> (u64, u64) {
+    ALPHA_LAYER_COST.with(|cost| cost.replace((0, 0)))
+}
+
 impl Renderer<'_> {
     fn draw_image_with_alpha_mask(
         &mut self,
@@ -291,17 +353,102 @@ impl Renderer<'_> {
             interpolate: alpha_data.interpolate,
         };
 
-        self.ctx.push_layer(None, None, None, None, None);
+        // Keep the original two samplers. The outer private layer is
+        // transparent outside their union, including after DestIn.
+        // Using a work bound instead of a layer clip avoids applying an active
+        // fractional or non-rectangular clip's coverage twice.
+        let (bounded, used_work_limit_only) = if bounded_alpha_enabled()
+            && !self.in_type3_glyph
+            && !self.inside_pattern
+            && self.allow_work_bounded_alpha
+        {
+            let image = image_transform.transform_rect_bbox(Rect::new(
+                0.0,
+                0.0,
+                f64::from(img_width),
+                f64::from(img_height),
+            ));
+            let mask = mask_transform.transform_rect_bbox(Rect::new(
+                0.0,
+                0.0,
+                f64::from(alpha_data.width),
+                f64::from(alpha_data.height),
+            ));
+            if let Some(clip) = self.bounded_alpha_clip {
+                (alpha_layer_bounds(image, mask, clip), false)
+            } else if work_bounds_alpha_enabled() {
+                let target = Rect::new(
+                    0.0,
+                    0.0,
+                    f64::from(self.ctx.width()),
+                    f64::from(self.ctx.height()),
+                );
+                (alpha_layer_bounds(image, mask, target), true)
+            } else {
+                (None, false)
+            }
+        } else {
+            (None, false)
+        };
+        if bounded.is_some_and(|r| r.width() <= 0.0 || r.height() <= 0.0) {
+            return;
+        }
+        #[cfg(test)]
+        super::record_layer_diagnostic(|d| {
+            if bounded.is_some() {
+                if used_work_limit_only {
+                    d.bounded_alpha_work_limit += 1;
+                } else {
+                    d.bounded_alpha_integral_clip += 1;
+                }
+            } else if self.in_type3_glyph || self.inside_pattern || !bounded_alpha_enabled() {
+                d.unbounded_alpha_other += 1;
+            } else {
+                match self.alpha_fallback_reason {
+                    super::AlphaFallbackReason::FractionalClip => {
+                        d.unbounded_alpha_fractional_clip += 1;
+                    }
+                    super::AlphaFallbackReason::SoftMask => {
+                        d.unbounded_alpha_soft_mask += 1;
+                    }
+                    super::AlphaFallbackReason::BlendMode => {
+                        d.unbounded_alpha_blend += 1;
+                    }
+                    super::AlphaFallbackReason::Other => {
+                        d.unbounded_alpha_other += 1;
+                    }
+                }
+            }
+        });
+        #[cfg(not(test))]
+        let _ = used_work_limit_only;
+        #[cfg(test)]
+        ALPHA_LAYER_COST.with(|cost| {
+            let (draws, rows) = cost.get();
+            // Vello 0.4 buckets destructive layers into four-pixel rows.
+            // Count the row scope actually submitted to the inner layer.
+            let layer_rows = bounded.map_or_else(
+                || u64::from(self.ctx.height()).div_ceil(4),
+                |r| (r.y1 as u64).div_ceil(4) - r.y0 as u64 / 4,
+            );
+            cost.set((draws + 1, rows + layer_rows));
+        });
+        if let Some(work_bounds) = bounded {
+            self.ctx
+                .push_layer_with_work_bounds(work_bounds, None, None, None);
+        } else {
+            self.ctx.push_layer(None, None, None, None, None);
+        }
         self.ctx.set_transform(image_transform);
         self.draw_image(image_data, None);
 
-        self.ctx.push_layer(
-            None,
-            Some(peniko::BlendMode::new(Mix::Normal, Compose::DestIn)),
-            None,
-            None,
-            None,
-        );
+        let dest_in = Some(peniko::BlendMode::new(Mix::Normal, Compose::DestIn));
+        if let Some(work_bounds) = bounded {
+            self.ctx
+                .push_layer_with_work_bounds(work_bounds, dest_in, None, None);
+        } else {
+            self.ctx.push_layer(None, dest_in, None, None, None);
+        }
         self.ctx.set_transform(mask_transform);
         // No recursion: the solid image's size and interpolation always match `alpha_data`.
         self.draw_image(RenderImageData::Solid(mask_image), Some(alpha_data));
@@ -914,6 +1061,19 @@ impl Renderer<'_> {
             return;
         }
 
+        self.allow_work_bounded_alpha =
+            props.soft_mask.is_none() && props.blend_mode == hayro_interpret::BlendMode::Normal;
+        if !self.allow_work_bounded_alpha {
+            self.bounded_alpha_clip = None;
+            #[cfg(test)]
+            {
+                self.alpha_fallback_reason = if props.soft_mask.is_some() {
+                    super::AlphaFallbackReason::SoftMask
+                } else {
+                    super::AlphaFallbackReason::BlendMode
+                };
+            }
+        }
         self.apply_image_props(&props);
         let mut transform = props.transform;
         self.ctx.set_paint_transform(Affine::IDENTITY);
@@ -1206,6 +1366,19 @@ impl Renderer<'_> {
         decoded: Rc<DecodedRaster>,
         drawn_key: Option<DrawnKey>,
     ) {
+        self.allow_work_bounded_alpha =
+            props.soft_mask.is_none() && props.blend_mode == hayro_interpret::BlendMode::Normal;
+        if !self.allow_work_bounded_alpha {
+            self.bounded_alpha_clip = None;
+            #[cfg(test)]
+            {
+                self.alpha_fallback_reason = if props.soft_mask.is_some() {
+                    super::AlphaFallbackReason::SoftMask
+                } else {
+                    super::AlphaFallbackReason::BlendMode
+                };
+            }
+        }
         self.apply_image_props(props);
         self.ctx.set_paint_transform(Affine::IDENTITY);
         self.ctx.set_aliasing_threshold(Some(1));
@@ -1600,6 +1773,9 @@ pub(super) fn decode_stencil_for_cache(
     target: (u32, u32),
 ) -> Option<DecodedStencil> {
     let stop = &global.bands.budget.stop;
+    if stop.wanted() {
+        return None;
+    }
     let mut decoded = if global.image_cache.borrow().is_enabled() {
         try_decode_ccitt_stencil_packed(s.stream(), s.width(), s.height(), s.interpolate(), stop)
             .or_else(|| {
@@ -1630,6 +1806,9 @@ pub(super) fn decode_stencil_for_cache(
             Some(target),
         );
     }
+    if global.bands.budget.stop.wanted() {
+        return None;
+    }
     decoded
 }
 
@@ -1640,6 +1819,9 @@ pub(super) fn decode_raster_for_cache(
     target: (u32, u32),
 ) -> Option<DecodedRaster> {
     let stop = &global.bands.budget.stop;
+    if stop.wanted() {
+        return None;
+    }
     let mut decoded = if global.image_cache.borrow().is_enabled() {
         try_decode_ccitt_raster_packed(r.stream(), r.width(), r.height(), r.interpolate(), stop)
             .or_else(|| {
@@ -1673,6 +1855,9 @@ pub(super) fn decode_raster_for_cache(
             |image, alpha| decoded = Some(DecodedRaster::Standard { image, alpha }),
             Some(target),
         );
+    }
+    if global.bands.budget.stop.wanted() {
+        return None;
     }
     decoded
 }

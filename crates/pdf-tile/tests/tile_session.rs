@@ -2605,6 +2605,9 @@ fn desktop_direct_scans_decode_oversized_pages_in_rows() {
     }
 }
 
+const MARK_WRAPPER: &str =
+    "q 1 0 0 1 0 0 cm 0 0 100 100 re W n\nq 40 40 20 20 re W n 1 0 0 1 0 0 cm /Mark Do Q\nQ\n";
+
 #[test]
 fn a_highlight_over_a_streamed_scan_keeps_the_scan_and_the_mark_in_each_tile() {
     let scan = scan_image(
@@ -2627,7 +2630,7 @@ fn a_highlight_over_a_streamed_scan_keeps_the_scan_and_the_mark_in_each_tile() {
     };
     let paint = b"/GS gs 1 1 0 rg 40 40 20 20 re f";
     let gs = "/ExtGState << /GS << /BM /Multiply /ca 1 >> >>";
-    let draw = "q /Mark Do Q";
+    let draw = MARK_WRAPPER;
     let desktop = || ImageBudget::new(128 << 20, || false).with_scan_bytes(320 << 20);
     for budget in [desktop(), ImageBudget::for_job()] {
         let mut page = open(paint, gs, draw, budget).unwrap();
@@ -2663,13 +2666,16 @@ fn a_highlight_over_a_streamed_scan_keeps_the_scan_and_the_mark_in_each_tile() {
     }
     let mut padded = paint.to_vec();
     padded.resize(64 * 1024, b' ');
-    let replay = "/Mark Do ".repeat(257);
+    let replay = format!(
+        "q 1 0 0 1 0 0 cm 0 0 100 100 re W n\n{}Q\n",
+        "q 40 40 20 20 re W n 1 0 0 1 0 0 cm /Mark Do Q\n".repeat(257)
+    );
     for (ops, res, body) in [
         (b"/Scan Do".as_slice(), "", draw),
         (b"/Scan Do", "/XObject << /Scan 1 0 R >>", draw),
         (b"/Mark Do", "", draw),
         (b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI", "", draw),
-        (paint, gs, "/Mark Do /Scan Do"),
+        (paint, gs, "q /Mark Do Q /Scan Do"),
         (
             paint,
             "/ExtGState << /GS << /SMask << /G 2 0 R >> >> >>",
@@ -2682,6 +2688,415 @@ fn a_highlight_over_a_streamed_scan_keeps_the_scan_and_the_mark_in_each_tile() {
             NativeErrorCode::TooLarge
         );
     }
+}
+
+#[test]
+fn a_markup_appearance_over_a_streamed_scan_admits_underlines_and_nested_forms() {
+    let scan = scan_image(
+        "/Width 8100 /Height 8000 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode",
+        &compressed_rows(1013 * 8000, 1013, |_, row| row[350..].fill(255)),
+    );
+    let desktop = || ImageBudget::new(128 << 20, || false).with_scan_bytes(320 << 20);
+    let gs = "/ExtGState << /GS << /Type /ExtGState /BM /Multiply /CA 1 /ca 1 >> >>";
+
+    // EVB Viewer Underline / StrikeOut / Squiggly appearance uses bounded w/J/j/S.
+    let underline_form = stream_obj(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << {gs} >>"),
+        b"q /GS gs 1 0 0 RG 1 J 1 j 4 w 40 50 m 60 50 l S Q",
+    );
+    let underline_pdf = scan_pdf(
+        &[&scan, &underline_form],
+        &[SCAN_DRAW, MARK_WRAPPER],
+        "/XObject << /Scan 1 0 R /Mark 2 0 R >>",
+    );
+    for budget in [desktop(), ImageBudget::for_job()] {
+        let mut page = SinglePageSlice::open_with_image_budget(underline_pdf.clone(), budget)
+            .expect("bounded underline over scan should open");
+        let pixels = page
+            .render_tile(
+                100,
+                100,
+                TileBackground::OpaqueWhite,
+                [1., 0., 0., -1., 0., 100.],
+            )
+            .and_then(Rendered::complete)
+            .unwrap();
+        assert_eq!(pixel_at(&pixels, 100, 50, 50), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&pixels, 100, 25, 50), [0, 0, 0, 255]);
+    }
+
+    // Isolated wrappers with NoRotate counter-rotation matrices at 90/180/270 deg.
+    let highlight_form = stream_obj(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << {gs} >>"),
+        b"q /GS gs 1 1 0 rg 40 40 20 20 re f Q",
+    );
+    for (angle, rot) in [
+        (0, ""),
+        (90, "0 1 -1 0 100 20 cm "),
+        (180, "-1 0 0 -1 80 120 cm "),
+        (270, "0 -1 1 0 -20 100 cm "),
+    ] {
+        let wrapper = format!(
+            "q 1 0 0 1 0 0 cm 0 0 100 100 re W n\nq {rot}40 40 20 20 re W n 1 0 0 1 0 0 cm /Mark Do Q\nQ\n"
+        );
+        let pdf = scan_pdf(
+            &[&scan, &highlight_form],
+            &[SCAN_DRAW, wrapper.as_str()],
+            "/XObject << /Scan 1 0 R /Mark 2 0 R >>",
+        );
+        SinglePageSlice::open_with_image_budget(pdf, desktop())
+            .unwrap_or_else(|e| panic!("rotation {angle} wrapper should open: {e}"));
+    }
+
+    // One-level nested Form highlight (as emitted by some PDF editors).
+    let inner = stream_obj(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << {gs} >>"),
+        b"q /GS gs 1 1 0 rg 40 40 20 20 re f Q",
+    );
+    let outer = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /Fm0 3 0 R >> >>",
+        b"q /Fm0 Do Q",
+    );
+    let nested_pdf = scan_pdf(
+        &[&scan, &outer, &inner],
+        &[SCAN_DRAW, MARK_WRAPPER],
+        "/XObject << /Scan 1 0 R /Mark 2 0 R >>",
+    );
+    let mut nested = SinglePageSlice::open_with_image_budget(nested_pdf, desktop())
+        .expect("1-level nested highlight form should open");
+    let pixels = nested
+        .render_tile(
+            100,
+            100,
+            TileBackground::OpaqueWhite,
+            [1., 0., 0., -1., 0., 100.],
+        )
+        .and_then(Rendered::complete)
+        .unwrap();
+    assert_eq!(pixel_at(&pixels, 100, 50, 50), [255, 255, 0, 255]);
+
+    // Unmarked page without a highlight renders identically across budgets.
+    let unmarked_pdf = scan_pdf(&[&scan], &[SCAN_DRAW], "/XObject << /Scan 1 0 R >>");
+    let render_unmarked = |budget| {
+        let mut page = SinglePageSlice::open_with_image_budget(unmarked_pdf.clone(), budget)
+            .expect("unmarked scan should open");
+        page.render_tile(
+            100,
+            100,
+            TileBackground::OpaqueWhite,
+            [1., 0., 0., -1., 0., 100.],
+        )
+        .and_then(Rendered::complete)
+        .unwrap()
+    };
+    let desktop_px = render_unmarked(desktop());
+    let job_px = render_unmarked(ImageBudget::for_job());
+    assert_eq!(desktop_px, job_px);
+    assert_eq!(pixel_at(&desktop_px, 100, 50, 50), [255, 255, 255, 255]);
+    assert_eq!(pixel_at(&desktop_px, 100, 25, 50), [0, 0, 0, 255]);
+}
+
+#[test]
+fn a_hostile_appearance_beside_a_streamed_scan_is_refused() {
+    let scan = scan_image(
+        "/Width 8100 /Height 8000 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode",
+        &compressed_rows(1013 * 8000, 1013, |_, row| row[350..].fill(255)),
+    );
+    let desktop = || ImageBudget::new(128 << 20, || false).with_scan_bytes(320 << 20);
+    let gs = "/ExtGState << /GS << /BM /Multiply /ca 1 >> >>";
+    let open = |extra_dict: &str, paint: &[u8], resources: &str, draw: &str| {
+        let form = stream_obj(
+            &format!("/Type /XObject /Subtype /Form {extra_dict} /Resources << {resources} >>"),
+            paint,
+        );
+        let pdf = scan_pdf(
+            &[&scan, &form],
+            &[SCAN_DRAW, draw],
+            "/XObject << /Scan 1 0 R /Mark 2 0 R >>",
+        );
+        SinglePageSlice::open_with_image_budget(pdf, desktop())
+    };
+    let bbox = "/BBox [0 0 100 100]";
+    let deep_q = format!(
+        "{} 1 1 0 rg 40 40 20 20 re f {}",
+        "q ".repeat(16),
+        "Q ".repeat(16)
+    );
+    let many_zero_draws = format!(
+        "q 1 0 0 1 0 0 cm 0 0 100 100 re W n\n{}Q\n",
+        "q 40 40 20 20 re W n 1 0 0 1 0 0 cm /Mark Do Q\n".repeat(513)
+    );
+    let many_segments = "40 40 20 20 re f ".repeat(2100);
+    let cases: [(&str, &str, &[u8], &str, &str); 15] = [
+        (
+            "many saved states",
+            bbox,
+            deep_q.as_bytes(),
+            gs,
+            MARK_WRAPPER,
+        ),
+        (
+            "unclosed saved state",
+            bbox,
+            b"q 1 1 0 rg 40 40 20 20 re f",
+            gs,
+            MARK_WRAPPER,
+        ),
+        (
+            "long dash array",
+            bbox,
+            b"[1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1] 0 d 40 40 m 60 60 l S",
+            gs,
+            MARK_WRAPPER,
+        ),
+        (
+            "extgstate dash array",
+            bbox,
+            b"/GS gs 40 40 m 60 60 l S",
+            "/ExtGState << /GS << /D [[1 1 1 1 1 1 1 1] 0] >> >>",
+            MARK_WRAPPER,
+        ),
+        (
+            "extgstate stroke setting",
+            bbox,
+            b"/GS gs 40 40 m 60 60 l S",
+            "/ExtGState << /GS << /LW 2 >> >>",
+            MARK_WRAPPER,
+        ),
+        (
+            "miter limit",
+            bbox,
+            b"10 M 40 40 m 60 60 l S",
+            gs,
+            MARK_WRAPPER,
+        ),
+        (
+            "nonzero clip",
+            bbox,
+            b"40 40 20 20 re W n 1 1 0 rg 40 40 20 20 re f",
+            gs,
+            MARK_WRAPPER,
+        ),
+        (
+            "evenodd clip",
+            bbox,
+            b"40 40 20 20 re W* n 1 1 0 rg 40 40 20 20 re f",
+            gs,
+            MARK_WRAPPER,
+        ),
+        (
+            "zero-byte form repeated",
+            bbox,
+            b"",
+            "",
+            many_zero_draws.as_str(),
+        ),
+        (
+            "huge bbox",
+            "/BBox [0 0 1000000 100]",
+            b"1 1 0 rg 40 40 20 20 re f",
+            gs,
+            MARK_WRAPPER,
+        ),
+        (
+            "non-finite bbox",
+            "/BBox [0 0 9999999999999999999999999999999999999999.0 100]",
+            b"1 1 0 rg 40 40 20 20 re f",
+            gs,
+            MARK_WRAPPER,
+        ),
+        (
+            "huge matrix",
+            "/BBox [0 0 100 100] /Matrix [100000 0 0 100000 0 0]",
+            b"1 1 0 rg 40 40 20 20 re f",
+            gs,
+            MARK_WRAPPER,
+        ),
+        (
+            "non-finite matrix",
+            "/BBox [0 0 100 100] /Matrix [9999999999999999999999999999999999999999.0 0 0 1 0 0]",
+            b"1 1 0 rg 40 40 20 20 re f",
+            gs,
+            MARK_WRAPPER,
+        ),
+        (
+            "chained cm overflow",
+            bbox,
+            b"100 0 0 100 0 0 cm 100 0 0 100 0 0 cm 1 1 0 rg 0 0 1 1 re f",
+            gs,
+            MARK_WRAPPER,
+        ),
+        (
+            "excessive path segments",
+            bbox,
+            many_segments.as_bytes(),
+            gs,
+            MARK_WRAPPER,
+        ),
+    ];
+    let mut accepted = Vec::new();
+    for (label, extra_dict, paint, res, draw) in cases {
+        match open(extra_dict, paint, res, draw) {
+            Ok(_) => accepted.push(label),
+            Err(err) => assert_eq!(err.code, NativeErrorCode::TooLarge, "{label}"),
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "hostile appearances unexpectedly accepted: {accepted:?}"
+    );
+
+    // Deeper nested Forms (> 2 levels) are also refused.
+    let level3 = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100]",
+        b"1 1 0 rg 40 40 20 20 re f",
+    );
+    let level2 = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /L3 4 0 R >> >>",
+        b"/L3 Do",
+    );
+    let level1 = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /L2 3 0 R >> >>",
+        b"/L2 Do",
+    );
+    let deep_nested = scan_pdf(
+        &[&scan, &level1, &level2, &level3],
+        &[SCAN_DRAW, MARK_WRAPPER],
+        "/XObject << /Scan 1 0 R /Mark 2 0 R >>",
+    );
+    assert_eq!(
+        SinglePageSlice::open_with_image_budget(deep_nested, desktop())
+            .unwrap_err()
+            .code,
+        NativeErrorCode::TooLarge
+    );
+}
+
+#[test]
+fn a_foreign_form_or_unbounded_caller_state_beside_a_scan_is_refused() {
+    let scan = scan_image(
+        "/Width 8100 /Height 8000 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode",
+        &compressed_rows(1013 * 8000, 1013, |_, row| row[350..].fill(255)),
+    );
+    let desktop = || ImageBudget::new(128 << 20, || false).with_scan_bytes(320 << 20);
+    let simple_form = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >>",
+        b"1 0 0 RG 40 50 m 60 50 l S",
+    );
+    let scaled_form = stream_obj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Matrix [100 0 0 100 0 0] /Resources << >>",
+        b"1 1 0 rg 0 0 1 1 re f",
+    );
+    let cases: [(&str, &[u8], &str, &str, &str); 11] = [
+        (
+            "bare foreign form",
+            &simple_form,
+            SCAN_DRAW,
+            "q /Mark Do Q",
+            "",
+        ),
+        (
+            "foreign form under huge caller matrix",
+            &simple_form,
+            SCAN_DRAW,
+            "q 100000 0 0 100000 0 0 cm /Mark Do Q",
+            "",
+        ),
+        (
+            "foreign form under huge caller line width",
+            &simple_form,
+            SCAN_DRAW,
+            "q 5000 w /Mark Do Q",
+            "",
+        ),
+        (
+            "root-level line width before wrapper",
+            &simple_form,
+            SCAN_DRAW,
+            "5000 w q 1 0 0 1 0 0 cm 0 0 100 100 re W n q 40 40 20 20 re W n 1 0 0 1 0 0 cm /Mark Do Q Q",
+            "",
+        ),
+        (
+            "line width inside wrapper frame",
+            &simple_form,
+            SCAN_DRAW,
+            "q 1 0 0 1 0 0 cm 0 0 100 100 re W n q 5000 w 40 40 20 20 re W n 1 0 0 1 0 0 cm /Mark Do Q Q",
+            "",
+        ),
+        (
+            "foreign form inside scan block",
+            &simple_form,
+            "q 100 0 0 100 0 0 cm /Scan Do /Mark Do Q",
+            "",
+            "",
+        ),
+        (
+            "huge placement matrix in wrapper",
+            &simple_form,
+            SCAN_DRAW,
+            "q 1 0 0 1 0 0 cm 0 0 100 100 re W n q 40 40 20 20 re W n 100000 0 0 100000 0 0 cm /Mark Do Q Q",
+            "",
+        ),
+        (
+            "composed placement plus form matrix overflow",
+            &scaled_form,
+            SCAN_DRAW,
+            "q 1 0 0 1 0 0 cm 0 0 100 100 re W n q 40 40 20 20 re W n 100 0 0 100 0 0 cm /Mark Do Q Q",
+            "",
+        ),
+        (
+            "wrapper extgstate line width",
+            &simple_form,
+            SCAN_DRAW,
+            "q 1 0 0 1 0 0 cm 0 0 100 100 re W n q /Bad gs 40 40 20 20 re W n 1 0 0 1 0 0 cm /Mark Do Q Q",
+            "/ExtGState << /Bad << /LW 5000 >> >>",
+        ),
+        (
+            "stack underflow before wrapper",
+            &simple_form,
+            "q 100 0 0 100 0 0 cm /Scan Do Q Q",
+            MARK_WRAPPER,
+            "",
+        ),
+        (
+            "unused foreign form on unmarked scan",
+            &simple_form,
+            SCAN_DRAW,
+            "",
+            "",
+        ),
+    ];
+    let mut accepted = Vec::new();
+    for (label, form, s1, s2, extra_res) in cases {
+        let res = format!("/XObject << /Scan 1 0 R /Mark 2 0 R >> {extra_res}");
+        let pdf = scan_pdf(&[&scan, form], &[s1, s2], &res);
+        match SinglePageSlice::open_with_image_budget(pdf, desktop()) {
+            Ok(_) => accepted.push(label),
+            Err(err) => assert_eq!(err.code, NativeErrorCode::TooLarge, "{label}"),
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "foreign/caller-state cases unexpectedly accepted: {accepted:?}"
+    );
+}
+
+#[test]
+fn a_large_flate_picture_inside_a_form_is_refused_in_a_job() {
+    let plane = flate_plane(6000 * 4000 * 3, 0);
+    let pdf = placed_photo(&plane, None);
+    // In 0.2.0, ImageBudget::for_job() keeps max_bytes at 0 so large Flate
+    // pictures inside Forms are refused rather than admitted through the
+    // non-direct Bands::admit branch.
+    assert_eq!(
+        SinglePageSlice::open_with_image_budget(pdf.clone(), ImageBudget::for_job())
+            .unwrap_err()
+            .code,
+        NativeErrorCode::TooLarge
+    );
+    // Desktop caller with an explicit non-direct byte budget still opens it.
+    SinglePageSlice::open_with_image_budget(pdf, ImageBudget::new(96_000_000, || false))
+        .expect("explicit desktop byte budget should still open placed photo");
 }
 
 #[test]

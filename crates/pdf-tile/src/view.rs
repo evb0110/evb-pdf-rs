@@ -142,6 +142,8 @@ impl SinglePageSlice {
     ) -> Result<Rendered, NativeError> {
         validate::validate_dimensions(width, height)?;
         validate::validate_matrix(pdf_to_target)?;
+        self.pdf
+            .with_dependent(|_, cache| cache.bands.budget.check())?;
         let kept = |page: &Self| {
             page.view
                 .as_ref()
@@ -309,6 +311,8 @@ impl SinglePageSlice {
             cancelled
         });
         cancelled?;
+        self.pdf
+            .with_dependent(|_, cache| cache.bands.budget.check())?;
         if done.len() != count {
             return Ok(None);
         }

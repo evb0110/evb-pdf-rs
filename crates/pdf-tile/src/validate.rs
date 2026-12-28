@@ -1,10 +1,12 @@
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{HashMap, HashSet};
 use std::sync::MutexGuard;
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::content::UntypedIter;
-use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
+use hayro_interpret::hayro_syntax::object::{
+    Array, Dict, Name, Number, Object, ObjectIdentifier, Stream,
+};
 use hayro_interpret::hayro_syntax::page::{Page, Resources};
 use hayro_interpret::Stop;
 use kurbo::Affine;
@@ -364,47 +366,520 @@ fn sibling_pixels(dict: &Dict<'_>) -> Option<u64> {
     (total <= MAX_LARGE_SCAN_SIBLING_PIXELS).then_some(total)
 }
 
-// An annotation can paint paths over a scan, but it must not invoke the
-// picture again, even through a fallback to the page's resources. Use the
-// interpreter's own instruction reader. Only plain appearance streams qualify.
-fn scan_appearance(stream: &Stream<'_>) -> Option<usize> {
-    let dict = stream.dict();
-    if dict.contains_key(b"Group") || !stream.filters().is_empty() {
+// Bounds for vector annotation appearances drawn beside a streamed large scan.
+// Every admitted Form pays at least `MIN_SCAN_APPEARANCE_BYTES` and 1 op/draw
+// so empty or tiny Forms cannot be replayed without bound.
+const MIN_SCAN_APPEARANCE_BYTES: usize = 64;
+const MAX_SCAN_APPEARANCE_BYTES: usize = 1 << 20;
+const MAX_SCAN_APPEARANCE_DRAWS: usize = 512;
+const MAX_SCAN_APPEARANCE_OPS: usize = 16_384;
+const MAX_SCAN_APPEARANCE_SEGMENTS: usize = 8_192;
+const MAX_SCAN_APPEARANCE_STATE_DEPTH: u32 = 8;
+const MAX_SCAN_APPEARANCE_FORM_DEPTH: u32 = 2;
+const MAX_SCAN_APPEARANCE_COORD: f64 = 100_000.0;
+const MAX_SCAN_APPEARANCE_SCALE: f64 = 1_000.0;
+const MAX_SCAN_APPEARANCE_LINE_WIDTH: f64 = 1_000.0;
+
+#[derive(Clone, Copy)]
+struct AppearanceCost {
+    bytes: usize,
+    ops: usize,
+    segments: usize,
+    draws: usize,
+}
+
+impl AppearanceCost {
+    fn checked_add(self, other: Self) -> Option<Self> {
+        let bytes = self.bytes.checked_add(other.bytes)?;
+        let ops = self.ops.checked_add(other.ops)?;
+        let segments = self.segments.checked_add(other.segments)?;
+        let draws = self.draws.checked_add(other.draws)?;
+        (bytes <= MAX_SCAN_APPEARANCE_BYTES
+            && ops <= MAX_SCAN_APPEARANCE_OPS
+            && segments <= MAX_SCAN_APPEARANCE_SEGMENTS
+            && draws <= MAX_SCAN_APPEARANCE_DRAWS)
+            .then_some(Self {
+                bytes,
+                ops,
+                segments,
+                draws,
+            })
+    }
+
+    fn checked_sub(self, other: Self) -> Option<Self> {
+        Some(Self {
+            bytes: self.bytes.checked_sub(other.bytes)?,
+            ops: self.ops.checked_sub(other.ops)?,
+            segments: self.segments.checked_sub(other.segments)?,
+            draws: self.draws.checked_sub(other.draws)?,
+        })
+    }
+}
+
+// Appearance ExtGState admits only non-allocating compositing/opacity flags
+// (no dash arrays, stroke props, fonts, soft masks, or transfer functions).
+fn simple_appearance_state(state: &Dict<'_>) -> bool {
+    state.keys().all(|key| match key.as_ref() {
+        b"Type" => state.get::<Name<'_>>(&key).as_deref() == Some(b"ExtGState"),
+        b"CA" | b"ca" => state
+            .get::<Number>(&key)
+            .is_some_and(|n| n.as_f32().is_finite() && (0.0..=1.0).contains(&n.as_f64())),
+        b"BM" => match state.get::<Object<'_>>(&key) {
+            Some(Object::Name(_)) => true,
+            Some(Object::Array(arr)) => {
+                let mut count = 0usize;
+                arr.iter::<Object<'_>>().all(|item| {
+                    count += 1;
+                    count <= 8 && matches!(item, Object::Name(_))
+                })
+            }
+            _ => false,
+        },
+        b"OP" | b"op" | b"AIS" | b"SA" | b"TK" => state.get::<bool>(&key).is_some(),
+        b"OPM" => state.get::<i32>(&key).is_some(),
+        b"RI" => state.get::<Name<'_>>(&key).is_some(),
+        b"FL" => state
+            .get::<Number>(&key)
+            .is_some_and(|n| n.as_f32().is_finite() && (0.0..=100.0).contains(&n.as_f64())),
+        b"SMask" => state.get::<Name<'_>>(&key).as_deref() == Some(b"None"),
+        b"TR" | b"TR2" => matches!(
+            state.get::<Name<'_>>(&key).as_deref(),
+            Some(b"Identity" | b"Default")
+        ),
+        _ => false,
+    })
+}
+
+fn no_operands<'a>(mut operands: impl Iterator<Item: Borrow<Object<'a>>>) -> bool {
+    operands.next().is_none()
+}
+
+fn exact_numbers<'a, const N: usize>(
+    mut operands: impl Iterator<Item: Borrow<Object<'a>>>,
+) -> Option<[f64; N]> {
+    let mut out = [0.0; N];
+    for slot in &mut out {
+        let item = operands.next()?;
+        let Object::Number(n) = item.borrow() else {
+            return None;
+        };
+        let v = n.as_f64();
+        if !v.is_finite() || !n.as_f32().is_finite() {
+            return None;
+        }
+        *slot = v;
+    }
+    operands.next().is_none().then_some(out)
+}
+
+fn dict_numbers<const N: usize>(dict: &Dict<'_>, key: &[u8]) -> Option<[f64; N]> {
+    let array = dict.get::<Array<'_>>(key)?;
+    exact_numbers::<N>(array.iter::<Object<'_>>())
+}
+
+fn bounded_coords<'a, const N: usize>(operands: impl Iterator<Item: Borrow<Object<'a>>>) -> bool {
+    exact_numbers::<N>(operands)
+        .is_some_and(|vals| vals.iter().all(|v| v.abs() <= MAX_SCAN_APPEARANCE_COORD))
+}
+
+fn bounded_matrix_vals(vals: [f64; 6]) -> bool {
+    vals[..4]
+        .iter()
+        .all(|v| v.is_finite() && v.abs() <= MAX_SCAN_APPEARANCE_SCALE)
+        && vals[4..]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= MAX_SCAN_APPEARANCE_COORD)
+}
+
+fn bounded_color<'a, const N: usize>(operands: impl Iterator<Item: Borrow<Object<'a>>>) -> bool {
+    exact_numbers::<N>(operands).is_some_and(|vals| vals.iter().all(|v| (0.0..=1.0).contains(v)))
+}
+
+// An annotation can paint simple markup paths over a scan, but it must not
+// invoke the scan again, push clips, allocate dash arrays, grow deep graphics
+// state stacks, or supply huge/non-finite geometry. Only plain unfiltered Form
+// appearances qualify. `w`, `J`, `j`, and `S` are kept (bounded, zero heap
+// allocation, no dashes/miter) for Underline, StrikeOut, and Squiggly marks.
+fn scan_appearance(
+    stream: &Stream<'_>,
+    scan: Option<ObjectIdentifier>,
+    parent_gs: Option<&Dict<'_>>,
+    form_depth: u32,
+    initial_state_depth: u32,
+    parent_ctm: Affine,
+    visiting: &mut HashSet<ObjectIdentifier>,
+) -> Option<AppearanceCost> {
+    if form_depth > MAX_SCAN_APPEARANCE_FORM_DEPTH
+        || initial_state_depth > MAX_SCAN_APPEARANCE_STATE_DEPTH
+    {
         return None;
     }
-    if dict.contains_key(b"Resources") {
+    let dict = stream.dict();
+    if dict.get::<Name<'_>>(b"Subtype").as_deref() != Some(b"Form")
+        || dict.contains_key(b"Group")
+        || !stream.filters().is_empty()
+    {
+        return None;
+    }
+    let bbox = dict_numbers::<4>(dict, b"BBox")?;
+    if bbox.iter().any(|v| v.abs() > MAX_SCAN_APPEARANCE_COORD)
+        || (bbox[2] - bbox[0]).abs() > MAX_SCAN_APPEARANCE_COORD
+        || (bbox[3] - bbox[1]).abs() > MAX_SCAN_APPEARANCE_COORD
+    {
+        return None;
+    }
+    let matrix = if dict.contains_key(b"Matrix") {
+        let vals = dict_numbers::<6>(dict, b"Matrix")?;
+        if !bounded_matrix_vals(vals) {
+            return None;
+        }
+        Affine::new(vals)
+    } else {
+        Affine::IDENTITY
+    };
+    let initial_ctm = parent_ctm * matrix;
+    if !bounded_matrix_vals(initial_ctm.as_coeffs()) {
+        return None;
+    }
+
+    let own_resources = if dict.contains_key(b"Resources") {
         let resources = dict.get::<Dict<'_>>(b"Resources")?;
         if !resources
             .keys()
-            .all(|key| matches!(key.as_ref(), b"ExtGState" | b"ProcSet"))
+            .all(|key| matches!(key.as_ref(), b"ExtGState" | b"ProcSet" | b"XObject"))
         {
             return None;
         }
-        if resources.contains_key(b"ExtGState") {
+        let own_gs = if resources.contains_key(b"ExtGState") {
             let states = resources.get::<Dict<'_>>(b"ExtGState")?;
             for name in states.keys() {
-                if !simple_scan_state(&states.get::<Dict<'_>>(name)?) {
+                if !simple_appearance_state(&states.get::<Dict<'_>>(name)?) {
                     return None;
                 }
             }
-        }
-    }
+            Some(states)
+        } else {
+            None
+        };
+        let own_xobjects = if resources.contains_key(b"XObject") {
+            let xobjects = resources.get::<Dict<'_>>(b"XObject")?;
+            for name in xobjects.keys() {
+                let child = xobjects.get::<Stream<'_>>(name)?;
+                let child_dict = child.dict();
+                let child_id = child_dict.obj_id()?;
+                if scan == Some(child_id)
+                    || child_dict.get::<Name<'_>>(b"Subtype").as_deref() != Some(b"Form")
+                {
+                    return None;
+                }
+            }
+            Some(xobjects)
+        } else {
+            None
+        };
+        Some((own_gs, own_xobjects))
+    } else {
+        None
+    };
+    let effective_gs = match &own_resources {
+        Some((own_gs, _)) => own_gs.as_ref(),
+        None => parent_gs,
+    };
+    let own_xobjects = own_resources
+        .as_ref()
+        .and_then(|(_, xobjects)| xobjects.as_ref());
+
     let bytes = stream.raw_data();
+    if bytes.len() > MAX_SCAN_APPEARANCE_BYTES {
+        return None;
+    }
+    let mut cost = AppearanceCost {
+        bytes: bytes.len().max(MIN_SCAN_APPEARANCE_BYTES),
+        ops: 0,
+        segments: 0,
+        draws: 1,
+    };
+    let mut state_depth = initial_state_depth;
+    let mut ctm_stack = vec![initial_ctm];
     let mut ops = UntypedIter::new(&bytes);
     while let Some(op) = ops.next() {
+        cost.ops += 1;
+        if cost.ops > MAX_SCAN_APPEARANCE_OPS {
+            return None;
+        }
         match &**op.operator {
-            b"q" | b"Q" | b"cm" | b"gs" | b"w" | b"J" | b"j" | b"M" | b"d" | b"G" | b"g"
-            | b"RG" | b"rg" | b"K" | b"k" | b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re"
-            | b"W" | b"W*" | b"n" | b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b"
-            | b"b*" => {}
+            b"q" => {
+                if !no_operands(op.operands()) {
+                    return None;
+                }
+                state_depth += 1;
+                if state_depth > MAX_SCAN_APPEARANCE_STATE_DEPTH {
+                    return None;
+                }
+                ctm_stack.push(*ctm_stack.last()?);
+            }
+            b"Q" => {
+                if !no_operands(op.operands()) || state_depth == initial_state_depth {
+                    return None;
+                }
+                state_depth -= 1;
+                ctm_stack.pop()?;
+            }
+            b"cm" => {
+                let vals = exact_numbers::<6>(op.operands())?;
+                if !bounded_matrix_vals(vals) {
+                    return None;
+                }
+                let next = *ctm_stack.last()? * Affine::new(vals);
+                if !bounded_matrix_vals(next.as_coeffs()) {
+                    return None;
+                }
+                *ctm_stack.last_mut()? = next;
+            }
+            b"gs" => {
+                let mut operands = op.operands();
+                let (Some(Object::Name(name)), None) = (operands.next(), operands.next()) else {
+                    return None;
+                };
+                let state = effective_gs?.get::<Dict<'_>>(name.as_ref())?;
+                if !simple_appearance_state(&state) {
+                    return None;
+                }
+            }
+            b"G" | b"g" => {
+                if !bounded_color::<1>(op.operands()) {
+                    return None;
+                }
+            }
+            b"RG" | b"rg" => {
+                if !bounded_color::<3>(op.operands()) {
+                    return None;
+                }
+            }
+            b"K" | b"k" => {
+                if !bounded_color::<4>(op.operands()) {
+                    return None;
+                }
+            }
+            b"w" => {
+                let [width] = exact_numbers::<1>(op.operands())?;
+                if !(0.0..=MAX_SCAN_APPEARANCE_LINE_WIDTH).contains(&width) {
+                    return None;
+                }
+            }
+            b"J" | b"j" => {
+                let [value] = exact_numbers::<1>(op.operands())?;
+                if value != 0.0 && value != 1.0 && value != 2.0 {
+                    return None;
+                }
+            }
+            b"m" | b"l" => {
+                if !bounded_coords::<2>(op.operands()) {
+                    return None;
+                }
+                cost.segments += 1;
+            }
+            b"c" => {
+                if !bounded_coords::<6>(op.operands()) {
+                    return None;
+                }
+                cost.segments += 1;
+            }
+            b"v" | b"y" => {
+                if !bounded_coords::<4>(op.operands()) {
+                    return None;
+                }
+                cost.segments += 1;
+            }
+            b"h" => {
+                if !no_operands(op.operands()) {
+                    return None;
+                }
+                cost.segments += 1;
+            }
+            b"re" => {
+                if !bounded_coords::<4>(op.operands()) {
+                    return None;
+                }
+                cost.segments += 4;
+            }
+            b"f" | b"F" | b"f*" | b"S" => {
+                if !no_operands(op.operands()) {
+                    return None;
+                }
+            }
+            b"Do" => {
+                if form_depth >= MAX_SCAN_APPEARANCE_FORM_DEPTH {
+                    return None;
+                }
+                let mut operands = op.operands();
+                let (Some(Object::Name(name)), None) = (operands.next(), operands.next()) else {
+                    return None;
+                };
+                let child = own_xobjects?.get::<Stream<'_>>(name.as_ref())?;
+                let child_id = child.dict().obj_id()?;
+                if scan == Some(child_id) || !visiting.insert(child_id) {
+                    return None;
+                }
+                let child_cost = scan_appearance(
+                    &child,
+                    scan,
+                    effective_gs,
+                    form_depth + 1,
+                    state_depth + 1,
+                    *ctm_stack.last()?,
+                    visiting,
+                );
+                visiting.remove(&child_id);
+                cost = cost.checked_add(child_cost?)?;
+            }
+            _ => return None,
+        }
+        if cost.segments > MAX_SCAN_APPEARANCE_SEGMENTS {
+            return None;
+        }
+    }
+    if state_depth != initial_state_depth {
+        return None;
+    }
+    cost.ops = cost.ops.max(1);
+    Some(cost)
+}
+
+// Parse one isolated annotation-appearance wrapper emitted at graphics-state
+// depth 0 (pristine default CTM, stroke settings, and clip stack):
+//   q <pn> cm <vb> re W n
+//     (q [/<gs> gs] [<rot> cm] <rect> re W n <place> cm /<form> Do Q)+
+//   Q
+// The opening `q` has already been consumed by the caller.
+fn parse_isolated_appearance_wrapper(
+    ops: &mut UntypedIter<'_>,
+    res: &Resources<'_>,
+    scan: Option<ObjectIdentifier>,
+    appearance_budget: &mut AppearanceCost,
+) -> Option<usize> {
+    let op = ops.next()?;
+    if &**op.operator != b"cm" {
+        return None;
+    }
+    let pn = exact_numbers::<6>(op.operands())?;
+    if !bounded_matrix_vals(pn) {
+        return None;
+    }
+    let wrapper_ctm = Affine::new(pn);
+
+    let op = ops.next()?;
+    if &**op.operator != b"re" || !bounded_coords::<4>(op.operands()) {
+        return None;
+    }
+    let op = ops.next()?;
+    if &**op.operator != b"W" || !no_operands(op.operands()) {
+        return None;
+    }
+    let op = ops.next()?;
+    if &**op.operator != b"n" || !no_operands(op.operands()) {
+        return None;
+    }
+
+    let mut drawn = 0usize;
+    loop {
+        let op = ops.next()?;
+        match &**op.operator {
+            b"Q" => {
+                return (no_operands(op.operands()) && drawn > 0).then_some(drawn);
+            }
+            b"q" => {
+                if !no_operands(op.operands()) {
+                    return None;
+                }
+                let mut frame_ctm = wrapper_ctm;
+                let mut op = ops.next()?;
+                if &**op.operator == b"gs" {
+                    let mut operands = op.operands();
+                    let (Some(Object::Name(name)), None) = (operands.next(), operands.next())
+                    else {
+                        return None;
+                    };
+                    let state = res.ext_g_states.get::<Dict<'_>>(name.as_ref())?;
+                    if !simple_appearance_state(&state) {
+                        return None;
+                    }
+                    op = ops.next()?;
+                }
+                if &**op.operator == b"cm" {
+                    let rot = exact_numbers::<6>(op.operands())?;
+                    if !bounded_matrix_vals(rot) {
+                        return None;
+                    }
+                    frame_ctm *= Affine::new(rot);
+                    if !bounded_matrix_vals(frame_ctm.as_coeffs()) {
+                        return None;
+                    }
+                    op = ops.next()?;
+                }
+                if &**op.operator != b"re" || !bounded_coords::<4>(op.operands()) {
+                    return None;
+                }
+                let op = ops.next()?;
+                if &**op.operator != b"W" || !no_operands(op.operands()) {
+                    return None;
+                }
+                let op = ops.next()?;
+                if &**op.operator != b"n" || !no_operands(op.operands()) {
+                    return None;
+                }
+                let op = ops.next()?;
+                if &**op.operator != b"cm" {
+                    return None;
+                }
+                let place = exact_numbers::<6>(op.operands())?;
+                if !bounded_matrix_vals(place) {
+                    return None;
+                }
+                let effective_ctm = frame_ctm * Affine::new(place);
+                if !bounded_matrix_vals(effective_ctm.as_coeffs()) {
+                    return None;
+                }
+                let op = ops.next()?;
+                if &**op.operator != b"Do" {
+                    return None;
+                }
+                let mut operands = op.operands();
+                let (Some(Object::Name(name)), None) = (operands.next(), operands.next()) else {
+                    return None;
+                };
+                let stream = res.x_objects.get::<Stream<'_>>(name.as_ref())?;
+                let id = stream.dict().obj_id()?;
+                if scan == Some(id) {
+                    return None;
+                }
+                let mut visiting = HashSet::from([id]);
+                let cost = scan_appearance(
+                    &stream,
+                    scan,
+                    Some(&res.ext_g_states),
+                    1,
+                    2,
+                    effective_ctm,
+                    &mut visiting,
+                )?;
+                *appearance_budget = appearance_budget.checked_sub(cost)?;
+                drawn += 1;
+                let op = ops.next()?;
+                if &**op.operator != b"Q" || !no_operands(op.operands()) {
+                    return None;
+                }
+            }
             _ => return None,
         }
     }
-    Some(bytes.len())
 }
 
-// Large faxes remain standalone. Charge each draw of a small image or
-// vector appearance alongside a streamed scan, including aliases.
+// Large faxes remain standalone. Unmarked pages with no sibling Forms keep the
+// 0.2.0 scan-and-small-image path untouched. When sibling Forms are present
+// alongside a streamed scan, admit them only inside isolated annotation
+// wrappers at depth 0 where the caller graphics state and placement matrix are
+// known and bounded.
 fn bounded_scan_draws(page: &Page<'_>, scan: Option<ObjectIdentifier>) -> bool {
     let res = page.resources();
     if !res.patterns.is_empty()
@@ -435,7 +910,8 @@ fn bounded_scan_draws(page: &Page<'_>, scan: Option<ObjectIdentifier>) -> bool {
     }) {
         return false;
     }
-    let mut siblings = HashMap::new();
+    let mut sibling_images = HashMap::new();
+    let mut has_forms = false;
     for name in res.x_objects.keys() {
         let Some(stream) = res.x_objects.get::<Stream<'_>>(name) else {
             return false;
@@ -444,27 +920,93 @@ fn bounded_scan_draws(page: &Page<'_>, scan: Option<ObjectIdentifier>) -> bool {
         let Some(id) = dict.obj_id() else {
             return false;
         };
-        if scan.is_some_and(|scan| scan != id) && !siblings.contains_key(&id) {
-            let cost = if dict.get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Form") {
-                let Some(bytes) = scan_appearance(&stream) else {
-                    return false;
-                };
-                (0, bytes)
-            } else {
+        if scan.is_some_and(|scan| scan != id) {
+            if dict.get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Form") {
+                has_forms = true;
+            } else if let std::collections::hash_map::Entry::Vacant(entry) =
+                sibling_images.entry(id)
+            {
                 let Some(pixels) = sibling_pixels(dict) else {
                     return false;
                 };
-                (pixels, 0)
-            };
-            siblings.insert(id, cost);
+                entry.insert(pixels);
+            }
         }
     }
     let mut painted = false;
     let mut remaining = MAX_LARGE_SCAN_SIBLING_PIXELS;
-    let mut paint_left = MAX_CONTENT_STREAM_BYTES;
     let mut ops = page.operations();
+    if !has_forms {
+        while let Some(op) = ops.next() {
+            match &**op.operator {
+                b"BI" => return false,
+                b"Do" => {
+                    let mut operands = op.operands();
+                    let (Some(Object::Name(name)), None) = (operands.next(), operands.next())
+                    else {
+                        return false;
+                    };
+                    let Some(stream) = res.x_objects.get::<Stream<'_>>(name.as_ref()) else {
+                        return false;
+                    };
+                    let Some(id) = stream.dict().obj_id() else {
+                        return false;
+                    };
+                    if let Some(&pixels) = sibling_images.get(&id) {
+                        let Some(left) = remaining.checked_sub(pixels) else {
+                            return false;
+                        };
+                        remaining = left;
+                    } else if painted {
+                        return false;
+                    } else {
+                        painted = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        return painted;
+    }
+
+    let mut form_draws = 0usize;
+    let mut appearance_budget = AppearanceCost {
+        bytes: MAX_SCAN_APPEARANCE_BYTES,
+        ops: MAX_SCAN_APPEARANCE_OPS,
+        segments: MAX_SCAN_APPEARANCE_SEGMENTS,
+        draws: MAX_SCAN_APPEARANCE_DRAWS,
+    };
+    let mut depth = 0u32;
     while let Some(op) = ops.next() {
+        if depth == 0 {
+            if &**op.operator != b"q" || !no_operands(op.operands()) {
+                return false;
+            }
+            if painted {
+                let Some(drawn) =
+                    parse_isolated_appearance_wrapper(&mut ops, res, scan, &mut appearance_budget)
+                else {
+                    return false;
+                };
+                form_draws += drawn;
+                continue;
+            }
+            depth = 1;
+            continue;
+        }
         match &**op.operator {
+            b"q" => {
+                if !no_operands(op.operands()) || depth >= 1024 {
+                    return false;
+                }
+                depth += 1;
+            }
+            b"Q" => {
+                if !no_operands(op.operands()) {
+                    return false;
+                }
+                depth -= 1;
+            }
             b"BI" => return false,
             b"Do" => {
                 let mut operands = op.operands();
@@ -477,22 +1019,21 @@ fn bounded_scan_draws(page: &Page<'_>, scan: Option<ObjectIdentifier>) -> bool {
                 let Some(id) = stream.dict().obj_id() else {
                     return false;
                 };
-                if let Some(&(pixels, bytes)) = siblings.get(&id) {
-                    if pixels > remaining || bytes > paint_left {
+                if let Some(&pixels) = sibling_images.get(&id) {
+                    let Some(left) = remaining.checked_sub(pixels) else {
                         return false;
-                    }
-                    remaining -= pixels;
-                    paint_left -= bytes;
-                } else if painted {
-                    return false;
-                } else {
+                    };
+                    remaining = left;
+                } else if scan == Some(id) && !painted {
                     painted = true;
+                } else {
+                    return false;
                 }
             }
             _ => {}
         }
     }
-    painted
+    depth == 0 && painted && form_draws > 0
 }
 
 fn page_content_streams<'a>(

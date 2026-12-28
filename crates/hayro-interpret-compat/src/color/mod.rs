@@ -480,6 +480,18 @@ impl ColorSpace {
         }
     }
 
+    pub(crate) fn is_identity_rgb(&self) -> bool {
+        match self.0.as_ref() {
+            ColorSpaceType::DeviceRgb(_) => true,
+            ColorSpaceType::ICCBased(icc) => icc.is_srgb(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_identity_luma(&self) -> bool {
+        matches!(self.0.as_ref(), ColorSpaceType::DeviceGray(_))
+    }
+
     fn to_alpha_color(&self, input: &[f32], mut opacity: f32) -> Option<AlphaColor> {
         let mut output = [0; 3];
         self.convert_values(input, &mut output)?;

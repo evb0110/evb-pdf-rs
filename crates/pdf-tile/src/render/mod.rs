@@ -44,6 +44,67 @@ mod resample;
 mod tiling;
 
 pub(crate) use direct::{render_tile_into, TileRenderOutput};
+#[cfg(test)]
+pub(crate) use image::{
+    force_disable_work_bounds_alpha, force_unbounded_alpha, take_alpha_layer_cost,
+};
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayerDiagnostics {
+    pub(crate) unbounded_alpha_fractional_clip: u64,
+    pub(crate) unbounded_alpha_soft_mask: u64,
+    pub(crate) unbounded_alpha_blend: u64,
+    pub(crate) unbounded_alpha_other: u64,
+    pub(crate) bounded_alpha_integral_clip: u64,
+    pub(crate) bounded_alpha_work_limit: u64,
+    pub(crate) transparency_groups: u64,
+    pub(crate) soft_mask_renders: u64,
+    pub(crate) soft_mask_pixels: u64,
+    pub(crate) known_integral_clip_walks: u64,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum AlphaFallbackReason {
+    #[default]
+    Other,
+    FractionalClip,
+    SoftMask,
+    BlendMode,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAYER_DIAGNOSTICS: Cell<LayerDiagnostics> = const {
+        Cell::new(LayerDiagnostics {
+            unbounded_alpha_fractional_clip: 0,
+            unbounded_alpha_soft_mask: 0,
+            unbounded_alpha_blend: 0,
+            unbounded_alpha_other: 0,
+            bounded_alpha_integral_clip: 0,
+            bounded_alpha_work_limit: 0,
+            transparency_groups: 0,
+            soft_mask_renders: 0,
+            soft_mask_pixels: 0,
+            known_integral_clip_walks: 0,
+        })
+    };
+}
+
+#[cfg(test)]
+pub(crate) fn take_layer_diagnostics() -> LayerDiagnostics {
+    LAYER_DIAGNOSTICS.with(|d| d.replace(LayerDiagnostics::default()))
+}
+
+#[cfg(test)]
+pub(super) fn record_layer_diagnostic(f: impl FnOnce(&mut LayerDiagnostics)) {
+    LAYER_DIAGNOSTICS.with(|d| {
+        let mut value = d.get();
+        f(&mut value);
+        d.set(value);
+    });
+}
 
 type OutlineCache = FxHashMap<(u128, u32), glyph::OutlineCacheEntry>;
 
@@ -92,6 +153,11 @@ pub(crate) struct Renderer<'a> {
     pub(crate) inside_pattern: bool,
     pub(crate) soft_mask_cache: FxHashMap<u128, Mask>,
     pub(crate) in_type3_glyph: bool,
+    // Only the top-level tile device knows all clips already pushed on ctx.
+    pub(super) bounded_alpha_clip: Option<Rect>,
+    pub(super) allow_work_bounded_alpha: bool,
+    #[cfg(test)]
+    pub(super) alpha_fallback_reason: AlphaFallbackReason,
 }
 
 impl<'r> Renderer<'r> {
@@ -102,6 +168,10 @@ impl<'r> Renderer<'r> {
             inside_pattern: false,
             soft_mask_cache: FxHashMap::default(),
             in_type3_glyph: false,
+            bounded_alpha_clip: None,
+            allow_work_bounded_alpha: true,
+            #[cfg(test)]
+            alpha_fallback_reason: AlphaFallbackReason::Other,
         }
     }
 
@@ -151,7 +221,13 @@ impl<'r> Renderer<'r> {
 
 impl<'a, 'r> Device<'a> for Renderer<'r> {
     fn draw_image(&mut self, image: hayro_interpret::Image<'a, '_>, props: ImageDrawProps<'a>) {
+        if self.global.bands.budget.stop.wanted() {
+            return;
+        }
         self.global.bands.note_draw(&image);
+        if self.global.bands.budget.stop.wanted() {
+            return;
+        }
         Self::draw_pdf_image(self, image, props);
     }
 

@@ -107,8 +107,9 @@ impl ImageBudget {
     pub fn for_job() -> Self {
         Self {
             job: true,
-            // Large scans are read a row at a time, as on the desktop.
-            max_bytes: 128 << 20,
+            // One direct scan is read a row at a time, as on the desktop.
+            // Keep `max_bytes` at 0 (the 0.2.0 value) so non-direct images
+            // inside Forms keep their ordinary size limits in jobs.
             scan_bytes: 320 << 20,
             ..Self::default().with_content_bytes(256 << 20)
         }
@@ -485,6 +486,9 @@ impl Bands {
     /// Every draw of a picture passes here, even one that misses the tile:
     /// where rows are missing, nothing else tells that they were there.
     pub fn note_draw(&self, image: &Image<'_, '_>) {
+        if self.budget.stop.wanted() {
+            return;
+        }
         let stream = image.stream();
         let id = stream.dict().obj_id();
         let known = id.and_then(|id| self.partial.borrow().get(&id).copied());

@@ -3,11 +3,20 @@ use std::borrow::Cow;
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::object::Stream;
 use hayro_interpret::Stop;
+use zune_jpeg::errors::DecodeErrors;
 use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 use zune_jpeg::{JpegDecoder, ScanlineDecodeSession, ScanlineReadStatus};
 
-use super::{ImageBudget, Layout, Samples};
+use super::{cancelled, ImageBudget, Layout, Samples};
 use crate::validate::too_large;
+
+pub(crate) fn map_error(error: DecodeErrors, stop: &Stop) -> NativeError {
+    if matches!(error, DecodeErrors::Cancelled) || stop.wanted() {
+        cancelled()
+    } else {
+        decode_error(error)
+    }
+}
 
 /// The JPEG of a scan. Some writers announce far more rows in its frame than
 /// they store. The dictionary's height is then the right one, as the decoder
@@ -47,7 +56,9 @@ pub(crate) fn decoder<'a>(
             .set_strict_mode(true),
     );
     stop_with(&mut decoder, stop);
-    decoder.decode_headers().map_err(decode_error)?;
+    decoder
+        .decode_headers()
+        .map_err(|err| map_error(err, stop))?;
     let info = decoder.info().expect("JPEG headers decoded");
     let channels = layout.samples.channels() as u8;
     if u32::from(info.width) != layout.width
@@ -90,12 +101,13 @@ pub(crate) fn skip_to(
     end: usize,
     budget: &ImageBudget,
 ) -> Result<(), NativeError> {
-    rows.start().map_err(decode_error)?;
+    rows.start().map_err(|err| map_error(err, &budget.stop))?;
     while rows.output_scanline() < end {
         budget.check()?;
         let skip = end - rows.output_scanline();
         if !matches!(
-            rows.skip_scanlines(skip).map_err(decode_error)?,
+            rows.skip_scanlines(skip)
+                .map_err(|err| map_error(err, &budget.stop))?,
             ScanlineReadStatus::RowsProcessed { rows: 1.. }
         ) {
             return Err(decode_error("Missing JPEG rows"));

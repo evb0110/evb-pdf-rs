@@ -334,8 +334,12 @@ impl SinglePageSlice {
     #[must_use]
     pub fn reuse_with_image_budget(&mut self, budget: &ImageBudget) -> bool {
         self.pdf.with_dependent_mut(|_, cache| {
-            cache.image_cache.borrow_mut().begin_request(&budget.stop);
-            std::rc::Rc::get_mut(&mut cache.bands).is_some_and(|bands| bands.reuse(budget))
+            let reused =
+                std::rc::Rc::get_mut(&mut cache.bands).is_some_and(|bands| bands.reuse(budget));
+            if reused {
+                cache.image_cache.borrow_mut().begin_request(&budget.stop);
+            }
+            reused
         })
     }
 
@@ -387,6 +391,8 @@ impl SinglePageSlice {
         background: TileBackground,
         pdf_to_target: [f64; 6],
     ) -> Result<Rendered, NativeError> {
+        self.pdf
+            .with_dependent(|_, cache| cache.bands.budget.check())?;
         let drew_partial =
             |page: &Self| (page.pdf).with_dependent(|_, cache| cache.bands.take_drew_partial());
         drew_partial(self);
@@ -474,16 +480,15 @@ impl SinglePageSlice {
             self.cached_linear_transforms.push(linear_key);
         }
 
+        let (warning_sink, stop) = self.pdf.with_dependent(|_, cache| {
+            (cache.bands.warning_sink(), cache.bands.budget.stop.clone())
+        });
         let interp_settings = InterpreterSettings {
             render_content: RenderContent::PAGE,
-            warning_sink: self
-                .pdf
-                .with_dependent(|_, cache| cache.bands.warning_sink()),
+            warning_sink,
             #[cfg(not(target_family = "wasm"))]
             system_fonts: SYSTEM_FONTS.get().cloned(),
-            stop: self
-                .pdf
-                .with_dependent(|_, cache| cache.bands.budget.stop.clone()),
+            stop,
             ..InterpreterSettings::default()
         };
         let render_settings = HayroRenderSettings {
@@ -542,6 +547,13 @@ impl SinglePageSlice {
                 // Keep the parsed page and font caches in either case.
                 if !keep {
                     scratch.ctx = None;
+                }
+                if let Err(error) = self
+                    .pdf
+                    .with_dependent(|_, cache| cache.bands.budget.check())
+                {
+                    scratch.ctx = None;
+                    return Err(error);
                 }
 
                 let alpha_type = match background {
@@ -868,6 +880,9 @@ fn paint_bands(
 
 #[cfg(test)]
 mod image_cache_tests;
+
+#[cfg(test)]
+mod layer_spans_tests;
 
 #[cfg(test)]
 mod cache_tests {

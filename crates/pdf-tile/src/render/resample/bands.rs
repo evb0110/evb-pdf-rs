@@ -38,7 +38,8 @@ pub(in crate::render) fn render(
                 let mut pixels = vec![0; stride * height];
                 decoder
                     .decode_scaled_into(scale, &mut pixels)
-                    .map_err(jpeg::decode_error)?;
+                    .map_err(|err| jpeg::map_error(err, &bands.budget.stop))?;
+                bands.budget.check()?;
                 drop(decoder);
                 return resample(global, image, reduced, size, region, |y, row, _| {
                     row.copy_from_slice(&pixels[y * stride..][..stride]);
@@ -52,7 +53,7 @@ pub(in crate::render) fn render(
             jpeg::skip_to(&mut scanlines, y, &bands.budget)?;
             match scanlines
                 .read_scanlines(row, row.len())
-                .map_err(jpeg::decode_error)?
+                .map_err(|err| jpeg::map_error(err, &bands.budget.stop))?
             {
                 ScanlineReadStatus::RowsProcessed { rows: 1 } => Ok(()),
                 _ => Err(jpeg::decode_error("Missing JPEG row")),

@@ -243,7 +243,7 @@ pub(crate) struct ImageCache {
     /// Transfer functions come from the graphics state at the draw, so a page
     /// that sets any decodes the same stream differently per draw.
     enabled: bool,
-    /// Whether the request in progress was cancelled. Its pictures may lack rows.
+    /// Current request's stop handle; nothing enters the cache once triggered.
     stop: Stop,
 }
 
@@ -369,13 +369,15 @@ impl ImageCache {
     }
 
     pub(crate) fn decoded(&mut self, key: ImageKey) -> Option<Rc<DecodedRaster>> {
+        self.clock += 1;
+        if let Some(entry) = self.decoded.get_mut(&key) {
+            entry.last_used = self.clock;
+            return Some(entry.value.clone());
+        }
         if let Some(Held::Raster(held)) = self.held(key) {
             return Some(held.clone());
         }
-        self.clock += 1;
-        let entry = self.decoded.get_mut(&key)?;
-        entry.last_used = self.clock;
-        Some(entry.value.clone())
+        None
     }
 
     pub(crate) fn insert_decoded(
@@ -385,6 +387,9 @@ impl ImageCache {
     ) -> Rc<DecodedRaster> {
         let bytes = value.byte_len();
         let value = Rc::new(value);
+        if self.stop.happened() || self.stop.wanted() {
+            return value;
+        }
         if self.make_room(bytes) {
             self.clock += 1;
             let entry = Entry {
@@ -401,13 +406,15 @@ impl ImageCache {
     }
 
     pub(crate) fn decoded_stencil(&mut self, key: ImageKey) -> Option<Rc<DecodedStencil>> {
+        self.clock += 1;
+        if let Some(entry) = self.decoded_stencils.get_mut(&key) {
+            entry.last_used = self.clock;
+            return Some(entry.value.clone());
+        }
         if let Some(Held::Stencil(held)) = self.held(key) {
             return Some(held.clone());
         }
-        self.clock += 1;
-        let entry = self.decoded_stencils.get_mut(&key)?;
-        entry.last_used = self.clock;
-        Some(entry.value.clone())
+        None
     }
 
     pub(crate) fn insert_decoded_stencil(
@@ -417,6 +424,9 @@ impl ImageCache {
     ) -> Rc<DecodedStencil> {
         let bytes = value.byte_len();
         let value = Rc::new(value);
+        if self.stop.happened() || self.stop.wanted() {
+            return value;
+        }
         if self.make_room(bytes) {
             self.clock += 1;
             let entry = Entry {
@@ -475,8 +485,11 @@ impl ImageCache {
     /// (and, if necessary, the decoded source itself) are evicted strictly within
     /// `max_bytes`.
     pub(crate) fn insert_drawn(&mut self, key: DrawnKey, value: DrawnImage) {
+        if self.stop.happened() || self.stop.wanted() {
+            return;
+        }
         let bytes = value.pixels.byte_len();
-        if bytes > self.max_bytes || self.stop.happened() {
+        if bytes > self.max_bytes {
             return;
         }
         if let Some(prev) = self.drawn.remove(&key) {
@@ -574,8 +587,8 @@ impl ImageCache {
         }
     }
 
-    /// The held picture if it is `key`. Any other picture is about to be
-    /// decoded, so the held one goes first: two are never held at once.
+    /// Called only after the ordinary cache missed. An unproved allocation
+    /// may need the held plane's room; release it before decoding.
     fn held(&mut self, key: ImageKey) -> Option<&Held> {
         if self.held.as_ref().is_some_and(|(held, _)| *held != key) {
             self.held = None;
@@ -799,6 +812,33 @@ mod tests {
         cache.set_budget(1100);
         cache.insert_decoded(key(1), raster);
         assert!(cache.decoded(key(1)).is_none());
+    }
+
+    #[test]
+    fn cached_small_layers_do_not_evict_the_held_oversized_plane() {
+        let mut cache = ImageCache::new(false, &ImageBudget::default().with_cache_bytes(1000));
+        cache.hold_oversized(true);
+        let mut large_decodes = 0;
+        let mut small_decodes = 0;
+        // The small plane is already cached when the large plane is retained.
+        // On subsequent tiles, small cache hits must not discard it.
+        for (stream, bytes) in [(2, 400), (1, 1200), (2, 400), (2, 400), (1, 1200)] {
+            let key = key(stream);
+            let image = cache.decoded(key).unwrap_or_else(|| {
+                if stream == 1 {
+                    large_decodes += 1;
+                } else {
+                    small_decodes += 1;
+                }
+                cache.insert_decoded(key, decoded(bytes))
+            });
+            assert_eq!(image.byte_len(), bytes);
+        }
+        assert_eq!((large_decodes, small_decodes), (1, 1));
+        assert_eq!(cache.retained_bytes(), 1600);
+        // A true unknown miss still releases the held plane before decoding.
+        assert!(cache.decoded(key(3)).is_none());
+        assert_eq!(cache.retained_bytes(), 400);
     }
 
     #[test]

@@ -36,6 +36,8 @@ impl Renderer<'_> {
         mask: Option<SoftMask<'_>>,
         blend_mode: BlendMode,
     ) {
+        #[cfg(test)]
+        super::record_layer_diagnostic(|d| d.transparency_groups += 1);
         let settings = *self.ctx.render_settings();
         let global = self.global;
         self.note_group();
@@ -73,6 +75,11 @@ fn draw_soft_mask(
     height: u16,
     global: &GlobalState,
 ) -> Mask {
+    #[cfg(test)]
+    super::record_layer_diagnostic(|d| {
+        d.soft_mask_renders += 1;
+        d.soft_mask_pixels += u64::from(width) * u64::from(height);
+    });
     let mut ctx = vello_cpu::RenderContext::new_with(width, height, derive_settings(&settings));
     ctx.set_aliasing_threshold(global.aliasing_threshold);
     let mut renderer = Renderer::new(&mut ctx, global);

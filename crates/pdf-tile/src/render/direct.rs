@@ -31,7 +31,7 @@ use hayro_interpret::{
     draw_single_image_xobject, interpret_page, BlendMode, ClipPath, Context, Device, DrawMode,
     DrawProps, ImageData, ImageDrawProps, InterpreterSettings, Paint, RenderContent, SoftMask,
 };
-use kurbo::{Affine, BezPath, Point, Rect};
+use kurbo::{Affine, BezPath, PathEl, Point, Rect};
 use rustc_hash::FxHashMap;
 use vello_cpu::peniko::{Fill, ImageQuality};
 use vello_cpu::{Mask, PixelMetadata, Pixmap, RenderContext, Resources};
@@ -379,9 +379,32 @@ enum DirectState {
     Vello,
 }
 
+/// `path` as a rectangle if it is exactly one closed, axis-aligned box.
+fn axis_aligned_rect(path: &BezPath) -> Option<Rect> {
+    let [PathEl::MoveTo(a), PathEl::LineTo(b), PathEl::LineTo(c), PathEl::LineTo(d), PathEl::ClosePath] =
+        path.elements()
+    else {
+        return None;
+    };
+    let boxed = (a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x)
+        || (a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y);
+    boxed.then(|| Rect::from_points(*a, *c))
+}
+
+fn integral_rect(r: Rect) -> bool {
+    [r.x0, r.y0, r.x1, r.y1]
+        .iter()
+        .all(|v| v.is_finite() && v.fract() == 0.0)
+}
+
 enum UserClip {
     Path(ClipPath),
     Rect(Rect),
+}
+
+struct ClipLevel {
+    clip: UserClip,
+    integral_clip: Option<Rect>,
 }
 
 struct TileDevice<'a> {
@@ -393,13 +416,16 @@ struct TileDevice<'a> {
     background: TileBackground,
     /// Initial page crop-box clip if `clip_crop_box` was required.
     crop_box_clip: Option<(Affine, Rect)>,
+    /// Proved whole-pixel clip before any user clips are pushed.
+    base_integral_clip: Option<Rect>,
     /// Axis-aligned mapped crop box usable by the direct blitter (on `OpaqueWhite`),
     /// or `None` when no crop clip is active. `direct_allowed` is `false` if the
     /// crop clip cannot be handled directly.
     direct_crop_rect: Option<Rect>,
     direct_allowed: bool,
-    /// User clip paths/rects pushed while in `DirectState::Vello`.
-    clips: Vec<UserClip>,
+    /// User clip paths/rects pushed while in `DirectState::Vello`, each keeping
+    /// the accumulated proved whole-pixel clip at its stack depth.
+    clips: Vec<ClipLevel>,
     /// The tile so far, if it took more than one scene.
     painted: Option<Pixmap>,
     /// Set if the page blends with its backdrop. See [`RenderCache::blends`].
@@ -447,6 +473,20 @@ impl<'a> TileDevice<'a> {
             (None, None, true)
         };
 
+        let target = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+        let base_integral_clip = match crop_box_clip {
+            None => Some(target),
+            Some((clip_transform, rect)) => {
+                let [ca, cb, cc, cd, _, _] = clip_transform.as_coeffs();
+                let mapped = clip_transform.transform_rect_bbox(rect);
+                if ((cb == 0.0 && cc == 0.0) || (ca == 0.0 && cd == 0.0)) && integral_rect(mapped) {
+                    Some(target.intersect(mapped))
+                } else {
+                    None
+                }
+            }
+        };
+
         Self {
             global,
             ctx_slot,
@@ -455,6 +495,7 @@ impl<'a> TileDevice<'a> {
             height,
             background,
             crop_box_clip,
+            base_integral_clip,
             direct_crop_rect,
             direct_allowed,
             clips: Vec::new(),
@@ -729,11 +770,44 @@ impl<'a> TileDevice<'a> {
         }
     }
 
+    // Vello intersects a layer's clip with the current path clip. Applying
+    // fractional coverage twice changes pixels; binary rectangles are safe.
+    // Maintained per clip-stack level in O(1) instead of walking `self.clips`
+    // on every draw.
+    #[inline]
+    fn known_integral_clip(&self) -> Option<Rect> {
+        self.clips
+            .last()
+            .map_or(self.base_integral_clip, |level| level.integral_clip)
+    }
+
+    #[cfg(test)]
+    fn recompute_known_integral_clip(&self) -> Option<Rect> {
+        let mut result = self.base_integral_clip?;
+        for level in &self.clips {
+            match &level.clip {
+                UserClip::Rect(rect) if integral_rect(*rect) => result = result.intersect(*rect),
+                UserClip::Path(clip) => {
+                    let rect = axis_aligned_rect(&clip.path).filter(|rect| integral_rect(*rect))?;
+                    result = result.intersect(rect);
+                }
+                UserClip::Rect(_) => return None,
+            }
+        }
+        Some(result)
+    }
+
     #[inline]
     fn with_renderer<R>(&mut self, f: impl FnOnce(&mut Renderer<'_>) -> R) -> R {
         self.materialize_vello();
+        let bounded_alpha_clip = self.known_integral_clip();
         let ctx = self.ctx_slot.as_mut().expect("vello context initialized");
         let mut renderer = Renderer::new(ctx, self.global);
+        renderer.bounded_alpha_clip = bounded_alpha_clip;
+        #[cfg(test)]
+        if bounded_alpha_clip.is_none() {
+            renderer.alpha_fallback_reason = super::AlphaFallbackReason::FractionalClip;
+        }
         std::mem::swap(&mut renderer.soft_mask_cache, &mut self.soft_mask_cache);
         let result = f(&mut renderer);
         std::mem::swap(&mut renderer.soft_mask_cache, &mut self.soft_mask_cache);
@@ -793,8 +867,8 @@ impl<'a> TileDevice<'a> {
             ctx.push_clip_rect(&crop_box);
         }
         let mut renderer = Renderer::new(ctx, self.global);
-        for clip in &self.clips {
-            match clip {
+        for level in &self.clips {
+            match &level.clip {
                 UserClip::Path(path) => renderer.push_clip_path(path),
                 UserClip::Rect(rect) => renderer.push_clip_rect(rect),
             }
@@ -984,7 +1058,9 @@ impl<'a> TileDevice<'a> {
             Some(decoded) => decoded,
             None => {
                 let Some(decoded) = decode_raster_for_cache(self.global, &r, target) else {
-                    self.decode_failed = true;
+                    if !self.global.bands.budget.stop.happened() {
+                        self.decode_failed = true;
+                    }
                     return;
                 };
                 match key {
@@ -1727,6 +1803,9 @@ impl<'a> TileDevice<'a> {
     }
 
     fn finish(self) -> TileRenderOutput {
+        if self.global.bands.budget.stop.happened() || self.global.bands.budget.stop.wanted() {
+            return TileRenderOutput::Direct(Vec::new());
+        }
         match self.state {
             DirectState::Clean { .. } => {
                 let fill = match self.background {
@@ -1776,7 +1855,13 @@ impl<'a> TileDevice<'a> {
 
 impl<'a> Device<'a> for TileDevice<'_> {
     fn draw_image(&mut self, image: hayro_interpret::Image<'a, '_>, props: ImageDrawProps<'a>) {
+        if self.global.bands.budget.stop.wanted() {
+            return;
+        }
         self.global.bands.note_draw(&image);
+        if self.global.bands.budget.stop.wanted() {
+            return;
+        }
         // Off-tile images have no effect; skip without materializing Vello.
         let local = Rect::new(
             0.0,
@@ -1784,7 +1869,21 @@ impl<'a> Device<'a> for TileDevice<'_> {
             f64::from(image.width()),
             f64::from(image.height()),
         );
-        if self.misses_target(props.transform.transform_rect_bbox(local)) {
+        let footprint = props.transform.transform_rect_bbox(local);
+        if self.misses_target(footprint) {
+            return;
+        }
+        if super::image::bounded_alpha_enabled()
+            && matches!(&image, hayro_interpret::Image::Raster(_))
+            && props.soft_mask.is_none()
+            && props.blend_mode == BlendMode::Normal
+            && super::image::bounded_geometry(footprint)
+            && self.known_integral_clip().is_some_and(|clip| {
+                clip.width() <= 0.0
+                    || clip.height() <= 0.0
+                    || !footprint.inflate(2.0, 2.0).overlaps(clip)
+            })
+        {
             return;
         }
 
@@ -1832,12 +1931,38 @@ impl<'a> Device<'a> for TileDevice<'_> {
 
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
         self.with_renderer(|renderer| renderer.push_clip_path(clip_path));
-        self.clips.push(UserClip::Path(clip_path.clone()));
+        let integral_clip = self.known_integral_clip().and_then(|current| {
+            // The box of a form arrives as a path.
+            axis_aligned_rect(&clip_path.path)
+                .filter(|rect| integral_rect(*rect))
+                .map(|rect| current.intersect(rect))
+        });
+        self.clips.push(ClipLevel {
+            clip: UserClip::Path(clip_path.clone()),
+            integral_clip,
+        });
+        #[cfg(test)]
+        assert_eq!(
+            self.known_integral_clip(),
+            self.recompute_known_integral_clip()
+        );
     }
 
     fn push_clip_rect(&mut self, rect: &Rect) {
         self.with_renderer(|renderer| renderer.push_clip_rect(rect));
-        self.clips.push(UserClip::Rect(*rect));
+        let integral_clip = self
+            .known_integral_clip()
+            .filter(|_| integral_rect(*rect))
+            .map(|current| current.intersect(*rect));
+        self.clips.push(ClipLevel {
+            clip: UserClip::Rect(*rect),
+            integral_clip,
+        });
+        #[cfg(test)]
+        assert_eq!(
+            self.known_integral_clip(),
+            self.recompute_known_integral_clip()
+        );
     }
 
     fn push_transparency_group(
@@ -1868,6 +1993,11 @@ impl<'a> Device<'a> for TileDevice<'_> {
     fn pop_clip(&mut self) {
         self.with_renderer(|renderer| renderer.pop_clip());
         self.clips.pop();
+        #[cfg(test)]
+        assert_eq!(
+            self.known_integral_clip(),
+            self.recompute_known_integral_clip()
+        );
     }
 
     fn pop_transparency_group(&mut self) {
@@ -2221,13 +2351,15 @@ pub(crate) fn render_tile_into<'a>(
     {
         let mut slot = cache.cover_image.borrow_mut();
         if slot.is_none() {
-            let cover = detect_cover_image(page, crop_box, cache);
+            let detected = detect_cover_image(page, crop_box, cache);
             // A cancelled search is no verdict.
-            if !cache.bands.budget.stop.happened() {
-                *slot = Some(cover);
+            if !cache.bands.budget.stop.happened() && !cache.bands.budget.stop.wanted() {
+                *slot = Some(detected.clone());
             }
+            detected
+        } else {
+            slot.as_ref().and_then(|c| c.clone())
         }
-        slot.as_ref().and_then(|c| c.clone())
     } else {
         None
     };
@@ -2253,7 +2385,10 @@ pub(crate) fn render_tile_into<'a>(
                 &mut state,
                 &mut device,
             );
-            if drawn && !device.decode_failed {
+            if (drawn && !device.decode_failed)
+                || cache.bands.budget.stop.happened()
+                || cache.bands.budget.stop.wanted()
+            {
                 return device.finish();
             }
             // Image failed to instantiate or decode: disable fast path and fall back

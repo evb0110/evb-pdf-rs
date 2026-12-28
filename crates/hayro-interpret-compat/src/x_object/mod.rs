@@ -6,12 +6,12 @@ pub(crate) mod soft_mask;
 pub(crate) use form::FormXObject;
 pub(crate) use image::ImageXObject;
 
-use crate::WarningSinkFn;
 use crate::cache::Cache;
 use crate::color::ColorSpace;
 use crate::context::Context;
 use crate::device::Device;
 use crate::interpret::state::ActiveTransferFunction;
+use crate::{Stop, WarningSinkFn};
 use hayro_syntax::object::Dict;
 use hayro_syntax::object::Name;
 use hayro_syntax::object::Stream;
@@ -31,6 +31,7 @@ impl<'a> XObject<'a> {
         warning_sink: &WarningSinkFn,
         cache: &Cache,
         transfer_function: Option<ActiveTransferFunction>,
+        stop: &Stop,
     ) -> Option<Self> {
         let dict = stream.dict();
         match dict.get::<Name<'_>>(SUBTYPE)?.deref() {
@@ -40,6 +41,7 @@ impl<'a> XObject<'a> {
                 warning_sink,
                 cache,
                 transfer_function,
+                stop,
             )?)),
             FORM => Some(Self::FormXObject(FormXObject::new(stream)?)),
             _ => None,

@@ -46,6 +46,7 @@ impl<'a> ImageXObject<'a> {
         warning_sink: &WarningSinkFn,
         cache: &Cache,
         transfer_function: Option<ActiveTransferFunction>,
+        stop: &Stop,
     ) -> Option<Self> {
         Self::new_inner(
             stream,
@@ -54,6 +55,7 @@ impl<'a> ImageXObject<'a> {
             cache,
             ImageKind::Image,
             transfer_function,
+            stop,
         )
     }
 
@@ -63,11 +65,15 @@ impl<'a> ImageXObject<'a> {
         cache: &Cache,
         stop: &Stop,
     ) -> Option<Self> {
-        let mask = Self::new_inner(stream, |_| None, warning_sink, cache, ImageKind::Mask, None)?;
-        Some(Self {
-            stop: stop.clone(),
-            ..mask
-        })
+        Self::new_inner(
+            stream,
+            |_| None,
+            warning_sink,
+            cache,
+            ImageKind::Mask,
+            None,
+            stop,
+        )
     }
 
     fn new_inner(
@@ -77,6 +83,7 @@ impl<'a> ImageXObject<'a> {
         cache: &Cache,
         mut kind: ImageKind,
         transfer_function: Option<ActiveTransferFunction>,
+        stop: &Stop,
     ) -> Option<Self> {
         let dict = stream.dict();
 
@@ -129,12 +136,12 @@ impl<'a> ImageXObject<'a> {
             interpolate,
             stream: stream.clone(),
             kind,
-            stop: Stop::default(),
+            stop: stop.clone(),
         })
     }
 
     pub(crate) fn draw<'b>(&self, context: &mut Context<'b>, device: &mut impl Device<'b>) {
-        if !context.ocg_state.is_visible() {
+        if self.stop.wanted() || !context.ocg_state.is_visible() {
             return;
         }
 

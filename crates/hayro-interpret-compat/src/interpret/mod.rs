@@ -118,9 +118,13 @@ pub fn interpret_page<'a>(
     }
 
     if render_content.contains(RenderContent::ANNOTATIONS)
+        && !context.settings.stop.wanted()
         && let Some(annot_arr) = page.raw().get::<Array<'_>>(ANNOTS)
     {
         for annot in annot_arr.filter_iter::<Dict<'_>>() {
+            if context.settings.stop.wanted() {
+                break;
+            }
             interpret_annotation(&annot, resources, context, device);
         }
     }
@@ -200,6 +204,7 @@ pub fn draw_single_image_xobject<'a>(
 ) -> bool {
     let cache = context.interpreter_cache.object_cache.clone();
     let warning_sink = context.settings.warning_sink.clone();
+    let stop = context.settings.stop.clone();
     let transfer_function = context.compositing().transfer_function.clone();
     let Some(x_object) = ImageXObject::new(
         stream,
@@ -207,6 +212,7 @@ pub fn draw_single_image_xobject<'a>(
         &warning_sink,
         &cache,
         transfer_function,
+        &stop,
     ) else {
         return false;
     };
@@ -643,6 +649,7 @@ pub fn interpret_with_continuation<'a, 'b, D: Device<'a>>(
                             &warning_sink,
                             &cache,
                             transfer_function.clone(),
+                            &stop,
                         )
                     })
                 {
@@ -651,6 +658,7 @@ pub fn interpret_with_continuation<'a, 'b, D: Device<'a>>(
             }
             TypedInstruction::InlineImage(i) => {
                 let warning_sink = context.settings.warning_sink.clone();
+                let stop = context.settings.stop.clone();
                 let transfer_function = context.compositing().transfer_function.clone();
                 let cache = context.interpreter_cache.object_cache.clone();
                 if let Some(x_object) = ImageXObject::new(
@@ -659,6 +667,7 @@ pub fn interpret_with_continuation<'a, 'b, D: Device<'a>>(
                     &warning_sink,
                     &cache,
                     transfer_function,
+                    &stop,
                 ) {
                     x_object.draw(context, device);
                 }
