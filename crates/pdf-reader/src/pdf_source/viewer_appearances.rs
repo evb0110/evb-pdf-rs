@@ -593,9 +593,8 @@ fn widget_font<S: ByteSource + ?Sized>(
     Ok(fonts.get(name).ok().cloned())
 }
 
-/// A checkbox inherits its answer. A radio group's value alone cannot
-/// identify which sibling to paint, and a pushbutton has no checked state.
-fn inherited_checkbox_value<S: ByteSource + ?Sized>(
+/// Inherit the button answer only when it identifies an unambiguous state.
+fn inherited_button_value<S: ByteSource + ?Sized>(
     target: &mut TargetedLoader<'_, '_, S>,
     widget: &Dictionary,
     remaining: &mut usize,
@@ -607,15 +606,52 @@ fn inherited_checkbox_value<S: ByteSource + ?Sized>(
     {
         return Ok(None);
     }
-    let excluded = annotations::FIELD_FLAG_RADIO | annotations::FIELD_FLAG_PUSHBUTTON;
-    if matches!(inherited_value(target, &chain, b"Ff")?, Some(Object::Integer(flags)) if flags & i64::from(excluded) != 0)
-    {
+    let flags = match inherited_value(target, &chain, b"Ff")? {
+        Some(Object::Integer(flags)) => flags,
+        _ => 0,
+    };
+    if flags & i64::from(annotations::FIELD_FLAG_PUSHBUTTON) != 0 {
         return Ok(None);
     }
-    Ok(match inherited_value(target, &chain, b"V")? {
-        Some(Object::Name(name)) => Some(name),
-        _ => None,
-    })
+    let Some(Object::Name(name)) = inherited_value(target, &chain, b"V")? else {
+        return Ok(None);
+    };
+    if flags & i64::from(annotations::FIELD_FLAG_RADIO) != 0 && name != b"Off" {
+        let Some(kids) = chain.get(1).and_then(|parent| parent.get(b"Kids").ok()) else {
+            return Ok(None);
+        };
+        let Ok(Object::Array(kids)) = target.ensure_resolved_object(kids.clone()) else {
+            return Ok(None);
+        };
+        let Some(left) = remaining.checked_sub(kids.len()) else {
+            return Ok(None);
+        };
+        *remaining = left;
+        let mut selected = false;
+        for kid in kids {
+            let Ok(Object::Dictionary(kid)) = target.ensure_resolved_object(kid) else {
+                return Ok(None);
+            };
+            let Ok(ap) = kid.get(b"AP") else { return Ok(None) };
+            let Ok(Object::Dictionary(ap)) = target.ensure_resolved_object(ap.clone()) else {
+                return Ok(None);
+            };
+            let Ok(normal) = ap.get(b"N") else { return Ok(None) };
+            let Ok(Object::Dictionary(states)) = target.ensure_resolved_object(normal.clone()) else {
+                return Ok(None);
+            };
+            if states.has(&name) {
+                if selected || &kid != widget {
+                    return Ok(None);
+                }
+                selected = true;
+            }
+        }
+        if !selected {
+            return Ok(None);
+        }
+    }
+    Ok(Some(name))
 }
 
 /// Select just the normal appearance. Do not load rollover, down, or
@@ -654,7 +690,7 @@ fn normal_appearance<S: ByteSource + ?Sized>(
             match (local, remaining) {
                 (Some(state), _) => stored(state),
                 (None, Some(budget)) if dict.has(b"Parent") => {
-                    inherited_checkbox_value(target, dict, budget)?
+                    inherited_button_value(target, dict, budget)?
                         .as_deref()
                         .and_then(stored)
                         .or_else(|| stored(b"Off"))
