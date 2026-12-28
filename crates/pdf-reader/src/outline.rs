@@ -1,4 +1,4 @@
-use crate::catalog::{resolve_catalog_dictionary, CatalogWalkState, CATALOG_WALK_DEPTH_LIMIT};
+use crate::catalog::{resolve_catalog_dictionary, CatalogWalkState};
 use crate::page_geometry::{pdf_point_from_marker_point, resolve_page_rotation, resolve_page_view};
 use crate::types::{pdf_string_to_text, PageTreeResolver, PdfObjectSource, Result};
 pub use evb_pdf_wasm_support::pdf_catalog::normalize_bookmark_entries;
@@ -46,20 +46,16 @@ fn read_outline_items<'a>(
     lookup: &mut DestinationLookup<'a>,
     page_ids: &mut HashSet<ObjectId>,
 ) -> Result<Vec<RawPdfCombineBookmarkEntry>> {
-    if depth >= CATALOG_WALK_DEPTH_LIMIT {
-        return Ok(Vec::new());
-    }
-
     let mut output = Vec::new();
     let mut current = first.cloned();
     while let Some(current_object) = current {
-        if !state.enter(&current_object) {
-            break;
-        }
         let Ok(dictionary) = resolve_catalog_dictionary(document, &current_object, "outline")
         else {
             break;
         };
+        if !state.enter_outline(&current_object, depth)? {
+            break;
+        }
         let title = dictionary
             .get(b"Title")
             .ok()
@@ -359,4 +355,28 @@ fn pdf_color_to_hex(value: &Object) -> Option<String> {
         (channels[1].clamp(0.0, 1.0) * 255.0).round() as u8,
         (channels[2].clamp(0.0, 1.0) * 255.0).round() as u8,
     ))
+}
+
+#[test]
+fn outline_depth_requires_another_entry() {
+    use crate::catalog::CATALOG_WALK_DEPTH_LIMIT;
+    use lopdf::{dictionary, Document};
+
+    let mut pdf = Document::new();
+    let item = Object::Reference(
+        pdf.add_object(dictionary! { "Title" => Object::string_literal("Last") }),
+    );
+    let read = |depth| {
+        read_outline_items(
+            &pdf,
+            &Dictionary::new(),
+            Some(&item),
+            depth,
+            &mut CatalogWalkState::new(),
+            &mut DestinationLookup::default(),
+            &mut HashSet::new(),
+        )
+    };
+    assert_eq!(read(CATALOG_WALK_DEPTH_LIMIT - 1).unwrap().len(), 1);
+    assert!(read(CATALOG_WALK_DEPTH_LIMIT).is_err());
 }
