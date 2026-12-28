@@ -7,7 +7,7 @@ use super::{pdf_helpers::resolve_object, Decline, MAX_DIFFERENCES_LEN};
 use crate::font_metrics::{parse_font_metrics, standard_font_advances, FontMetrics};
 use lopdf::{Dictionary, Document, Object};
 
-fn standard_name(raw: &[u8]) -> Option<&'static str> {
+pub(super) fn standard_name(raw: &[u8]) -> Option<&'static str> {
     // Name normalization preserves subset prefixes. A custom subset is not
     // evidence that its advances agree with those of the standard face.
     if raw.len() > 128 {
