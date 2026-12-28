@@ -65,3 +65,14 @@ pub use stop::Stop;
 pub use types::*;
 pub use util::{RectExt, TransformExt};
 pub use x_object::soft_mask::*;
+
+/// Decode an image stream through the cancellable filter path (for differential tests).
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+pub fn decode_image_stream<'a>(
+    stream: &hayro_syntax::object::Stream<'a>,
+    params: &hayro_syntax::object::stream::ImageDecodeParams,
+    stop: &Stop,
+) -> Option<hayro_syntax::object::stream::FilterResult<'a>> {
+    x_object::decode::decode_stream(stream, params, stop)
+}

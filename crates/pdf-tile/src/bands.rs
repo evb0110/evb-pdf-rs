@@ -778,6 +778,7 @@ impl<'a> Plane<'a> {
 
     /// Damaged or missing data ends the stream after the samples before it.
     fn fill(&mut self, dst: &mut [u8]) -> Result<usize, NativeError> {
+        self.budget.check()?;
         let start = self.inflater.total_in() as usize;
         if let Some(file) = &self.file {
             if start == self.start + self.data.len() && start < file.len {

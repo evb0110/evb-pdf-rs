@@ -499,7 +499,12 @@ pub(crate) fn try_decode_group4_packed(
     white_byte: u8,
     stop: &Stop,
 ) -> Option<Vec<u8>> {
-    if columns == 0 || rows == 0 || columns > MAX_FAST_WIDTH || data.len() > (usize::MAX >> 4) {
+    if stop.wanted()
+        || columns == 0
+        || rows == 0
+        || columns > MAX_FAST_WIDTH
+        || data.len() > (usize::MAX >> 4)
+    {
         return None;
     }
     let width_usize = columns as usize;
@@ -536,7 +541,7 @@ pub(crate) fn try_decode_group4_packed(
     let mut ref_len = 0usize;
 
     for y in 0..rows as usize {
-        if stop.wanted() {
+        if (y & 31) == 0 && stop.wanted() {
             return None;
         }
         let reference: &[i32] = &ref_vec;
@@ -753,5 +758,8 @@ pub(crate) fn try_decode_group4_packed(
         std::mem::swap(&mut ref_vec, &mut cur_vec);
     }
 
+    if stop.wanted() {
+        return None;
+    }
     Some(output)
 }

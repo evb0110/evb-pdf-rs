@@ -99,6 +99,9 @@ pub(crate) fn is_cut(
     inflater: &mut Inflater,
     budget: &ImageBudget,
 ) -> bool {
+    if budget.stop.wanted() {
+        return false;
+    }
     let dict = stream.dict();
     let Ok(filters) = parse_stream_filters(dict) else {
         return false;
@@ -107,6 +110,9 @@ pub(crate) fn is_cut(
     let last = filters.len().saturating_sub(1);
     let limit = MAX_IMAGE_DECODED_BYTES;
     for (index, (filter, params)) in filters.iter().enumerate() {
+        if budget.stop.wanted() {
+            return false;
+        }
         let plain = |len: usize| {
             dict.obj_id().is_none() && misses_rows(dict, |_| channels, len).unwrap_or(false)
         };
@@ -136,10 +142,11 @@ pub(crate) fn is_cut(
             StreamFilter::Lzw | StreamFilter::RunLength if index != last => return false,
             StreamFilter::Lzw => {
                 let early_change = params.get::<u8>(b"EarlyChange") != Some(0);
-                return measure_lzw_bounded(&data, early_change, limit).is_ok_and(plain);
+                return measure_lzw_bounded(&data, early_change, limit, &budget.stop)
+                    .is_ok_and(plain);
             }
             StreamFilter::RunLength => {
-                return measure_run_length_bounded(&data, limit).is_ok_and(plain);
+                return measure_run_length_bounded(&data, limit, &budget.stop).is_ok_and(plain);
             }
             StreamFilter::CcittFax => return fax_is_cut(&data, dict, params, &budget.stop),
             StreamFilter::Dct => {
@@ -194,6 +201,9 @@ pub(crate) fn fax_cancel(stop: &Stop) -> Option<hayro_ccitt::CancelHandle> {
 }
 
 fn fax_is_cut(data: &[u8], dict: &Dict<'_>, params: &Dict<'_>, stop: &Stop) -> bool {
+    if stop.wanted() {
+        return false;
+    }
     use hayro_ccitt::{DecodeSettings, EncodingMode};
     let flag = |key: &[u8], default| params.get::<bool>(key).unwrap_or(default);
     let (_, rows) = image_dimensions(dict);
@@ -229,8 +239,14 @@ fn fax_rows_are_missing(data: &[u8], settings: &hayro_ccitt::DecodeSettings, sto
     {
         return false;
     }
+    if stop.happened() || stop.wanted() {
+        return false;
+    }
     let mut count = 0;
     let read = hayro_ccitt::decode(data, &mut FaxRows(&mut |_| count += 1), settings);
+    if stop.happened() || stop.wanted() {
+        return false;
+    }
     // Fewer rows than the dictionary says, but closed by the encoder: the
     // height is wrong, and nothing is lost.
     count < settings.rows && !read.is_ok_and(|read| ends_fax_block(&data[..read.min(data.len())]))

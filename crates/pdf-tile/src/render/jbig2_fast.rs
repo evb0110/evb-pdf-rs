@@ -661,6 +661,9 @@ pub(crate) fn try_decode_jbig2_generic_packed(
     xor_mask: u8,
     stop: &Stop,
 ) -> Option<Vec<u8>> {
+    if stop.wanted() {
+        return None;
+    }
     let (page_header, page_data, remaining) = read_segment(raw)?;
     if page_header.segment_type != PAGE_INFORMATION
         || page_header.page != 1
@@ -765,7 +768,7 @@ pub(crate) fn try_decode_jbig2_generic_packed(
     let zero_row = vec![0u8; stride];
 
     for row_y in 0..height as usize {
-        if stop.wanted() {
+        if (row_y & 15) == 0 && stop.wanted() {
             return None;
         }
         if typical_prediction {
@@ -795,7 +798,7 @@ pub(crate) fn try_decode_jbig2_generic_packed(
         );
     }
 
-    if coder.stuffed > MAX_FLUSH_STUFFED_BYTES {
+    if stop.wanted() || coder.stuffed > MAX_FLUSH_STUFFED_BYTES {
         return None;
     }
 
@@ -803,7 +806,10 @@ pub(crate) fn try_decode_jbig2_generic_packed(
     if xor_mask != 0 {
         let xor_u64 = u64::from_ne_bytes([xor_mask; 8]);
         let (chunks, rem) = rows.as_chunks_mut::<8>();
-        for c in chunks {
+        for (idx, c) in chunks.iter_mut().enumerate() {
+            if (idx & 32_767) == 0 && stop.wanted() {
+                return None;
+            }
             *c = (u64::from_ne_bytes(*c) ^ xor_u64).to_ne_bytes();
         }
         for b in rem {
@@ -811,9 +817,15 @@ pub(crate) fn try_decode_jbig2_generic_packed(
         }
     }
     if padding_mask != 0xFF {
-        for row in rows.chunks_exact_mut(stride) {
+        for (idx, row) in rows.chunks_exact_mut(stride).enumerate() {
+            if (idx & 255) == 0 && stop.wanted() {
+                return None;
+            }
             row[stride - 1] &= padding_mask;
         }
+    }
+    if stop.wanted() {
+        return None;
     }
 
     Some(rows)

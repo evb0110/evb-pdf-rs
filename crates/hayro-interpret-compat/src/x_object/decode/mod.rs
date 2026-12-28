@@ -1,5 +1,7 @@
 #[cfg(not(target_family = "wasm"))]
 mod codec;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use codec::decode as decode_stream;
 mod image;
 mod mask;
 
@@ -208,14 +210,15 @@ fn decode_u8_samples(
             if bits_per_component == 8 {
                 decode_8bit_samples(data, num_components, &lut, stop)
             } else {
-                Some(decode_packed_samples(
+                decode_packed_samples(
                     data,
                     width,
                     height,
                     num_components,
                     bits_per_component,
                     &lut,
-                ))
+                    stop,
+                )
             }
         }
         1..16 => {
@@ -226,6 +229,7 @@ fn decode_u8_samples(
                 height,
                 num_components,
                 bits_per_component,
+                stop,
                 |value, index| {
                     buf.push(decode_component(value, index % num_components)?);
                     Some(())
@@ -234,19 +238,23 @@ fn decode_u8_samples(
 
             Some(buf)
         }
-        16 => Some(
-            data.as_chunks::<2>()
-                .0
-                .iter()
-                .enumerate()
-                .map(|(index, value)| {
-                    decode_component(
+        16 => {
+            let mut buf = Vec::with_capacity(capacity);
+            let mut index = 0_usize;
+            for chunk in data.as_chunks::<2>().0.chunks(PART_PIXELS * num_components) {
+                if stop.wanted() {
+                    return None;
+                }
+                for value in chunk {
+                    buf.push(decode_component(
                         u16::from_be_bytes([value[0], value[1]]) as u32,
                         index % num_components,
-                    )
-                })
-                .collect::<Option<Vec<_>>>()?,
-        ),
+                    )?);
+                    index += 1;
+                }
+            }
+            Some(buf)
+        }
         _ => None,
     }
 }
@@ -282,7 +290,8 @@ fn decode_packed_samples(
     num_components: usize,
     bits_per_component: u8,
     lut: &[u8],
-) -> Vec<u8> {
+    stop: &Stop,
+) -> Option<Vec<u8>> {
     let bpc = bits_per_component as usize;
     let samples_per_byte = 8 / bpc;
     let num_values = 1 << bpc;
@@ -292,7 +301,7 @@ fn decode_packed_samples(
     let row_data = |row: usize| data.get(row * row_bytes..).unwrap_or_default();
 
     if row_samples == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
 
     if num_components == 1 {
@@ -306,6 +315,9 @@ fn decode_packed_samples(
 
         let mut buf = vec![0; row_samples * height as usize];
         for (index, out) in buf.chunks_exact_mut(row_samples).enumerate() {
+            if (index & 63) == 0 && stop.wanted() {
+                return None;
+            }
             let row = row_data(index);
             match samples_per_byte {
                 8 => expand_row::<8>(row, out, &expanded),
@@ -314,11 +326,14 @@ fn decode_packed_samples(
             }
         }
 
-        return buf;
+        return Some(buf);
     }
 
     let mut buf = Vec::with_capacity(row_samples * height as usize);
     for row in 0..height as usize {
+        if (row & 63) == 0 && stop.wanted() {
+            return None;
+        }
         let row = row_data(row);
         let mut component = 0;
         for sample in 0..row_samples {
@@ -333,7 +348,7 @@ fn decode_packed_samples(
         }
     }
 
-    buf
+    Some(buf)
 }
 
 fn expand_row<const N: usize>(row: &[u8], out: &mut [u8], expanded: &[[u8; 8]; 256]) {
@@ -359,6 +374,7 @@ fn unpack_samples(
     height: u32,
     num_components: usize,
     bits_per_component: u8,
+    stop: &Stop,
 ) -> Option<Vec<u16>> {
     let capacity = width as usize * height as usize * num_components;
 
@@ -371,6 +387,7 @@ fn unpack_samples(
                 height,
                 num_components,
                 bits_per_component,
+                stop,
                 |value, _| {
                     buf.push(value as u16);
                     Some(())
@@ -379,14 +396,34 @@ fn unpack_samples(
 
             Some(buf)
         }
-        8 => Some(data.iter().map(|value| *value as u16).collect()),
-        16 => Some(
-            data.as_chunks::<2>()
+        8 => {
+            let mut buf = Vec::with_capacity(data.len());
+            for chunk in data.chunks(PART_PIXELS * num_components.max(1)) {
+                if stop.wanted() {
+                    return None;
+                }
+                buf.extend(chunk.iter().map(|value| u16::from(*value)));
+            }
+            Some(buf)
+        }
+        16 => {
+            let mut buf = Vec::with_capacity(data.len() / 2);
+            for chunk in data
+                .as_chunks::<2>()
                 .0
-                .iter()
-                .map(|value| u16::from_be_bytes([value[0], value[1]]))
-                .collect(),
-        ),
+                .chunks(PART_PIXELS * num_components.max(1))
+            {
+                if stop.wanted() {
+                    return None;
+                }
+                buf.extend(
+                    chunk
+                        .iter()
+                        .map(|value| u16::from_be_bytes([value[0], value[1]])),
+                );
+            }
+            Some(buf)
+        }
         _ => None,
     }
 }
@@ -397,12 +434,16 @@ fn for_each_sample(
     height: u32,
     num_components: usize,
     bits_per_component: u8,
+    stop: &Stop,
     mut visit: impl FnMut(u32, usize) -> Option<()>,
 ) -> Option<()> {
     let mut reader = BitReader::new(data);
     let mut index = 0;
 
-    for _ in 0..height {
+    for row in 0..height {
+        if (row & 63) == 0 && stop.wanted() {
+            return None;
+        }
         for _ in 0..width {
             for _ in 0..num_components {
                 // Some images lack data, pad with zeros.

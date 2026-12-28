@@ -40,6 +40,10 @@ pub(crate) fn damaged(message: impl Into<String>) -> NativeError {
     NativeError::new(NativeErrorCode::DamagedImage, message)
 }
 
+pub(crate) fn stopped() -> NativeError {
+    NativeError::new(NativeErrorCode::Timeout, "Page render cancelled")
+}
+
 pub(crate) fn validate_dimensions(width: u32, height: u32) -> Result<(u16, u16), NativeError> {
     if width == 0 || height == 0 || width > MAX_TILE_WIDTH || height > MAX_TILE_HEIGHT {
         return Err(invalid_request(format!(
@@ -1919,6 +1923,7 @@ fn validate_stream_decompression(
     let mut data: Cow<'_, [u8]> = raw;
 
     for (index, (filter, params)) in filters.into_iter().enumerate() {
+        budget.bands.budget.check()?;
         if index == 0 && filter == StreamFilter::Crypt {
             continue;
         }
@@ -1948,11 +1953,20 @@ fn validate_stream_decompression(
                 return inflate(&data, max_decoded_bytes, &mut budget.inflater, &mut |_| ());
             }
             StreamFilter::RunLength => {
-                return measure_run_length_bounded(&data, max_decoded_bytes);
+                return measure_run_length_bounded(
+                    &data,
+                    max_decoded_bytes,
+                    &budget.bands.budget.stop,
+                );
             }
             StreamFilter::Lzw => {
                 let early_change = params.get::<u8>(b"EarlyChange") != Some(0);
-                return measure_lzw_bounded(&data, early_change, max_decoded_bytes);
+                return measure_lzw_bounded(
+                    &data,
+                    early_change,
+                    max_decoded_bytes,
+                    &budget.bands.budget.stop,
+                );
             }
             StreamFilter::Jbig2 => {
                 if is_image {
@@ -2050,6 +2064,9 @@ pub(crate) fn inflate(
         ended,
         stop,
     } = inflater;
+    if stop.wanted() {
+        return Err(crate::bands::cancelled());
+    }
     // Some writers flush the compressor and never close it.
     *ended = data.is_empty() || data.trim_ascii_end().ends_with(&[0, 0, 0xff, 0xff]);
     let inflater = match inflate {
@@ -2108,11 +2125,19 @@ pub(crate) fn inflate(
 pub(crate) fn measure_run_length_bounded(
     data: &[u8],
     max_bytes: usize,
+    stop: &hayro_interpret::Stop,
 ) -> Result<usize, NativeError> {
     let mut idx = 0usize;
     let mut total_out = 0usize;
+    let mut next_poll = INFLATE_SCRATCH_BYTES;
 
     while idx < data.len() {
+        if total_out >= next_poll {
+            if stop.wanted() {
+                return Err(stopped());
+            }
+            next_poll = total_out.saturating_add(INFLATE_SCRATCH_BYTES);
+        }
         let ctrl = data[idx];
         idx += 1;
         if ctrl == 128 {
@@ -2145,6 +2170,7 @@ pub(crate) fn measure_lzw_bounded(
     data: &[u8],
     early_change: bool,
     max_bytes: usize,
+    stop: &hayro_interpret::Stop,
 ) -> Result<usize, NativeError> {
     const CLEAR_TABLE: usize = 256;
     const EOD: usize = 257;
@@ -2157,6 +2183,7 @@ pub(crate) fn measure_lzw_bounded(
     let mut next_code: usize = 258;
     let mut prev_len: u32 = 0;
     let mut total_out = 0usize;
+    let mut next_poll = INFLATE_SCRATCH_BYTES;
 
     // MSB-first bit reader refilled a byte at a time: codes are at most 12 bits,
     // so the accumulator never holds more than 19 bits.
@@ -2166,6 +2193,12 @@ pub(crate) fn measure_lzw_bounded(
     let adjust = usize::from(early_change);
 
     loop {
+        if total_out >= next_poll {
+            if stop.wanted() {
+                return Err(stopped());
+            }
+            next_poll = total_out.saturating_add(INFLATE_SCRATCH_BYTES);
+        }
         let code_bits: u32 = if next_code + adjust < 512 {
             9
         } else if next_code + adjust < 1024 {
@@ -2428,12 +2461,13 @@ mod tests {
                 data,
                 "test encoder"
             );
+            let no_stop = hayro_interpret::Stop::default();
             assert_eq!(
-                measure_lzw_bounded(&encoded, early_change, usize::MAX).unwrap(),
+                measure_lzw_bounded(&encoded, early_change, usize::MAX, &no_stop).unwrap(),
                 data.len(),
                 "EarlyChange {early_change}"
             );
-            assert!(measure_lzw_bounded(&encoded, early_change, data.len() - 1).is_err());
+            assert!(measure_lzw_bounded(&encoded, early_change, data.len() - 1, &no_stop).is_err());
         }
     }
 }

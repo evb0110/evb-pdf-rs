@@ -313,6 +313,7 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             self.ctx.height,
             num_components,
             self.ctx.bits_per_component,
+            &self.obj.stop,
         )?;
         let mut data = Vec::with_capacity(self.ctx.width as usize * self.ctx.height as usize);
 

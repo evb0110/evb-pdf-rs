@@ -1776,40 +1776,21 @@ pub(super) fn decode_stencil_for_cache(
     if stop.wanted() {
         return None;
     }
-    let mut decoded = if global.image_cache.borrow().is_enabled() {
-        try_decode_ccitt_stencil_packed(s.stream(), s.width(), s.height(), s.interpolate(), stop)
-            .or_else(|| {
-                try_decode_jbig2_stencil_packed(
-                    s.stream(),
-                    s.width(),
-                    s.height(),
-                    s.interpolate(),
-                    stop,
-                )
-            })
-            .or_else(|| {
-                try_decode_flate_stencil_packed(
-                    s.stream(),
-                    s.width(),
-                    s.height(),
-                    s.interpolate(),
-                    stop,
-                )
-            })
-            .map(DecodedStencil::Packed)
-    } else {
-        None
-    };
-    if decoded.is_none() {
+    let mut decoded = None;
+    if global.image_cache.borrow().is_enabled() {
+        let (st, w, h, interp) = (s.stream(), s.width(), s.height(), s.interpolate());
+        decoded = try_decode_ccitt_stencil_packed(st, w, h, interp, stop)
+            .or_else(|| try_decode_jbig2_stencil_packed(st, w, h, interp, stop))
+            .or_else(|| try_decode_flate_stencil_packed(st, w, h, interp, stop))
+            .map(DecodedStencil::Packed);
+    }
+    if decoded.is_none() && !stop.wanted() {
         s.with_stencil(
             |luma, _| decoded = Some(DecodedStencil::Luma(luma)),
             Some(target),
         );
     }
-    if global.bands.budget.stop.wanted() {
-        return None;
-    }
-    decoded
+    (!stop.wanted()).then_some(decoded).flatten()
 }
 
 /// EVB: decode a raster XObject using the packed bilevel / SIMD Flate fast paths or hayro.
@@ -1822,44 +1803,25 @@ pub(super) fn decode_raster_for_cache(
     if stop.wanted() {
         return None;
     }
-    let mut decoded = if global.image_cache.borrow().is_enabled() {
-        try_decode_ccitt_raster_packed(r.stream(), r.width(), r.height(), r.interpolate(), stop)
-            .or_else(|| {
-                try_decode_jbig2_raster_packed(
-                    r.stream(),
-                    r.width(),
-                    r.height(),
-                    r.interpolate(),
-                    stop,
-                )
-            })
-            .or_else(|| {
-                try_decode_flate_raster_packed(
-                    r.stream(),
-                    r.width(),
-                    r.height(),
-                    r.interpolate(),
-                    stop,
-                )
-            })
+    let mut decoded = None;
+    if global.image_cache.borrow().is_enabled() {
+        let (st, w, h, interp) = (r.stream(), r.width(), r.height(), r.interpolate());
+        decoded = try_decode_ccitt_raster_packed(st, w, h, interp, stop)
+            .or_else(|| try_decode_jbig2_raster_packed(st, w, h, interp, stop))
+            .or_else(|| try_decode_flate_raster_packed(st, w, h, interp, stop))
             .map(DecodedRaster::PackedGray)
             .or_else(|| {
-                try_decode_flate_u8_raster(r.stream(), r.width(), r.height(), r.interpolate(), stop)
+                try_decode_flate_u8_raster(st, w, h, interp, stop)
                     .map(|image| DecodedRaster::Standard { image, alpha: None })
-            })
-    } else {
-        None
-    };
-    if decoded.is_none() {
+            });
+    }
+    if decoded.is_none() && !stop.wanted() {
         r.with_rgba(
             |image, alpha| decoded = Some(DecodedRaster::Standard { image, alpha }),
             Some(target),
         );
     }
-    if global.bands.budget.stop.wanted() {
-        return None;
-    }
-    decoded
+    (!stop.wanted()).then_some(decoded).flatten()
 }
 
 /// EVB: an unresampled image's own planes, borrowed; `None` for a solid

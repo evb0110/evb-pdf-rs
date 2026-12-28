@@ -1652,13 +1652,46 @@ fn gated_jpeg_stop_case(
         let stop_at = stop_at.clamp(1, total_polls);
         let polls = Arc::new(AtomicUsize::new(0));
         let p = polls.clone();
-        let mut page = SinglePageSlice::open_with_image_budget(
+        let opened = SinglePageSlice::open_with_image_budget(
             pdf.to_vec(),
             super::ImageBudget::new(128 << 20, move || {
                 p.fetch_add(1, Ordering::Relaxed) + 1 >= stop_at
             }),
-        )
-        .unwrap();
+        );
+        let mut page = match opened {
+            Err(err) => {
+                assert_eq!(
+                    err.code,
+                    NativeErrorCode::Timeout,
+                    "{label}: open stop at {stop_at} reported wrong error: {err:?}"
+                );
+                if stop_at < total_polls {
+                    assert!(
+                        polls.load(Ordering::Relaxed) < total_polls,
+                        "{label}: open stop at {stop_at} did not abort early (ran {} of {total_polls} polls)",
+                        polls.load(Ordering::Relaxed)
+                    );
+                }
+                let mut fresh = SinglePageSlice::open_with_image_budget(
+                    pdf.to_vec(),
+                    super::ImageBudget::new(128 << 20, || false),
+                )
+                .unwrap();
+                let recovered = fresh
+                    .render_tile(128, 128, bg, matrix)
+                    .unwrap()
+                    .complete()
+                    .unwrap_or_else(|e| {
+                        panic!("{label}: recovery after open stop {stop_at} marked partial: {e:?}")
+                    });
+                assert_eq!(
+                    recovered, expected,
+                    "{label}: recovery after open stop {stop_at} diverged"
+                );
+                continue;
+            }
+            Ok(page) => page,
+        };
         let err = page.render_tile(128, 128, bg, matrix).expect_err(&format!(
             "{label}: expected stop at poll {stop_at}/{total_polls}"
         ));
@@ -1877,6 +1910,811 @@ fn jpeg_stop_cancels_mid_decode_conversion_mask_and_after_last_row() {
         &[mask_polls - 5, mask_polls - 2, mask_polls],
         false,
     );
+}
+
+fn encode_ascii85(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity((data.len() * 5) / 4 + 4);
+    for chunk in data.chunks(4) {
+        if chunk.len() == 4 && chunk == [0, 0, 0, 0] {
+            out.push(b'z');
+            continue;
+        }
+        let mut word = 0u32;
+        for (i, &b) in chunk.iter().enumerate() {
+            word |= u32::from(b) << (24 - i * 8);
+        }
+        let mut digits = [0u8; 5];
+        for slot in digits.iter_mut().rev() {
+            *slot = (word % 85) as u8 + b'!';
+            word /= 85;
+        }
+        out.extend_from_slice(&digits[..chunk.len() + 1]);
+    }
+    out.extend_from_slice(b"~>");
+    out
+}
+
+fn gated_stop_case(
+    label: &str,
+    pdf: &[u8],
+    bg: TileBackground,
+    min_polls: usize,
+    stop_polls: &[usize],
+    require_empty_cache: bool,
+) -> (usize, Vec<u8>) {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let matrix = [1.0, 0.0, 0.0, -1.0, 0.0, 128.0];
+    let probe_polls = Arc::new(AtomicUsize::new(0));
+    let p = probe_polls.clone();
+    let mut baseline = SinglePageSlice::open_with_image_budget(
+        pdf.to_vec(),
+        super::ImageBudget::new(128 << 20, move || {
+            p.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    let expected = baseline
+        .render_tile(128, 128, bg, matrix)
+        .unwrap()
+        .complete()
+        .unwrap_or_else(|e| panic!("{label}: uncancelled render marked partial: {e:?}"));
+    let total_polls = probe_polls.load(Ordering::Relaxed);
+    assert!(
+        total_polls >= min_polls,
+        "{label}: expected >= {min_polls} cooperative stop polls, got {total_polls}"
+    );
+    assert_tiles_match_stock(&mut baseline, pdf, (128.0, 128.0), 1.0, (1, 1), bg);
+
+    for &stop_at in stop_polls {
+        let stop_at = stop_at.clamp(1, total_polls);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let p = polls.clone();
+        let opened = SinglePageSlice::open_with_image_budget(
+            pdf.to_vec(),
+            super::ImageBudget::new(128 << 20, move || {
+                p.fetch_add(1, Ordering::Relaxed) + 1 >= stop_at
+            }),
+        );
+        let mut page = match opened {
+            Err(err) => {
+                assert_eq!(
+                    err.code,
+                    NativeErrorCode::Timeout,
+                    "{label}: open stop at {stop_at} reported wrong error: {err:?}"
+                );
+                if stop_at < total_polls {
+                    assert!(
+                        polls.load(Ordering::Relaxed) < total_polls,
+                        "{label}: open stop at {stop_at} did not abort early (ran {} of {total_polls} polls)",
+                        polls.load(Ordering::Relaxed)
+                    );
+                }
+                let mut fresh = SinglePageSlice::open_with_image_budget(
+                    pdf.to_vec(),
+                    super::ImageBudget::new(128 << 20, || false),
+                )
+                .unwrap();
+                let recovered = fresh
+                    .render_tile(128, 128, bg, matrix)
+                    .unwrap()
+                    .complete()
+                    .unwrap_or_else(|e| {
+                        panic!("{label}: recovery after open stop {stop_at} marked partial: {e:?}")
+                    });
+                assert_eq!(
+                    recovered, expected,
+                    "{label}: recovery after open stop {stop_at} diverged"
+                );
+                continue;
+            }
+            Ok(page) => page,
+        };
+        let err = page.render_tile(128, 128, bg, matrix).expect_err(&format!(
+            "{label}: expected stop at poll {stop_at}/{total_polls}"
+        ));
+        assert_eq!(
+            err.code,
+            NativeErrorCode::Timeout,
+            "{label}: stop at {stop_at} reported wrong error: {err:?}"
+        );
+        if stop_at < total_polls {
+            assert!(
+                polls.load(Ordering::Relaxed) < total_polls,
+                "{label}: stop at {stop_at} did not abort early (ran {} of {total_polls} polls)",
+                polls.load(Ordering::Relaxed)
+            );
+        }
+        if require_empty_cache {
+            assert_eq!(
+                page.image_cache_stats(),
+                (0, 0, 0),
+                "{label}: stop at {stop_at} leaked into image cache"
+            );
+        }
+        assert!(page.reuse_with_image_budget(&super::ImageBudget::new(128 << 20, || false)));
+        let recovered = page
+            .render_tile(128, 128, bg, matrix)
+            .unwrap()
+            .complete()
+            .unwrap_or_else(|e| panic!("{label}: recovery after stop {stop_at} failed: {e:?}"));
+        assert_eq!(
+            recovered, expected,
+            "{label}: recovery pixels after stop {stop_at} diverged"
+        );
+    }
+
+    (total_polls, expected)
+}
+
+#[test]
+fn jpx_and_wrapped_jpeg_stop_mid_decode_and_recover() {
+    // 1. Single-tile JP2 and multi-tile J2K codestreams stop inside hayro-jpeg2000.
+    for (label, bytes) in [
+        (
+            "jpx-one",
+            include_bytes!("../tests/fixtures/codecs/one.jp2").as_slice(),
+        ),
+        (
+            "jpx-tiles",
+            include_bytes!("../tests/fixtures/codecs/tiles.j2k").as_slice(),
+        ),
+        (
+            "jpx-checker",
+            include_bytes!("../tests/fixtures/checkerboard-mask.jp2").as_slice(),
+        ),
+    ] {
+        let pdf = page_pdf(
+            vec![stream(
+                "/Type /XObject /Subtype /Image /Width 128 /Height 128 /Filter /JPXDecode",
+                bytes,
+            )],
+            (128.0, 128.0),
+            "/XObject << /Im 1 0 R >>",
+            "q 128 0 0 128 0 0 cm /Im Do Q",
+        );
+        let (polls, _) =
+            gated_stop_case(label, &pdf, TileBackground::OpaqueWhite, 6, &[4, 5], true);
+        gated_stop_case(
+            &format!("{label}-late"),
+            &pdf,
+            TileBackground::OpaqueWhite,
+            6,
+            &[polls - 3, polls - 1],
+            false,
+        );
+    }
+
+    // 2. JPEG behind FlateDecode (including explicit multi-filter DecodeParms).
+    let baseline_jpg = synthetic_jpeg(1024, 1024, 3, false, None);
+    let flate_jpg = miniz_oxide::deflate::compress_to_vec_zlib(&baseline_jpg, 4);
+    let flate_dct_pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/FlateDecode /DCTDecode] /DecodeParms [null << /ColorTransform 1 >>]",
+            &flate_jpg,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    let (flate_polls, _) = gated_stop_case(
+        "flate-dct",
+        &flate_dct_pdf,
+        TileBackground::OpaqueWhite,
+        16,
+        &[4, 10, 16],
+        true,
+    );
+    gated_stop_case(
+        "flate-dct-late",
+        &flate_dct_pdf,
+        TileBackground::OpaqueWhite,
+        16,
+        &[flate_polls - 4, flate_polls - 1],
+        false,
+    );
+
+    // 3. Non-Flate outer chains (ASCII85+DCT, Flate+JPX) go straight to hayro-syntax
+    //    and remain byte-identical to stock rendering.
+    let a85_jpg = encode_ascii85(&baseline_jpg);
+    let a85_dct_pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/ASCII85Decode /DCTDecode]",
+            &a85_jpg,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    let mut a85_slice = SinglePageSlice::open(a85_dct_pdf.clone()).unwrap();
+    assert_tiles_match_stock(
+        &mut a85_slice,
+        &a85_dct_pdf,
+        (128.0, 128.0),
+        1.0,
+        (1, 1),
+        TileBackground::OpaqueWhite,
+    );
+
+    let flate_jpx = miniz_oxide::deflate::compress_to_vec_zlib(
+        include_bytes!("../tests/fixtures/codecs/tiles.j2k"),
+        4,
+    );
+    let flate_jpx_pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 128 /Height 128 /Filter [/FlateDecode /JPXDecode]",
+            &flate_jpx,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    let mut flate_jpx_slice = SinglePageSlice::open(flate_jpx_pdf.clone()).unwrap();
+    assert_tiles_match_stock(
+        &mut flate_jpx_slice,
+        &flate_jpx_pdf,
+        (128.0, 128.0),
+        1.0,
+        (1, 1),
+        TileBackground::OpaqueWhite,
+    );
+}
+
+#[test]
+fn jbig2_and_layered_jpx_scan_stop_mid_decode_without_fallback() {
+    let generic_jb2 = include_bytes!("../tests/fixtures/codecs/generic.jb2");
+    let symbols_jb2 = include_bytes!("../tests/fixtures/codecs/symbols.jb2");
+    let symbols_globals = include_bytes!("../tests/fixtures/codecs/symbols.globals");
+    let bg_jp2 = include_bytes!("../tests/fixtures/codecs/one.jp2");
+
+    // 1. Packed JBIG2 generic-region fast path (raster & stencil): stops mid-decode
+    //    without falling back to hayro_jbig2.
+    let generic_raster_pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+            generic_jb2,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    let (generic_polls, _) = gated_stop_case(
+        "jbig2-fast-raster",
+        &generic_raster_pdf,
+        TileBackground::OpaqueWhite,
+        12,
+        &[6, 10],
+        true,
+    );
+    gated_stop_case(
+        "jbig2-fast-raster-late",
+        &generic_raster_pdf,
+        TileBackground::OpaqueWhite,
+        12,
+        &[generic_polls - 3, generic_polls - 1],
+        false,
+    );
+
+    // 2. Ordinary hayro_jbig2 with /JBIG2Globals (both packed fast-cache path and
+    //    indexed colour space routed through hayro-interpret codec.rs).
+    let symbols_pdf = page_pdf(
+        vec![
+            stream("", symbols_globals),
+            stream(
+                "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 1 0 R >>",
+                symbols_jb2,
+            ),
+        ],
+        (128.0, 128.0),
+        "/XObject << /Im 2 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    gated_stop_case(
+        "jbig2-symbols-packed",
+        &symbols_pdf,
+        TileBackground::OpaqueWhite,
+        6,
+        &[4, 5],
+        true,
+    );
+
+    let indexed_jbig2_pdf = page_pdf(
+        vec![
+            stream("", symbols_globals),
+            stream(
+                "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace [/Indexed /DeviceRGB 1 <112233eeddcc>] /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 1 0 R >>",
+                symbols_jb2,
+            ),
+        ],
+        (128.0, 128.0),
+        "/XObject << /Im 2 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    gated_stop_case(
+        "jbig2-indexed-codec",
+        &indexed_jbig2_pdf,
+        TileBackground::OpaqueWhite,
+        6,
+        &[4, 5],
+        true,
+    );
+
+    // 3. Layered MRC scan: JPEG 2000 background + JBIG2 stencil mask foreground.
+    //    Stops cleanly during background JPX decode AND during foreground JBIG2 mask decode.
+    let layered_pdf = page_pdf(
+        vec![
+            stream(
+                "/Type /XObject /Subtype /Image /Width 128 /Height 128 /Filter /JPXDecode",
+                bg_jp2,
+            ),
+            stream(
+                "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ImageMask true /Filter /JBIG2Decode",
+                generic_jb2,
+            ),
+        ],
+        (128.0, 128.0),
+        "/XObject << /Bg 1 0 R /Fg 2 0 R >>",
+        "q 128 0 0 128 0 0 cm /Bg Do Q q 0.1 0.1 0.1 rg 128 0 0 128 0 0 cm /Fg Do Q",
+    );
+    let (layered_polls, _) = gated_stop_case(
+        "layered-jpx-jbig2",
+        &layered_pdf,
+        TileBackground::OpaqueWhite,
+        18,
+        &[4, 12, 16],
+        false,
+    );
+    assert!(layered_polls >= 18);
+}
+
+#[test]
+fn flate_and_ccitt_stop_mid_decode_and_integrity_check_without_fallback() {
+    let g4 = include_bytes!("../tests/fixtures/codecs/g4.fax");
+    let g3_1d = include_bytes!("../tests/fixtures/codecs/g3-1d.fax");
+    let g3_2d = include_bytes!("../tests/fixtures/codecs/g3-2d.fax");
+
+    // 1. CCITT Group 4 raster: stops during first-view integrity check AND during
+    //    packed fast-path decode, never caching partial/decoded or falling back.
+    let g4_pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 256 /Rows 256 >>",
+            g4,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    let (g4_polls, _) = gated_stop_case(
+        "ccitt-g4-raster",
+        &g4_pdf,
+        TileBackground::OpaqueWhite,
+        14,
+        &[4, 7, 11],
+        true,
+    );
+    gated_stop_case(
+        "ccitt-g4-raster-late",
+        &g4_pdf,
+        TileBackground::OpaqueWhite,
+        14,
+        &[g4_polls - 3, g4_polls - 1],
+        false,
+    );
+
+    // 2. CCITT Group 3 1D and 2D (ordinary hayro_ccitt path) + indexed CCITT (codec.rs).
+    for (label, dict, bytes) in [
+        (
+            "ccitt-g3-1d",
+            "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K 0 /Columns 256 /Rows 256 >>",
+            g3_1d.as_slice(),
+        ),
+        (
+            "ccitt-g3-2d",
+            "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K 4 /Columns 256 /Rows 256 >>",
+            g3_2d.as_slice(),
+        ),
+        (
+            "ccitt-g4-indexed",
+            "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace [/Indexed /DeviceRGB 1 <001122ddeeff>] /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 256 /Rows 256 >>",
+            g4.as_slice(),
+        ),
+    ] {
+        let pdf = page_pdf(
+            vec![stream(dict, bytes)],
+            (128.0, 128.0),
+            "/XObject << /Im 1 0 R >>",
+            "q 128 0 0 128 0 0 cm /Im Do Q",
+        );
+        gated_stop_case(label, &pdf, TileBackground::OpaqueWhite, 8, &[4, 7], true);
+    }
+
+    // 3. Flate 8-bit RGB raster (SIMD try_decode_flate_u8_raster) — 1024x1024 = 3 MiB
+    //    spans 3 x 1 MiB chunks so mid-inflate stop fires promptly.
+    let mut rgb = vec![0u8; 1024 * 1024 * 3];
+    for (i, byte) in rgb.iter_mut().enumerate() {
+        *byte = ((i * 31 + (i >> 8) * 17) & 0xff) as u8;
+    }
+    let flate_rgb = miniz_oxide::deflate::compress_to_vec_zlib(&rgb, 4);
+    let flate_rgb_pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode",
+            &flate_rgb,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    let (flate_polls, _) = gated_stop_case(
+        "flate-rgb-u8",
+        &flate_rgb_pdf,
+        TileBackground::OpaqueWhite,
+        14,
+        &[4, 8, 12],
+        true,
+    );
+    gated_stop_case(
+        "flate-rgb-u8-mid-render",
+        &flate_rgb_pdf,
+        TileBackground::OpaqueWhite,
+        14,
+        &[flate_polls * 2 / 3, flate_polls - 3, flate_polls - 1],
+        false,
+    );
+
+    // 4. Flate with PNG Paeth predictor (routed through hayro-interpret codec.rs).
+    let mut predicted = Vec::with_capacity(512 * (512 * 3 + 1));
+    for y in 0..512usize {
+        predicted.push(4); // Paeth filter byte
+        for x in 0..512usize {
+            let base = ((x ^ y) & 0xff) as u8;
+            predicted.push(base);
+            predicted.push(base.wrapping_mul(3));
+            predicted.push(base.wrapping_add(7));
+        }
+    }
+    let flate_paeth = miniz_oxide::deflate::compress_to_vec_zlib(&predicted, 4);
+    let flate_paeth_pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 512 /Height 512 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns 512 >>",
+            &flate_paeth,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    let (paeth_polls, _) = gated_stop_case(
+        "flate-png-paeth",
+        &flate_paeth_pdf,
+        TileBackground::OpaqueWhite,
+        8,
+        &[4, 7],
+        true,
+    );
+    gated_stop_case(
+        "flate-png-paeth-mid-render",
+        &flate_paeth_pdf,
+        TileBackground::OpaqueWhite,
+        8,
+        &[paeth_polls * 2 / 3, paeth_polls - 1],
+        false,
+    );
+
+    // 5. Open-time Flate validation stops cooperatively on cancel without DamagedImage.
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let polls = Arc::new(AtomicUsize::new(0));
+    let seen = polls.clone();
+    let budget =
+        super::ImageBudget::new(64 << 20, move || seen.fetch_add(1, Ordering::Relaxed) >= 3);
+    let opened = SinglePageSlice::open_with_image_budget(flate_rgb_pdf.clone(), budget);
+    let err = opened.expect_err("open-time Flate validation must stop on cancel");
+    assert_eq!(err.code, NativeErrorCode::Timeout);
+    assert!(
+        polls.load(Ordering::Relaxed) < 12,
+        "open-time Flate validation did not stop promptly (polls={})",
+        polls.load(Ordering::Relaxed)
+    );
+}
+
+#[test]
+fn stopped_decode_never_caches_finished_or_failed_image() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec();
+    let base_jpg = synthetic_jpeg(512, 512, 3, false, None);
+    let flate_jpg = miniz_oxide::deflate::compress_to_vec_zlib(&base_jpg, 4);
+    let g4 = include_bytes!("../tests/fixtures/codecs/g4.fax");
+    let g3 = include_bytes!("../tests/fixtures/codecs/g3-1d.fax");
+    let generic_jb2 = include_bytes!("../tests/fixtures/codecs/generic.jb2");
+    let symbols_jb2 = include_bytes!("../tests/fixtures/codecs/symbols.jb2");
+    let symbols_globals = include_bytes!("../tests/fixtures/codecs/symbols.globals");
+    let jpx = include_bytes!("../tests/fixtures/codecs/tiles.j2k");
+
+    let mut rgb = vec![0u8; 1024 * 1024 * 3];
+    for (i, b) in rgb.iter_mut().enumerate() {
+        *b = ((i * 29 + (i >> 8) * 13) & 0xff) as u8;
+    }
+    let flate_rgb = miniz_oxide::deflate::compress_to_vec_zlib(&rgb, 4);
+
+    let mut paeth = Vec::with_capacity(512 * (512 * 3 + 1));
+    for y in 0..512usize {
+        paeth.push(4);
+        for x in 0..512usize {
+            let v = ((x ^ y) & 0xff) as u8;
+            paeth.extend_from_slice(&[v, v.wrapping_mul(3), v.wrapping_add(7)]);
+        }
+    }
+    let flate_paeth = miniz_oxide::deflate::compress_to_vec_zlib(&paeth, 4);
+
+    // Every case has visible OCR text underneath the full-page cover image so a
+    // poisoned `cover_image = Some(None)` or `decode_failed = true` flag would
+    // visibly corrupt or mis-cache the subsequent uncancelled render.
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "jpx-cover",
+            page_pdf(
+                vec![
+                    font.clone(),
+                    stream(
+                        "/Type /XObject /Subtype /Image /Width 128 /Height 128 /Filter /JPXDecode",
+                        jpx,
+                    ),
+                ],
+                (128.0, 128.0),
+                "/Font << /F1 1 0 R >> /XObject << /Im 2 0 R >>",
+                "BT /F1 12 Tf 0 Tr 8 64 Td (Underneath) Tj ET q 128 0 0 128 0 0 cm /Im Do Q",
+            ),
+        ),
+        (
+            "flate-dct-cover",
+            page_pdf(
+                vec![
+                    font.clone(),
+                    stream(
+                        "/Type /XObject /Subtype /Image /Width 512 /Height 512 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/FlateDecode /DCTDecode]",
+                        &flate_jpg,
+                    ),
+                ],
+                (128.0, 128.0),
+                "/Font << /F1 1 0 R >> /XObject << /Im 2 0 R >>",
+                "BT /F1 12 Tf 0 Tr 8 64 Td (Underneath) Tj ET q 128 0 0 128 0 0 cm /Im Do Q",
+            ),
+        ),
+        (
+            "jbig2-fast-cover",
+            page_pdf(
+                vec![
+                    font.clone(),
+                    stream(
+                        "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+                        generic_jb2,
+                    ),
+                ],
+                (128.0, 128.0),
+                "/Font << /F1 1 0 R >> /XObject << /Im 2 0 R >>",
+                "BT /F1 12 Tf 0 Tr 8 64 Td (Underneath) Tj ET q 128 0 0 128 0 0 cm /Im Do Q",
+            ),
+        ),
+        (
+            "jbig2-globals-cover",
+            page_pdf(
+                vec![
+                    font.clone(),
+                    stream("", symbols_globals),
+                    stream(
+                        "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 2 0 R >>",
+                        symbols_jb2,
+                    ),
+                ],
+                (128.0, 128.0),
+                "/Font << /F1 1 0 R >> /XObject << /Im 3 0 R >>",
+                "BT /F1 12 Tf 0 Tr 8 64 Td (Underneath) Tj ET q 128 0 0 128 0 0 cm /Im Do Q",
+            ),
+        ),
+        (
+            "ccitt-g4-cover",
+            page_pdf(
+                vec![
+                    font.clone(),
+                    stream(
+                        "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 256 /Rows 256 >>",
+                        g4,
+                    ),
+                ],
+                (128.0, 128.0),
+                "/Font << /F1 1 0 R >> /XObject << /Im 2 0 R >>",
+                "BT /F1 12 Tf 0 Tr 8 64 Td (Underneath) Tj ET q 128 0 0 128 0 0 cm /Im Do Q",
+            ),
+        ),
+        (
+            "ccitt-g3-cover",
+            page_pdf(
+                vec![
+                    font.clone(),
+                    stream(
+                        "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K 0 /Columns 256 /Rows 256 >>",
+                        g3,
+                    ),
+                ],
+                (128.0, 128.0),
+                "/Font << /F1 1 0 R >> /XObject << /Im 2 0 R >>",
+                "BT /F1 12 Tf 0 Tr 8 64 Td (Underneath) Tj ET q 128 0 0 128 0 0 cm /Im Do Q",
+            ),
+        ),
+        (
+            "flate-u8-cover",
+            page_pdf(
+                vec![
+                    font.clone(),
+                    stream(
+                        "/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode",
+                        &flate_rgb,
+                    ),
+                ],
+                (128.0, 128.0),
+                "/Font << /F1 1 0 R >> /XObject << /Im 2 0 R >>",
+                "BT /F1 12 Tf 0 Tr 8 64 Td (Underneath) Tj ET q 128 0 0 128 0 0 cm /Im Do Q",
+            ),
+        ),
+        (
+            "flate-paeth-cover",
+            page_pdf(
+                vec![
+                    font,
+                    stream(
+                        "/Type /XObject /Subtype /Image /Width 512 /Height 512 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns 512 >>",
+                        &flate_paeth,
+                    ),
+                ],
+                (128.0, 128.0),
+                "/Font << /F1 1 0 R >> /XObject << /Im 2 0 R >>",
+                "BT /F1 12 Tf 0 Tr 8 64 Td (Underneath) Tj ET q 128 0 0 128 0 0 cm /Im Do Q",
+            ),
+        ),
+    ];
+
+    let matrix = [1.0, 0.0, 0.0, -1.0, 0.0, 128.0];
+    for (label, pdf) in cases {
+        let expected = stock_render(&pdf, 128, 128, TileBackground::OpaqueWhite, matrix);
+
+        // Open cleanly (cancel stays false during open), then arm cancel mid-decode during render.
+        let armed = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let a = armed.clone();
+        let p = polls.clone();
+        let budget = super::ImageBudget::new(128 << 20, move || {
+            if !a.load(Ordering::Relaxed) {
+                return false;
+            }
+            p.fetch_add(1, Ordering::Relaxed) >= 2
+        });
+        let mut page = SinglePageSlice::open_with_image_budget(pdf.clone(), budget).unwrap();
+
+        armed.store(true, Ordering::Relaxed);
+        let err = page
+            .render_tile(128, 128, TileBackground::OpaqueWhite, matrix)
+            .expect_err(&format!("{label}: expected Timeout on mid-decode stop"));
+        assert_eq!(
+            err.code,
+            NativeErrorCode::Timeout,
+            "{label}: wrong error code"
+        );
+
+        // Must NOT have stored a finished, partial, or failed entry in any cache.
+        assert_eq!(
+            page.image_cache_stats(),
+            (0, 0, 0),
+            "{label}: stopped decode leaked into image cache"
+        );
+
+        // Reusing the SAME page with an uncancelled budget must decode cleanly,
+        // NOT hit a cached failure or partial draw, and match stock byte-for-byte.
+        assert!(page.reuse_with_image_budget(&super::ImageBudget::new(128 << 20, || false)));
+        let rendered = page
+            .render_tile(128, 128, TileBackground::OpaqueWhite, matrix)
+            .unwrap()
+            .complete()
+            .unwrap_or_else(|e| {
+                panic!("{label}: subsequent uncancelled render saw cached partial/failure: {e:?}")
+            });
+        assert_eq!(
+            rendered, expected,
+            "{label}: recovered render diverged from stock"
+        );
+        let (bytes, decoded, drawn) = page.image_cache_stats();
+        assert!(
+            bytes > 0 && (decoded > 0 || drawn > 0),
+            "{label}: real render should populate image cache (got {bytes}, {decoded}, {drawn})"
+        );
+    }
+}
+
+#[test]
+fn decompression_bomb_hits_same_limit_as_before() {
+    // Stream-compress 1 GiB of zeros into a tiny (~1 MiB) valid zlib payload without
+    // ever holding 1 GiB in memory.
+    let mut bomb = Vec::with_capacity(2 << 20);
+    {
+        use zlib_rs::{Deflate, DeflateFlush, Status};
+        let chunk = vec![0_u8; 64 * 1024];
+        let mut out = vec![0_u8; 64 * 1024];
+        let mut stream = Deflate::new(9, true, 15);
+        let mut fed = 0_usize;
+        let target = 1_usize << 30; // 1 GiB
+        while fed < target {
+            let mut off = 0_usize;
+            let flush = if fed + chunk.len() >= target {
+                DeflateFlush::Finish
+            } else {
+                DeflateFlush::NoFlush
+            };
+            loop {
+                let before_in = stream.total_in();
+                let before_out = stream.total_out();
+                let status = stream
+                    .compress(&chunk[off..], &mut out, flush)
+                    .expect("zlib compress chunk failed");
+                let consumed = (stream.total_in() - before_in) as usize;
+                let produced = (stream.total_out() - before_out) as usize;
+                bomb.extend_from_slice(&out[..produced]);
+                off += consumed;
+                if status == Status::StreamEnd
+                    || (off == chunk.len() && flush == DeflateFlush::NoFlush)
+                {
+                    break;
+                }
+            }
+            fed += chunk.len();
+        }
+    }
+    assert!(
+        bomb.len() < 2 * 1024 * 1024,
+        "1 GiB zero bomb should compress under 2 MiB (got {} B)",
+        bomb.len()
+    );
+
+    // 1. Single /FlateDecode bomb on a small declared image.
+    let flate_bomb_pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+            &bomb,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    let err = SinglePageSlice::open_with_image_budget(
+        flate_bomb_pdf,
+        super::ImageBudget::new(128 << 20, || false),
+    )
+    .expect_err("1 GiB FlateDecode bomb must be rejected at open");
+    assert_eq!(err.code, NativeErrorCode::TooLarge);
+
+    // 2. Wrapped [/FlateDecode /DCTDecode] bomb must hit the exact same TooLarge ceiling.
+    let wrapped_bomb_pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/FlateDecode /DCTDecode]",
+            &bomb,
+        )],
+        (128.0, 128.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    let err = SinglePageSlice::open_with_image_budget(
+        wrapped_bomb_pdf,
+        super::ImageBudget::new(128 << 20, || false),
+    )
+    .expect_err("1 GiB Flate+DCT bomb must be rejected at open");
+    assert_eq!(err.code, NativeErrorCode::TooLarge);
 }
 
 /// A page with one of everything that takes long, small enough to stop it at

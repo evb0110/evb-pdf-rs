@@ -7,6 +7,8 @@
 
 mod bands;
 mod codec_cut;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod codec_diff_tests;
 mod drawing;
 mod render;
 mod validate;

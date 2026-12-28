@@ -95,6 +95,7 @@ fn decode_mask_data(
             ctx.height,
             num_components,
             ctx.bits_per_component,
+            stop,
         )?;
 
         let source_max = 2.0_f32.powi(ctx.bits_per_component as i32) - 1.0;

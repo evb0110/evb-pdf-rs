@@ -38,8 +38,7 @@ use hayro_interpret::hayro_syntax::object::dict::keys::{
 };
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Object, Stream};
 use hayro_interpret::hayro_syntax::Filter;
-use hayro_interpret::Stop;
-use hayro_interpret::{ImageData, LumaData, RgbData};
+use hayro_interpret::{ImageData, LumaData, RgbData, Stop};
 use zlib_rs::{Inflate, InflateFlush, Status};
 
 const PRECISION: i32 = 15;
@@ -285,7 +284,7 @@ fn try_decode_ccitt_bilevel_packed(
     invert_mask: bool,
     stop: &Stop,
 ) -> Option<PackedBilevel> {
-    if width == 0 || height == 0 {
+    if stop.wanted() || width == 0 || height == 0 {
         return None;
     }
     let filters = stream.filters();
@@ -403,6 +402,9 @@ fn try_decode_ccitt_bilevel_packed(
                 scale_factors: (1.0, 1.0),
             });
         }
+        if stop.wanted() {
+            return None;
+        }
         #[cfg(test)]
         FAST_CCITT_FALLBACKS.fetch_add(1, Ordering::Relaxed);
     } else {
@@ -467,9 +469,12 @@ fn try_decode_ccitt_bilevel_packed(
         last_byte_mask: 0xFFu8 << ((8 - columns % 8) % 8),
         decoded_rows: 0,
     };
+    if stop.wanted() {
+        return None;
+    }
     let mut rows_of = FaxRows(&mut |changes| decoder.push_row(changes));
     let result = hayro_ccitt::decode(&raw, &mut rows_of, &settings);
-    if result.is_err() || decoder.decoded_rows != rows {
+    if stop.happened() || stop.wanted() || result.is_err() || decoder.decoded_rows != rows {
         return None;
     }
 
@@ -2358,7 +2363,7 @@ fn try_decode_jbig2_bilevel_packed(
     invert_mask: bool,
     stop: &Stop,
 ) -> Option<PackedBilevel> {
-    if width == 0 || height == 0 {
+    if stop.wanted() || width == 0 || height == 0 {
         return None;
     }
     let filters = stream.filters();
@@ -2427,6 +2432,9 @@ fn try_decode_jbig2_bilevel_packed(
                 scale_factors: (1.0, 1.0),
             });
         }
+        if stop.wanted() {
+            return None;
+        }
         #[cfg(test)]
         FAST_JBIG2_FALLBACKS.fetch_add(1, Ordering::Relaxed);
     } else {
@@ -2434,22 +2442,31 @@ fn try_decode_jbig2_bilevel_packed(
         FAST_JBIG2_FALLBACKS.fetch_add(1, Ordering::Relaxed);
     }
 
+    if stop.wanted() {
+        return None;
+    }
     #[allow(unused_mut)]
     let mut settings = hayro_jbig2::DecodeSettings::default();
     #[cfg(not(target_family = "wasm"))]
-    {
-        let stop = stop.clone();
-        settings.cancel = Some(hayro_jbig2::CancelHandle::new(move || stop.wanted()));
+    if stop.is_possible() {
+        let cancel = stop.clone();
+        settings.cancel = Some(hayro_jbig2::CancelHandle::new(move || cancel.wanted()));
     }
     let globals = globals_bytes
         .as_deref()
         .map(|g| hayro_jbig2::Globals::new(g, &settings))
         .transpose()
         .ok()?;
+    if stop.wanted() {
+        return None;
+    }
 
     let page = hayro_jbig2::Page::new_embedded(&raw, globals.as_ref(), &settings).ok()?;
+    if stop.wanted() {
+        return None;
+    }
     let bitmap = page.decode().ok()?;
-    if bitmap.width() != width || bitmap.height() != height {
+    if stop.wanted() || bitmap.width() != width || bitmap.height() != height {
         return None;
     }
 
@@ -2461,6 +2478,9 @@ fn try_decode_jbig2_bilevel_packed(
     let mut row_count = 0usize;
 
     for (dst_row, src_row) in data.chunks_exact_mut(stride).zip(bitmap.rows()) {
+        if (row_count & 63) == 0 && stop.wanted() {
+            return None;
+        }
         let (dst_words, dst_tail) = dst_row.split_at_mut(full_words * 4);
         for (dst4, &word) in dst_words.as_chunks_mut::<4>().0.iter_mut().zip(src_row) {
             *dst4 = (word ^ xor_word).to_be_bytes();
@@ -2476,7 +2496,7 @@ fn try_decode_jbig2_bilevel_packed(
         }
         row_count += 1;
     }
-    if row_count != height as usize {
+    if stop.wanted() || row_count != height as usize {
         return None;
     }
 
@@ -2519,6 +2539,9 @@ fn has_no_flate_predictor(dict: &Dict<'_>) -> bool {
 const INFLATE_PART: usize = 1 << 20;
 
 fn inflate_exact_flate(raw: &[u8], expected_len: usize, stop: &Stop) -> Option<Vec<u8>> {
+    if stop.wanted() {
+        return None;
+    }
     let mut input = flate_zlib_body(raw).unwrap_or(raw);
     let mut out = vec![0u8; expected_len];
     let mut inflater = Inflate::new(false, 15);
@@ -2527,10 +2550,10 @@ fn inflate_exact_flate(raw: &[u8], expected_len: usize, stop: &Stop) -> Option<V
         if stop.wanted() {
             return None;
         }
-        let part = expected_len.min(written + INFLATE_PART);
+        let limit = written.saturating_add(INFLATE_PART).min(expected_len);
         let before_in = inflater.total_in();
         let before_out = inflater.total_out();
-        let res = inflater.decompress(input, &mut out[written..part], InflateFlush::NoFlush);
+        let res = inflater.decompress(input, &mut out[written..limit], InflateFlush::NoFlush);
         let consumed = (inflater.total_in() - before_in) as usize;
         let produced = (inflater.total_out() - before_out) as usize;
         written += produced;
@@ -2607,7 +2630,7 @@ fn try_decode_flate_bilevel_packed(
     invert_mask: bool,
     stop: &Stop,
 ) -> Option<PackedBilevel> {
-    if width == 0 || height == 0 {
+    if stop.wanted() || width == 0 || height == 0 {
         return None;
     }
     let filters = stream.filters();
@@ -2657,12 +2680,20 @@ fn try_decode_flate_bilevel_packed(
         !0u8 << (8 - tail_bits)
     };
     if xor_mask != 0 {
-        for b in &mut data {
-            *b ^= xor_mask;
+        for chunk in data.chunks_mut(INFLATE_PART) {
+            if stop.wanted() {
+                return None;
+            }
+            for b in chunk {
+                *b ^= xor_mask;
+            }
         }
     }
     if padding_mask != 0xFF {
-        for row in data.chunks_exact_mut(stride) {
+        for (row_idx, row) in data.chunks_exact_mut(stride).enumerate() {
+            if (row_idx & 255) == 0 && stop.wanted() {
+                return None;
+            }
             row[stride - 1] &= padding_mask;
         }
     }
@@ -2687,7 +2718,7 @@ pub(crate) fn try_decode_flate_u8_raster(
     interpolate: bool,
     stop: &Stop,
 ) -> Option<ImageData> {
-    if width == 0 || height == 0 {
+    if stop.wanted() || width == 0 || height == 0 {
         return None;
     }
     let filters = stream.filters();
@@ -2747,8 +2778,13 @@ pub(crate) fn try_decode_flate_u8_raster(
     let raw = stream.raw_data();
     let mut data = inflate_exact_flate(&raw, total_bytes, stop)?;
     if invert_decode {
-        for b in &mut data {
-            *b = 255 - *b;
+        for chunk in data.chunks_mut(INFLATE_PART) {
+            if stop.wanted() {
+                return None;
+            }
+            for b in chunk {
+                *b = 255 - *b;
+            }
         }
     }
     if channels == 1 {
@@ -4031,10 +4067,11 @@ mod tests {
         let valid_g4 = encode_group4_test(&sample_rows, sample_w, false, true);
 
         // Every truncation length
+        let no_stop = Stop::default();
         for cut in 0..=valid_g4.len() {
             let slice = &valid_g4[..cut];
             if let Some(fast) =
-                try_decode_group4_packed(slice, sample_w, sample_h, false, 0xFF, &Stop::default())
+                try_decode_group4_packed(slice, sample_w, sample_h, false, 0xFF, &no_stop)
             {
                 let expected = reference_ccitt_packed(
                     slice,
@@ -4060,14 +4097,9 @@ mod tests {
                 mutated[byte_idx] ^= bit;
             }
             for &white in &[0xFFu8, 0x00u8] {
-                if let Some(fast) = try_decode_group4_packed(
-                    &mutated,
-                    sample_w,
-                    sample_h,
-                    false,
-                    white,
-                    &Stop::default(),
-                ) {
+                if let Some(fast) =
+                    try_decode_group4_packed(&mutated, sample_w, sample_h, false, white, &no_stop)
+                {
                     let expected = reference_ccitt_packed(
                         &mutated,
                         sample_w,
@@ -4086,9 +4118,7 @@ mod tests {
         for trial in 0..200usize {
             let len = 1 + ((next_u32() as usize) % 256);
             let garbage: Vec<u8> = (0..len).map(|_| (next_u32() & 0xFF) as u8).collect();
-            if let Some(fast) =
-                try_decode_group4_packed(&garbage, 65, 16, false, 0xFF, &Stop::default())
-            {
+            if let Some(fast) = try_decode_group4_packed(&garbage, 65, 16, false, 0xFF, &no_stop) {
                 let expected = reference_ccitt_packed(
                     &garbage,
                     65,
@@ -4101,23 +4131,12 @@ mod tests {
                 assert_eq!(Some(fast), expected, "garbage trial={trial} diverged");
             }
         }
+        assert!(try_decode_group4_packed(&valid_g4, 0, 10, false, 0xFF, &no_stop).is_none());
+        assert!(try_decode_group4_packed(&valid_g4, 10, 0, false, 0xFF, &no_stop).is_none());
+        assert!(try_decode_group4_packed(&valid_g4, u32::MAX, 1, false, 0xFF, &no_stop).is_none());
+        assert!(try_decode_group4_packed(&valid_g4, 200_000, 1, false, 0xFF, &no_stop).is_none());
         assert!(
-            try_decode_group4_packed(&valid_g4, 0, 10, false, 0xFF, &Stop::default()).is_none()
-        );
-        assert!(
-            try_decode_group4_packed(&valid_g4, 10, 0, false, 0xFF, &Stop::default()).is_none()
-        );
-        assert!(
-            try_decode_group4_packed(&valid_g4, u32::MAX, 1, false, 0xFF, &Stop::default())
-                .is_none()
-        );
-        assert!(
-            try_decode_group4_packed(&valid_g4, 200_000, 1, false, 0xFF, &Stop::default())
-                .is_none()
-        );
-        assert!(
-            try_decode_group4_packed(&valid_g4, 65_536, 65_536, false, 0xFF, &Stop::default())
-                .is_none()
+            try_decode_group4_packed(&valid_g4, 65_536, 65_536, false, 0xFF, &no_stop).is_none()
         );
     }
 
@@ -4201,6 +4220,7 @@ mod tests {
             Some(data)
         };
 
+        let no_stop = Stop::default();
         let mut fast_hits = 0usize;
         for &(w, h) in &[(7u32, 9u32), (64, 16), (131, 23)] {
             let stride = (w as usize).div_ceil(8);
@@ -4217,9 +4237,8 @@ mod tests {
                 let stream = build_jbig2_mmr(w, h, &mmr, with_trailing);
                 for &xor_mask in &[0xFFu8, 0x00u8] {
                     let expected = ref_jbig2_packed(&stream, w, h, xor_mask).unwrap();
-                    let got =
-                        try_decode_jbig2_generic_packed(&stream, w, h, xor_mask, &Stop::default())
-                            .expect("valid MMR generic JBIG2 must hit fast path");
+                    let got = try_decode_jbig2_generic_packed(&stream, w, h, xor_mask, &no_stop)
+                        .expect("valid MMR generic JBIG2 must hit fast path");
                     fast_hits += 1;
                     assert_eq!(got, expected);
                 }
@@ -4232,9 +4251,7 @@ mod tests {
         let valid_stream = build_jbig2_mmr(69, 12, &mmr_sample, true);
         for cut in 0..=valid_stream.len() {
             let slice = &valid_stream[..cut];
-            if let Some(fast) =
-                try_decode_jbig2_generic_packed(slice, 69, 12, 0xFF, &Stop::default())
-            {
+            if let Some(fast) = try_decode_jbig2_generic_packed(slice, 69, 12, 0xFF, &no_stop) {
                 let expected = ref_jbig2_packed(slice, 69, 12, 0xFF);
                 assert_eq!(Some(fast), expected, "jbig2 truncation cut={cut} diverged");
             }
@@ -4244,9 +4261,7 @@ mod tests {
             mutated.clone_from(&valid_stream);
             let idx = (next_u32() as usize) % mutated.len();
             mutated[idx] ^= 1u8 << (next_u32() & 7);
-            if let Some(fast) =
-                try_decode_jbig2_generic_packed(&mutated, 69, 12, 0xFF, &Stop::default())
-            {
+            if let Some(fast) = try_decode_jbig2_generic_packed(&mutated, 69, 12, 0xFF, &no_stop) {
                 let expected = ref_jbig2_packed(&mutated, 69, 12, 0xFF);
                 assert_eq!(
                     Some(fast),
@@ -4258,23 +4273,16 @@ mod tests {
         for _trial in 0..200usize {
             let len = 1 + ((next_u32() as usize) % 256);
             let garbage: Vec<u8> = (0..len).map(|_| (next_u32() & 0xFF) as u8).collect();
-            let _ = try_decode_jbig2_generic_packed(&garbage, 69, 12, 0xFF, &Stop::default());
+            let _ = try_decode_jbig2_generic_packed(&garbage, 69, 12, 0xFF, &no_stop);
         }
+        assert!(try_decode_jbig2_generic_packed(&valid_stream, 0, 12, 0xFF, &no_stop).is_none());
         assert!(
-            try_decode_jbig2_generic_packed(&valid_stream, 0, 12, 0xFF, &Stop::default()).is_none()
+            try_decode_jbig2_generic_packed(&valid_stream, 200_000, 1, 0xFF, &no_stop).is_none()
         );
         assert!(
-            try_decode_jbig2_generic_packed(&valid_stream, 200_000, 1, 0xFF, &Stop::default())
+            try_decode_jbig2_generic_packed(&valid_stream, 65_536, 65_536, 0xFF, &no_stop)
                 .is_none()
         );
-        assert!(try_decode_jbig2_generic_packed(
-            &valid_stream,
-            65_536,
-            65_536,
-            0xFF,
-            &Stop::default()
-        )
-        .is_none());
 
         // Real arithmetic Template-0 generic JBIG2 streams (tpgdon=false and tpgdon=true),
         // non-byte-aligned 65x24, plus full truncation & bit-flip fuzzing against hayro_jbig2.
@@ -4309,16 +4317,14 @@ mod tests {
         ] {
             for &xor_mask in &[0xFFu8, 0x00u8] {
                 let expected = ref_jbig2_packed(raw, 65, 24, xor_mask).unwrap();
-                let got = try_decode_jbig2_generic_packed(raw, 65, 24, xor_mask, &Stop::default())
+                let got = try_decode_jbig2_generic_packed(raw, 65, 24, xor_mask, &no_stop)
                     .unwrap_or_else(|| panic!("{label} must take fast path"));
                 assert_eq!(got, expected, "{label} xor={xor_mask:#x} diverged");
             }
             // Truncation pass
             for cut in 0..=raw.len() {
                 let slice = &raw[..cut];
-                if let Some(fast) =
-                    try_decode_jbig2_generic_packed(slice, 65, 24, 0xFF, &Stop::default())
-                {
+                if let Some(fast) = try_decode_jbig2_generic_packed(slice, 65, 24, 0xFF, &no_stop) {
                     let expected = ref_jbig2_packed(slice, 65, 24, 0xFF);
                     assert_eq!(Some(fast), expected, "{label} cut={cut} diverged");
                 }
@@ -4330,7 +4336,7 @@ mod tests {
                 let idx = (next_u32() as usize) % mut_buf.len();
                 mut_buf[idx] ^= 1u8 << (next_u32() & 7);
                 if let Some(fast) =
-                    try_decode_jbig2_generic_packed(&mut_buf, 65, 24, 0xFF, &Stop::default())
+                    try_decode_jbig2_generic_packed(&mut_buf, 65, 24, 0xFF, &no_stop)
                 {
                     let expected = ref_jbig2_packed(&mut_buf, 65, 24, 0xFF);
                     assert_eq!(Some(fast), expected, "{label} bit-flip {trial} diverged");
