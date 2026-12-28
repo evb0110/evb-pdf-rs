@@ -477,6 +477,7 @@ dependencies = [
  "siphasher",
  "skrifa 0.50.0",
  "smallvec",
+ "unicode-properties",
  "zlib-rs",
  "zune-jpeg 0.5.15+evb",
 ]

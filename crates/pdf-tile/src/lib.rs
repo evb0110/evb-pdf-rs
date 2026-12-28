@@ -380,9 +380,21 @@ impl SinglePageSlice {
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn lacks_text(&self) -> bool {
-        self.pdf.with_dependent(|_, cache| {
-            (cache.bands.lost_text).load(std::sync::atomic::Ordering::Relaxed)
-        })
+        self.text_status() == 2
+    }
+
+    /// Whether a complete page depends on installed font data.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn uses_system_fonts(&self) -> bool {
+        self.text_status() == 1
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn text_status(&self) -> u8 {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.pdf
+            .with_dependent(|_, cache| cache.bands.text_status.load(Relaxed))
     }
 
     fn render_tile_with_scratch(

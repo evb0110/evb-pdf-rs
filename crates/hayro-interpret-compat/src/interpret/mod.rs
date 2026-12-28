@@ -100,6 +100,8 @@ pub enum InterpreterWarning {
     ImageDecodeFailure,
     /// No font has the shape of a character, or the PDF does not tell which character it is.
     TextNotDrawn,
+    /// A rendered shape depends on an installed font.
+    SystemFontUsed,
     /// The normal appearance of an annotation could not be loaded.
     UnresolvedAnnotationAppearance,
 }

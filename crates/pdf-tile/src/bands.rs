@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
@@ -428,7 +428,7 @@ pub(crate) struct Bands {
     /// Whether the current tile lacks a picture that no codec could read.
     lost_picture: Arc<AtomicBool>,
     /// Shared with the threads that draw strips of the same page.
-    pub lost_text: Arc<AtomicBool>,
+    pub text_status: Arc<AtomicU8>,
     inflater: RefCell<Inflater>,
 }
 
@@ -446,7 +446,7 @@ impl Bands {
             drew_partial: Cell::new(false),
             page_partial: false,
             lost_picture: Arc::default(),
-            lost_text: Arc::default(),
+            text_status: Arc::default(),
         }
     }
 
@@ -454,11 +454,11 @@ impl Bands {
     pub fn with_partial(
         partial: HashMap<ObjectIdentifier, bool>,
         job: bool,
-        lost_text: Arc<AtomicBool>,
+        text_status: Arc<AtomicU8>,
         stop: Stop,
     ) -> Self {
         Self {
-            lost_text,
+            text_status,
             partial: RefCell::new(partial),
             ..Self::new(ImageBudget {
                 job,
@@ -516,10 +516,15 @@ impl Bands {
     /// it has no font for, and only tells it here.
     pub fn warning_sink(&self) -> WarningSinkFn {
         let picture = self.lost_picture.clone();
-        let text = self.lost_text.clone();
+        let text = self.text_status.clone();
         Arc::new(move |warning| match warning {
             InterpreterWarning::ImageDecodeFailure => picture.store(true, Ordering::Relaxed),
-            InterpreterWarning::TextNotDrawn => text.store(true, Ordering::Relaxed),
+            InterpreterWarning::TextNotDrawn => {
+                text.store(2, Ordering::Relaxed);
+            }
+            InterpreterWarning::SystemFontUsed => {
+                text.fetch_max(1, Ordering::Relaxed);
+            }
             _ => {}
         })
     }

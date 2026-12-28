@@ -43,6 +43,11 @@ path = "src/lib.rs"
 [dependencies.bitflags]
 version = "2.10"
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies.unicode-properties]
+version = "0.1.4"
+features = ["general-category"]
+default-features = false
+
 [dependencies.hayro-cmap]
 version = "0.1.2"
 default-features = false

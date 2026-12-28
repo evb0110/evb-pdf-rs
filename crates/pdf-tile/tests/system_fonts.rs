@@ -23,7 +23,10 @@ fn lend_boxes() {
         assert!(SystemFont::new(Arc::new(data), "Other", 400.0).is_none());
         set_system_fonts(Arc::new(move |query| {
             ASKED.lock().unwrap().push(query.clone());
-            boxes.resolve(query)
+            boxes.resolve(query).map(|mut glyph| {
+                glyph.uncertain = query.name == b"OtherRegion";
+                glyph
+            })
         }));
     });
 }
@@ -78,6 +81,7 @@ struct Drawn {
     /// The box around the dark pixels in points from the bottom left corner.
     ink: Option<[u32; 4]>,
     lacks_text: bool,
+    substituted: bool,
     pixels: Vec<u8>,
 }
 
@@ -101,6 +105,7 @@ fn draw(pdf: Vec<u8>) -> Drawn {
     Drawn {
         ink,
         lacks_text: page.lacks_text(),
+        substituted: page.uses_system_fonts(),
         pixels,
     }
 }
@@ -130,6 +135,11 @@ fn a_wide_shape_is_squeezed_and_a_narrow_one_is_not_widened() {
     let double = collection_font("WideTest", "90ms-RKSJ-H", "/DW 2000");
     let drawn = draw(page(&double, &[], content));
     assert_eq!(drawn.ink, Some([25, 60, 65, 100]));
+    assert!(drawn.substituted);
+    let other = collection_font("OtherRegion", "90ms-RKSJ-H", "/DW 2000");
+    let fallback = draw(page(&other, &[], content));
+    assert_eq!(fallback.ink, drawn.ink);
+    assert!(fallback.lacks_text);
     assert!(!drawn.lacks_text);
 }
 
@@ -414,4 +424,13 @@ fn a_collection_keeps_its_readable_latin_letters() {
     assert_eq!(drawn.ink, Some([21, 60, 55, 94]));
     assert!(!drawn.lacks_text);
     assert!(asked("LatinCollection").is_empty());
+}
+
+#[test]
+fn a_combining_mark_keeps_its_placement_without_a_font_lookup() {
+    let (font, map) = identity_font("MarkTest", "0301");
+    let drawn = draw(page(&font, &[&map], "BT /F 50 Tf 20 60 Td <0024> Tj ET"));
+    assert_eq!(drawn.ink, Some([22, 59, 68, 97]));
+    assert!(drawn.lacks_text);
+    assert!(asked("MarkTest").is_empty());
 }

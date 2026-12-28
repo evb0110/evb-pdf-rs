@@ -12,7 +12,7 @@ use hayro_interpret::hayro_syntax::object::ObjectIdentifier;
 use hayro_interpret::Stop;
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     Arc,
 };
 use std::thread;
@@ -260,12 +260,12 @@ impl SinglePageSlice {
         };
         let pdf = Arc::clone(self.pdf.borrow_owner());
         let drawing = self.drawing.clone();
-        let (partial, job, lost_text, budget_stop) = self.pdf.with_dependent(|_, cache| {
+        let (partial, job, text_status, budget_stop) = self.pdf.with_dependent(|_, cache| {
             let bands = &cache.bands;
             (
                 bands.partial(),
                 bands.budget.is_job(),
-                bands.lost_text.clone(),
+                bands.text_status.clone(),
                 bands.budget.stop.clone(),
             )
         });
@@ -274,7 +274,7 @@ impl SinglePageSlice {
             let helpers: Vec<_> = (1..threads.min(count))
                 .filter_map(|_| {
                     let (pdf, drawing, draw) = (Arc::clone(&pdf), drawing.clone(), &draw);
-                    let (partial, lost_text) = (partial.clone(), lost_text.clone());
+                    let (partial, text_status) = (partial.clone(), text_status.clone());
                     let budget_stop = budget_stop.clone();
                     thread::Builder::new()
                         .spawn_scoped(scope, move || {
@@ -284,7 +284,7 @@ impl SinglePageSlice {
                                 drawing,
                                 partial,
                                 job,
-                                lost_text,
+                                text_status,
                                 budget_stop,
                             );
                             while draw(&mut page, &mut done) {}
@@ -334,14 +334,14 @@ impl SinglePageSlice {
         drawing: Option<Arc<crate::drawing::Drawing>>,
         partial: HashMap<ObjectIdentifier, bool>,
         job: bool,
-        lost_text: Arc<AtomicBool>,
+        text_status: Arc<AtomicU8>,
         stop: Stop,
     ) -> Self {
         Self {
             pdf: CachedPdf::new(pdf, |_| {
                 RenderCache::new(
                     false,
-                    crate::bands::Bands::with_partial(partial, job, lost_text, stop),
+                    crate::bands::Bands::with_partial(partial, job, text_status, stop),
                 )
             }),
             drawing,

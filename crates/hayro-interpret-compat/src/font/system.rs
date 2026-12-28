@@ -132,6 +132,7 @@ impl SystemFont {
             return None;
         }
         Some(SystemGlyph {
+            uncertain: false,
             font: self.clone(),
             glyph,
             found: Arc::new(Mutex::new(Some(self.outline(glyph)?))),
@@ -147,6 +148,13 @@ impl SystemFont {
         let scripts: Vec<_> = scripts
             .script_records()
             .iter()
+            .filter(|record| {
+                let tag = record.script_tag();
+                tag == Tag::new(b"DFLT")
+                    || tag == Tag::new(b"hani")
+                    || (language == Tag::new(b"JAN ") && tag == Tag::new(b"kana"))
+                    || (language == Tag::new(b"KOR ") && tag == Tag::new(b"hang"))
+            })
             .filter_map(|record| record.script(scripts.offset_data()).ok())
             .collect();
         let of_language = scripts.iter().flat_map(|script| {
@@ -164,7 +172,6 @@ impl SystemFont {
             .map(|index| usize::from(index.get()));
         let records = features.feature_records();
         let indices = known
-            .chain(0..records.len())
             .filter_map(|index| records.get(index))
             .filter(|record| record.feature_tag() == Tag::new(b"vert"))
             .filter_map(|record| record.feature(features.offset_data()).ok())
@@ -231,6 +238,8 @@ pub(super) struct SystemShape(Option<SystemGlyph>);
 /// A glyph with a verified outline for the requested form.
 #[derive(Clone)]
 pub struct SystemGlyph {
+    /// The installed form belongs to another region.
+    pub uncertain: bool,
     font: SystemFont,
     glyph: skrifa::GlyphId,
     /// The outline from the search, for the first who draws it. The renderer keeps
@@ -407,6 +416,12 @@ impl SystemText {
         {
             return;
         }
+        use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+        if text.is_some_and(|t| t.character.general_category_group() == GeneralCategoryGroup::Mark)
+        {
+            (self.warning_sink)(InterpreterWarning::TextNotDrawn);
+            return;
+        }
         let shape = text
             .filter(|text| !needs_shaping(text.character))
             .and_then(|text| self.shape(text, !font.is_horizontal()));
@@ -441,6 +456,11 @@ impl SystemText {
             vertical,
             ..self.query.clone()
         })?;
+        (self.warning_sink)(if lent.uncertain {
+            InterpreterWarning::TextNotDrawn
+        } else {
+            InterpreterWarning::SystemFontUsed
+        });
         let advance = lent.font.advance(lent.glyph);
         Some((SystemShape(Some(lent)), advance))
     }
