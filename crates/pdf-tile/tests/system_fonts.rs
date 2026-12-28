@@ -434,3 +434,31 @@ fn a_combining_mark_keeps_its_placement_without_a_font_lookup() {
     assert!(drawn.lacks_text);
     assert!(asked("MarkTest").is_empty());
 }
+
+#[test]
+fn explicit_math_characters_keep_their_code_points() {
+    for value in ["2206", "2126"] {
+        let (font, map) = identity_font("MathTest", value);
+        draw(page(&font, &[&map], "BT /F 50 Tf 20 60 Td <0024> Tj ET"));
+    }
+    assert_eq!(
+        asked("MathTest")
+            .iter()
+            .map(|q| q.character)
+            .collect::<String>(),
+        "∆Ω"
+    );
+}
+
+#[test]
+fn contradictory_unicode_does_not_certify_or_erase_a_painted_character() {
+    let font = collection_font("ConflictTest", "90ms-RKSJ-H", "")
+        .replace("/Encoding", "/ToUnicode 5 0 R/Encoding");
+    for value in ["0020", "0411"] {
+        let (_, map) = identity_font("", value);
+        let map = map.replace("<0024>", "<93FA>");
+        let drawn = draw(page(&font, &[&map], "BT /F 50 Tf 20 60 Td <93FA> Tj ET"));
+        assert!(drawn.lacks_text && drawn.ink.is_some(), "{value}");
+    }
+    assert!(asked("ConflictTest").is_empty());
+}

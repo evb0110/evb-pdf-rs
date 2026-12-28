@@ -7,11 +7,11 @@
 use super::{CharCode, Font, GlyphId, UNITS_PER_EM};
 use crate::context::CachedCodeInfo;
 use crate::{InterpreterSettings, InterpreterWarning, WarningSinkFn};
-use hayro_cmap::{BfString, CidFamily};
+use hayro_cmap::{BfString, CMap, CMapName, CidFamily};
 use hayro_syntax::object::dict::keys::{
     BASE_ENCODING, BASE_FONT, CIDSYSTEMINFO, DESCENDANT_FONTS, DIFFERENCES, ENCODING, FLAGS,
     FONT_DESC, FONT_FILE, FONT_FILE2, FONT_FILE3, FONT_WEIGHT, ITALIC_ANGLE, ORDERING, REGISTRY,
-    SUBTYPE, TYPE0, TYPE1, TYPE3,
+    SUBTYPE, TO_UNICODE, TYPE0, TYPE1, TYPE3,
 };
 use hayro_syntax::object::{Array, Dict, Name, Object, String as PdfString};
 use kurbo::BezPath;
@@ -284,9 +284,11 @@ pub(crate) struct SystemText {
     pictures: bool,
     /// Whether that font has all glyphs of the PDF font, because it takes its place.
     complete: bool,
-    /// The codes that a simple font names itself, and whether it says that it
-    /// has a glyph for them.
-    named: Vec<(u32, bool)>,
+    /// Glyph names assigned by Differences.
+    named: std::collections::HashMap<u32, Vec<u8>>,
+    declared: bool,
+    paint: Option<(CMap, CMap)>,
+    ascii: bool,
     /// Whether the free codes of `WinAnsiEncoding` show a bullet.
     free_codes_are_bullets: bool,
     /// The signs of a simple font whose built-in stand-in would draw letters.
@@ -337,6 +339,23 @@ impl SystemText {
         let signs = encoding.and_then(|encoding| Signs::of(face, encoding));
         let complete =
             subtype.deref() == TYPE1 && matches!(face, b"Symbol" | b"SymbolMT" | b"ZapfDingbats");
+        let declared = dict.contains_key(TO_UNICODE);
+        let family = collection(&font);
+        let resolve = &settings.cmap_resolver;
+        let parse = |data: &[u8]| CMap::parse(data, |n| resolve(n));
+        let paint = || {
+            let ucs = family.as_ref()?.ucs2_cmap()?;
+            let encoding = match dict.get::<Object<'_>>(ENCODING)? {
+                Object::Name(name) => match CMapName::from_bytes(&name) {
+                    CMapName::IdentityH | CMapName::IdentityV => CMap::identity_h(),
+                    name => parse(resolve(name)?)?,
+                },
+                Object::Stream(stream) => parse(&stream.decoded_data().ok()?)?,
+                _ => return None,
+            };
+            Some((encoding, parse(resolve(ucs)?)?))
+        };
+        let paint = (declared && composite).then(paint).flatten();
         Some(Self {
             fonts,
             warning_sink: settings.warning_sink.clone(),
@@ -344,7 +363,7 @@ impl SystemText {
                 character: ' ',
                 selector: None,
                 vertical: false,
-                collection: collection(&font),
+                collection: family.and_then(region),
                 serif: flags & SERIF != 0,
                 bold: flags & FORCE_BOLD != 0
                     || descriptor.get::<u32>(FONT_WEIGHT).is_some_and(|w| w >= 600)
@@ -357,11 +376,10 @@ impl SystemText {
                 fixed_pitch: flags & FIXED_PITCH != 0,
                 name,
             },
-            named: if composite {
-                Vec::new()
-            } else {
-                named_codes(dict)
-            },
+            named: named_codes(dict),
+            declared,
+            ascii: matches!(encoding, Some(Encoding::WinAnsi | Encoding::MacRoman)),
+            paint,
             free_codes_are_bullets: encoding == Some(Encoding::WinAnsi) && flags & SYMBOLIC == 0,
             signs,
             composite,
@@ -378,12 +396,36 @@ impl SystemText {
         };
         // A simple font finds its built-in glyph by name, so any that it finds is right.
         let built_in = !self.composite && info.glyph_id != GlyphId::NOTDEF;
+        let mut text = glyph.as_unicode();
+        let named = self.named.get(&code.value).map(Vec::as_slice);
+        let unused = named == Some(b".notdef");
+        if self.declared {
+            let paint = self.paint.as_ref().and_then(|(map, ucs)| {
+                ucs.lookup_bf_string(map.lookup_cid_code(code.value, code.len)?)
+            });
+            let conflict = match named {
+                Some(name) if !unused => {
+                    !matches!(&text, Some(BfString::Char(c)) if name == c.encode_utf8(&mut [0;4]).as_bytes())
+                }
+                None if self.ascii && (32..127).contains(&code.value) => {
+                    text != char::from_u32(code.value).map(BfString::Char)
+                }
+                _ => paint.is_some() && paint != text,
+            };
+            if conflict {
+                (self.warning_sink)(InterpreterWarning::TextNotDrawn);
+                return;
+            }
+        } else {
+            text = match named {
+                Some(b"Omega") => Some(BfString::Char('Ω')),
+                Some(b"Delta") => Some(BfString::Char('Δ')),
+                _ => text,
+            };
+        }
         if !self.composite && (code.value < 0x20 || (built_in && self.signs.is_none())) {
             return;
         }
-        let mut text = glyph.as_unicode();
-        let named = self.named.iter().rfind(|(named, _)| *named == code.value);
-        let unused = named.is_some_and(|(_, has_glyph)| !has_glyph);
         if let Some(signs) = &self.signs {
             // Letters of the stand-in say nothing about the sign, and neither does
             // the text that the PDF gives for a search.
@@ -472,18 +514,18 @@ struct Text {
     selector: Option<char>,
 }
 
-fn named_codes(font: &Dict<'_>) -> Vec<(u32, bool)> {
+fn named_codes(font: &Dict<'_>) -> std::collections::HashMap<u32, Vec<u8>> {
     let differences = font
         .get::<Dict<'_>>(ENCODING)
         .and_then(|encoding| encoding.get::<Array<'_>>(DIFFERENCES));
-    let mut named = Vec::new();
+    let mut named = std::collections::HashMap::new();
     let mut code = 0_u32;
     for entry in differences.iter().flat_map(Array::iter::<Object<'_>>) {
         match entry {
             Object::Number(number) => code = u32::try_from(number.as_i64()).unwrap_or(u32::MAX),
             Object::Name(name) => {
                 if code < 256 {
-                    named.push((code, name.deref() != b".notdef"));
+                    named.insert(code, name.to_vec());
                 }
                 code = code.saturating_add(1);
             }
@@ -580,14 +622,18 @@ const WINGDINGS: [u32; 222] = [
     0x1F8AC, 0x1F8AD, 0x1F5F6, 0x2713, 0x1F5F7, 0x1F5F9,
 ];
 
-fn collection(font: &Dict<'_>) -> Option<CjkCollection> {
+fn collection(font: &Dict<'_>) -> Option<CidFamily> {
     let info = font.get::<Dict<'_>>(CIDSYSTEMINFO)?;
     let registry = info.get::<PdfString<'_>>(REGISTRY)?;
     let ordering = info.get::<PdfString<'_>>(ORDERING)?;
     if registry.deref() == b"Adobe" && ordering.deref() == b"KR" {
-        return Some(CjkCollection::Korean);
+        return Some(CidFamily::AdobeKorea1);
     }
-    match CidFamily::from_registry_ordering(registry.deref(), ordering.deref()) {
+    Some(CidFamily::from_registry_ordering(&registry, &ordering))
+}
+
+fn region(family: CidFamily) -> Option<CjkCollection> {
+    match family {
         CidFamily::AdobeJapan1 => Some(CjkCollection::Japanese),
         CidFamily::AdobeGB1 => Some(CjkCollection::SimplifiedChinese),
         CidFamily::AdobeCNS1 => Some(CjkCollection::TraditionalChinese),
@@ -598,43 +644,28 @@ fn collection(font: &Dict<'_>) -> Option<CjkCollection> {
 
 /// None if no single character stands for the glyph.
 fn single_character(text: BfString) -> Option<Text> {
-    let text = match text {
-        // Some PDFs write this for a glyph that they do not know.
+    let (character, selector) = match text {
         BfString::Char('\0') => return None,
-        // Adobe's names of these Greek letters stand for the signs that look the same.
-        BfString::Char('\u{2126}') => BfString::Char('\u{3A9}'),
-        BfString::Char('\u{2206}') => BfString::Char('\u{394}'),
-        text => text,
+        BfString::Char(c) => (c, None),
+        BfString::String(s) => match s.as_str() {
+            "ff" => ('ﬀ', None),
+            "fi" => ('ﬁ', None),
+            "fl" => ('ﬂ', None),
+            "ffi" => ('ﬃ', None),
+            "ffl" => ('ﬄ', None),
+            _ => {
+                let mut chars = s.chars();
+                let pair = (chars.next()?, chars.next());
+                if chars.next().is_some() {
+                    return None;
+                }
+                pair
+            }
+        },
     };
-    let text = match text {
-        BfString::Char(character) => {
-            return Some(Text {
-                character,
-                selector: None,
-            });
-        }
-        BfString::String(text) => text,
-    };
-    let ligature = match text.as_str() {
-        "ff" => Some('\u{FB00}'),
-        "fi" => Some('\u{FB01}'),
-        "fl" => Some('\u{FB02}'),
-        "ffi" => Some('\u{FB03}'),
-        "ffl" => Some('\u{FB04}'),
-        _ => None,
-    };
-    if let Some(character) = ligature {
-        return Some(Text {
-            character,
-            selector: None,
-        });
-    }
-    let mut characters = text.chars();
-    let character = characters.next()?;
-    let selector = characters.next();
     let known =
         selector.is_none_or(|c| matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'));
-    (known && characters.next().is_none()).then_some(Text {
+    known.then_some(Text {
         character,
         selector,
     })
