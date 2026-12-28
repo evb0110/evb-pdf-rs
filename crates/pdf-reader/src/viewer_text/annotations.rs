@@ -276,7 +276,7 @@ fn compute_appearance_matrix(
     matrix.concat_onto(transform)
 }
 
-fn axial_aligned_bounding_box(rect: [f64; 4], m: Matrix2D) -> Result<[f64; 4], Decline> {
+pub(super) fn axial_aligned_bounding_box(rect: [f64; 4], m: Matrix2D) -> Result<[f64; 4], Decline> {
     let [r0, r1, r2, r3] = rect;
     let mut a0 = m.a * r0 + m.e;
     let mut a2 = a0;
