@@ -625,9 +625,9 @@ fn usable_radio_state<S: ByteSource + ?Sized>(
         .map(|id| target.resolve_object_id(id))
         .transpose()?;
     if stream.content.is_empty()
-        && !id
+        && id
             .and_then(|id| target.stream_range(id))
-            .is_some_and(|(_, len)| len > 0)
+            .is_none_or(|(_, len)| len == 0)
     {
         return Ok(true);
     }
