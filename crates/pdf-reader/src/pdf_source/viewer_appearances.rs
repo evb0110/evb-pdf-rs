@@ -1031,6 +1031,9 @@ fn radio_without_as_ignores_definitely_unusable_sibling_states() {
         RadioSiblingDefect::InvalidBox,
         RadioSiblingDefect::InvalidMatrix,
     ] {
-        assert_eq!(radio_group_paint(true, false, false, Some(defect)), [true, false]);
+        assert_eq!(
+            radio_group_paint(true, false, false, Some(defect)),
+            [true, false]
+        );
     }
 }
