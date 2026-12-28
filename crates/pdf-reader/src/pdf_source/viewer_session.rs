@@ -576,7 +576,8 @@ pub struct ViewerIndexes {
     viewer: Option<XrefIndex>,
     standard: Option<XrefIndex>,
     object_streams: SharedObjectStreams,
-    page_tree: SharedPageTreeCache,
+    viewer_page_tree: SharedPageTreeCache,
+    standard_page_tree: SharedPageTreeCache,
     text_fonts: crate::viewer_text::SharedTextFontCache,
 }
 
@@ -590,15 +591,19 @@ impl ViewerIndexes {
             viewer: None,
             standard: None,
             object_streams: SharedObjectStreams::default(),
-            page_tree: SharedPageTreeCache::default(),
+            viewer_page_tree: SharedPageTreeCache::default(),
+            standard_page_tree: SharedPageTreeCache::default(),
             text_fonts: crate::viewer_text::SharedTextFontCache::default(),
             limits: crate::viewer_text::Limits::PRODUCTION,
         })
     }
 
-    /// Returns the session's shared page-tree branch cache.
-    pub(super) fn page_tree_cache(&self) -> SharedPageTreeCache {
-        self.page_tree.clone()
+    /// Returns `policy`'s session page-tree branch cache.
+    pub(super) fn page_tree_cache(&self, policy: ReadPolicy) -> SharedPageTreeCache {
+        match policy {
+            ReadPolicy::Display => self.viewer_page_tree.clone(),
+            ReadPolicy::Write => self.standard_page_tree.clone(),
+        }
     }
 
     /// Returns the session's bounded text-font cache.

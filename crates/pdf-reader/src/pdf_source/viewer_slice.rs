@@ -216,7 +216,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
     // Whether something the page needs is unreadable and left out of the slice.
     let mut partial = !options.prior_complete();
     let (catalog_dict, mut page_dict, admitted, alias_map, forbidden_ids, parts) = {
-        let page_tree = indexes.page_tree_cache();
+        let page_tree = indexes.page_tree_cache(ReadPolicy::Display);
         let (reader, index, object_streams) = indexes.reader(source, len, ReadPolicy::Display)?;
         let mut target = TargetedLoader::sharing_object_streams(&reader, index, object_streams);
         let (verified_page_id, raw_ancestors) =
