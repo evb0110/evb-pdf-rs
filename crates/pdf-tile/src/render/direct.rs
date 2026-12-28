@@ -952,6 +952,88 @@ impl<'a> TileDevice<'a> {
         Some((false, false))
     }
 
+    fn jpeg_prefix(
+        &self,
+        r: &hayro_interpret::RasterImage<'_>,
+        key: super::image_cache::ImageKey,
+        transform: Affine,
+        group_depth: u32,
+        require_full_tile: bool,
+    ) -> Option<CapturedImage> {
+        use crate::bands::{jpeg, Layout, Samples};
+        use zune_jpeg::ScanlineReadStatus;
+        let g = self.global;
+        let cache = &g.image_cache;
+        let height = cache.borrow().view_rows;
+        if height == 0 || !cache.borrow().hold {
+            return None;
+        }
+        let layout = Layout::plane(r.stream().dict(), true)?;
+        if !layout.is_jpeg() || layout.samples != Samples::Rgb || !r.is_identity_rgb() {
+            return None;
+        }
+        let (w, h) = (r.width(), r.height());
+        let interpolate = r.interpolate() || g.force_image_interpolation;
+        let plan = super::image::plan_raster(g, transform, false, (w, h), interpolate, false, 3);
+        let (dw, dh) = plan.size;
+        let transform = transform * plan.additional_transform;
+        if plan.whole || dh >= h || dw >= w || transform.as_coeffs()[3] <= 0.0 {
+            return None;
+        }
+        let rect = transform.transform_rect_bbox(Rect::new(0., 0., dw.into(), dh.into()));
+        let (covers_clip, rot90) =
+            self.qualify_direct(plan.quality, transform, rect, require_full_tile, false)?;
+        let visible = |n| visible_image_region_for(self.width, n, transform, dw, dh);
+        let end = visible(height)?.3;
+        if end * 4 > dh * 3 {
+            return None;
+        }
+        let crop @ (x, y, right, bottom) = visible(self.height)?;
+        let weights = &g.hermite_cache;
+        let rows = weights
+            .borrow_mut()
+            .get_or_build(h as usize, dh as usize, false)?
+            .rows_through(end as usize);
+        let stride = w as usize * 3;
+        let stop = &g.bands.budget.stop;
+        let mut cache = cache.borrow_mut();
+        let src = cache.prefix(key, rows.checked_mul(stride)?, |mut out| {
+            let data = r.stream().raw_data();
+            if !data.ends_with(&[0xff, 0xd9]) {
+                return None;
+            }
+            let mut decoder = jpeg::decoder(&data, layout, stop).ok()?;
+            let mut scan = decoder.scanline_output();
+            while !out.is_empty() {
+                match scan.read_scanlines(out, stride).ok()? {
+                    ScanlineReadStatus::RowsProcessed { rows } if rows > 0 && !stop.wanted() => {
+                        out = &mut out[rows * stride..]
+                    }
+                    _ => return None,
+                }
+            }
+            Some(())
+        })?;
+        let data = resample_rgb_hermite_region(g.level, weights, src, w, h, dw, dh, crop)?;
+        Some(CapturedImage {
+            source: DirectSource::OwnedRgb {
+                data,
+                width: right - x,
+                height: bottom - y,
+            },
+            quality: plan.quality,
+            transform,
+            full_size: plan.size,
+            crop_offset: (x, y),
+            full_img_rect: rect,
+            covers_clip,
+            rot90,
+            group_depth,
+            pending_drawn_cache: None,
+            vello_whole_fallback: None,
+        })
+    }
+
     fn handle_raster_direct(
         &mut self,
         r: hayro_interpret::RasterImage<'_>,
@@ -1057,6 +1139,16 @@ impl<'a> TileDevice<'a> {
         let decoded = match cached {
             Some(decoded) => decoded,
             None => {
+                let prefix = |k| self.jpeg_prefix(&r, k, transform, noop_groups, require_full_tile);
+                if let Some(image) = key.and_then(prefix) {
+                    self.state = DirectState::Captured {
+                        noop_groups,
+                        min_groups_since_capture: noop_groups,
+                        image: Box::new(image),
+                    };
+                    return;
+                }
+                self.global.image_cache.borrow_mut().discard_prefix();
                 let Some(decoded) = decode_raster_for_cache(self.global, &r, target) else {
                     if !self.global.bands.budget.stop.happened() {
                         self.decode_failed = true;
@@ -1132,6 +1224,26 @@ impl<'a> TileDevice<'a> {
             return;
         };
 
+        let capture = |source, crop_offset, pending_drawn_cache, vello_whole_fallback| {
+            DirectState::Captured {
+                noop_groups,
+                min_groups_since_capture: noop_groups,
+                image: Box::new(CapturedImage {
+                    source,
+                    quality: plan.quality,
+                    transform: image_transform,
+                    full_size: plan.size,
+                    crop_offset,
+                    full_img_rect,
+                    covers_clip,
+                    rot90,
+                    group_depth: noop_groups,
+                    pending_drawn_cache,
+                    vello_whole_fallback,
+                }),
+            }
+        };
+
         // Branch 1: Unscaled (!plan.needs_resize) -> sample directly from decoded
         // planes without allocating an intermediate RGBA8 Pixmap.
         if !plan.needs_resize {
@@ -1140,23 +1252,12 @@ impl<'a> TileDevice<'a> {
             } else {
                 None
             };
-            self.state = DirectState::Captured {
-                noop_groups,
-                min_groups_since_capture: noop_groups,
-                image: Box::new(CapturedImage {
-                    source: DirectSource::Decoded(decoded),
-                    quality: plan.quality,
-                    transform: image_transform,
-                    full_size: plan.size,
-                    crop_offset: (0, 0),
-                    full_img_rect,
-                    covers_clip,
-                    rot90,
-                    group_depth: noop_groups,
-                    pending_drawn_cache,
-                    vello_whole_fallback: None,
-                }),
-            };
+            self.state = capture(
+                DirectSource::Decoded(decoded),
+                (0, 0),
+                pending_drawn_cache,
+                None,
+            );
             return;
         }
 
@@ -1321,23 +1422,7 @@ impl<'a> TileDevice<'a> {
                 }
             };
 
-            self.state = DirectState::Captured {
-                noop_groups,
-                min_groups_since_capture: noop_groups,
-                image: Box::new(CapturedImage {
-                    source,
-                    quality: plan.quality,
-                    transform: image_transform,
-                    full_size: plan.size,
-                    crop_offset: (0, 0),
-                    full_img_rect,
-                    covers_clip,
-                    rot90,
-                    group_depth: noop_groups,
-                    pending_drawn_cache: None,
-                    vello_whole_fallback: None,
-                }),
-            };
+            self.state = capture(source, (0, 0), None, None);
             return;
         }
 
@@ -1417,23 +1502,7 @@ impl<'a> TileDevice<'a> {
         } else {
             None
         };
-        self.state = DirectState::Captured {
-            noop_groups,
-            min_groups_since_capture: noop_groups,
-            image: Box::new(CapturedImage {
-                source,
-                quality: plan.quality,
-                transform: image_transform,
-                full_size: plan.size,
-                crop_offset: (x0, y0),
-                full_img_rect,
-                covers_clip,
-                rot90,
-                group_depth: noop_groups,
-                pending_drawn_cache,
-                vello_whole_fallback,
-            }),
-        };
+        self.state = capture(source, (x0, y0), pending_drawn_cache, vello_whole_fallback);
     }
 
     fn handle_stencil_while_clean<'b>(

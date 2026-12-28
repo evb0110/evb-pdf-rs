@@ -3005,3 +3005,74 @@ fn a_luminosity_mask_without_a_colour_space_still_masks() {
     );
     assert_eq!(seen, [WHITE, RED]);
 }
+
+#[test]
+fn jpeg_prefix_never_supplies_missing_rows() {
+    let mut jpeg = synthetic_jpeg(512, 768, 3, false, None);
+    for damaged in [false, true] {
+        if damaged {
+            jpeg.truncate(jpeg.len() * 9 / 10);
+            jpeg.extend_from_slice(&[0xff, 0xd9]);
+        }
+        let picture = stream(
+            "/Type /XObject /Subtype /Image /Width 512 /Height 768 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+            &jpeg,
+        );
+        let pdf = page_pdf(
+            vec![picture],
+            (256., 384.),
+            "/XObject << /Im 1 0 R >>",
+            "q 256 0 0 384 0 0 cm /Im Do Q",
+        );
+        let open = || {
+            let mut page = SinglePageSlice::open(pdf.clone()).unwrap();
+            page.set_image_budget(1000);
+            page
+        };
+        let draw = |page: &mut SinglePageSlice, zoom: f64, top, height: u32| {
+            let width = (256. * zoom) as u32;
+            let mut pixels = Vec::new();
+            for y in (0..height).step_by(32) {
+                let matrix = [zoom, 0., 0., -zoom, 0., 384. * zoom - top - f64::from(y)];
+                let view = crate::ViewRect {
+                    x: 0,
+                    y: -(y as i32),
+                    width,
+                    height,
+                };
+                let tile = page
+                    .render_view_tile(
+                        width,
+                        32.min(height - y),
+                        TileBackground::OpaqueWhite,
+                        matrix,
+                        view,
+                    )
+                    .unwrap()
+                    .shown();
+                pixels.push(tile);
+            }
+            pixels
+        };
+        for (zoom, top, height) in [
+            (1., 288., 96),
+            (1., 0., 384),
+            (0.75, 0., 128),
+            (1., 128., 96),
+        ] {
+            let mut held = open();
+            held.hold_oversized_picture(true);
+            assert_eq!(draw(&mut held, 1., 0., 128), draw(&mut open(), 1., 0., 128));
+            let bytes = held.image_cache_stats().0;
+            assert!(bytes > 0 && bytes < 512 * 768 * 3, "{bytes}");
+            if damaged {
+                break;
+            }
+            held.release_view();
+            assert_eq!(
+                draw(&mut held, zoom, top, height),
+                draw(&mut open(), zoom, top, height)
+            );
+        }
+    }
+}

@@ -216,6 +216,8 @@ impl DrawnKey {
 }
 
 enum Held {
+    // Only finished RGB rows, never a complete raster.
+    Rows(Vec<u8>),
     Raster(Rc<DecodedRaster>),
     Stencil(Rc<DecodedStencil>),
 }
@@ -238,7 +240,8 @@ pub(crate) struct ImageCache {
     max_bytes: usize,
     clock: u64,
     /// Whether a picture larger than the whole budget stays for the next tile.
-    hold: bool,
+    pub(crate) view_rows: u16,
+    pub(super) hold: bool,
     held: Option<(ImageKey, Held)>,
     /// Transfer functions come from the graphics state at the draw, so a page
     /// that sets any decodes the same stream differently per draw.
@@ -260,6 +263,7 @@ impl ImageCache {
             max_bytes: cache_bytes.unwrap_or(DEFAULT_IMAGE_CACHE_BYTES),
             clock: 0,
             hold: false,
+            view_rows: 0,
             held: None,
             enabled: !page_sets_transfer_functions,
         }
@@ -579,6 +583,30 @@ impl ImageCache {
         true
     }
 
+    pub(super) fn prefix(
+        &mut self,
+        key: ImageKey,
+        bytes: usize,
+        decode: impl FnOnce(&mut [u8]) -> Option<()>,
+    ) -> Option<&[u8]> {
+        if !matches!(self.held(key), Some(Held::Rows(data)) if data.len() >= bytes) {
+            self.held = None;
+            let mut data = vec![0; bytes];
+            decode(&mut data)?;
+            self.held = Some((key, Held::Rows(data)));
+        }
+        let Held::Rows(data) = self.held(key)? else {
+            return None;
+        };
+        Some(data)
+    }
+
+    pub(super) fn discard_prefix(&mut self) {
+        if matches!(self.held, Some((_, Held::Rows(_)))) {
+            self.held = None;
+        }
+    }
+
     /// Keeps the last oversized picture decoded until `hold` is false.
     pub(crate) fn hold_oversized(&mut self, hold: bool) {
         self.hold = hold;
@@ -608,6 +636,7 @@ impl ImageCache {
     pub(crate) fn retained_bytes(&self) -> usize {
         self.bytes
             + self.held.as_ref().map_or(0, |(_, held)| match held {
+                Held::Rows(data) => data.capacity(),
                 Held::Raster(raster) => raster.byte_len(),
                 Held::Stencil(stencil) => stencil.byte_len(),
             })

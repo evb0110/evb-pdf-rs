@@ -516,6 +516,13 @@ pub(crate) struct HermiteWeightsCache {
     entries: Vec<((usize, usize, bool), Arc<HermiteWeights>)>,
 }
 
+impl HermiteWeights {
+    pub(super) fn rows_through(&self, end: usize) -> usize {
+        let last = self.bounds[end - 1];
+        last.start + last.size
+    }
+}
+
 impl HermiteWeightsCache {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
@@ -3286,7 +3293,7 @@ pub(crate) fn resample_rgb_hermite_region(
         crop.3 as usize,
     );
     let src_stride = sw.checked_mul(3)?;
-    if x0 >= x1 || y0 >= y1 || x1 > dw || y1 > dh || src.len() < src_stride.checked_mul(sh)? {
+    if x0 >= x1 || y0 >= y1 || x1 > dw || y1 > dh {
         return None;
     }
     let out_w = x1 - x0;
@@ -3304,6 +3311,10 @@ pub(crate) fn resample_rgb_hermite_region(
         None
     };
 
+    let rows = v_weights.as_ref().map_or(y1, |w| w.rows_through(y1));
+    if src.len() < src_stride.checked_mul(rows)? {
+        return None;
+    }
     let mut out = vec![0u8; out_stride * out_h];
 
     let Some(ref vw) = v_weights else {

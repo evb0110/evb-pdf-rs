@@ -293,7 +293,7 @@ enum Encoding {
 }
 
 impl Layout {
-    fn plane(dict: &Dict<'_>, direct: bool) -> Option<Self> {
+    pub(crate) fn plane(dict: &Dict<'_>, direct: bool) -> Option<Self> {
         let width = dict.get::<u32>(b"Width")?;
         let height = dict.get::<u32>(b"Height")?;
         if width.min(height) == 0

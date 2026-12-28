@@ -94,6 +94,12 @@ impl RasterImage<'_> {
         self.0.stream()
     }
 
+    /// Whether raw JPEG RGB rows need no further color processing.
+    pub fn is_identity_rgb(&self) -> bool {
+        let space = self.0.color_space.as_ref();
+        self.0.transfer_function.is_none() && space.is_some_and(|s| s.is_identity_rgb())
+    }
+
     /// EVB: convert a band of already unpacked 8-bit components with the
     /// same color transform used for a complete raster.
     pub fn convert_samples_to_rgb(&self, input: &[u8], output: &mut [u8]) -> Option<()> {

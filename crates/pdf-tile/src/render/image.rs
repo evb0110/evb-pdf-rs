@@ -1573,7 +1573,7 @@ pub(super) fn plan_image_at(
     ))
 }
 
-fn plan_raster(
+pub(super) fn plan_raster(
     global: &GlobalState,
     cur_transform: Affine,
     in_type3_glyph: bool,

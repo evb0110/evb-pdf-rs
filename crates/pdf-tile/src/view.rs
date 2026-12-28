@@ -252,7 +252,12 @@ impl SinglePageSlice {
             let top = strip as u32 * rows;
             let mut matrix = matrix;
             matrix[5] -= f64::from(top);
-            match page.render_tile(width, rows.min(height - top), background, matrix) {
+            // Include later strips when deciding where a serial JPEG can stop.
+            let images = page.pdf.with_dependent(|_, c| c.image_cache.clone());
+            images.borrow_mut().view_rows = u16::try_from(height - top).unwrap_or(0);
+            let result = page.render_tile(width, rows.min(height - top), background, matrix);
+            images.borrow_mut().view_rows = 0;
+            match result {
                 Ok(part) => done.push((strip, part)),
                 Err(_) => stop.store(true, Ordering::Relaxed),
             }
