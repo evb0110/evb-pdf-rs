@@ -923,6 +923,7 @@ enum RadioSiblingDefect {
 fn radio_group_paint(
     equal_states: bool,
     override_value: bool,
+    in_unison: bool,
     defect: Option<RadioSiblingDefect>,
 ) -> [bool; 2] {
     use super::viewer_index;
@@ -936,7 +937,8 @@ fn radio_group_paint(
         dictionary! { "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] },
         Vec::new(),
     ));
-    let outer = doc.add_object(dictionary! { "FT" => "Btn", "Ff" => 1 << 15, "V" => "Yes" });
+    let flags = (1 << 15) | if in_unison { 1 << 25 } else { 0 };
+    let outer = doc.add_object(dictionary! { "FT" => "Btn", "Ff" => flags, "V" => "Yes" });
     let group = doc.add_object(dictionary! { "Parent" => outer });
     if override_value {
         doc.get_dictionary_mut(group).unwrap().set("V", "No");
@@ -1000,17 +1002,24 @@ fn radio_group_paint(
 
 #[test]
 fn radio_without_as_selects_unique_inherited_state() {
-    assert_eq!(radio_group_paint(false, false, None), [true, false]);
+    assert_eq!(radio_group_paint(false, false, false, None), [true, false]);
 }
 
 #[test]
 fn radio_without_as_leaves_equal_matches_off() {
-    assert_eq!(radio_group_paint(true, false, None), [false, false]);
+    assert_eq!(radio_group_paint(true, false, false, None), [false, false]);
+}
+
+#[test]
+fn radio_without_as_selects_equal_matches_only_in_unison() {
+    assert_eq!(radio_group_paint(true, false, false, None), [false, false]);
+    assert_eq!(radio_group_paint(true, false, true, None), [true, true]);
+    assert_eq!(radio_group_paint(false, false, true, None), [true, false]);
 }
 
 #[test]
 fn radio_without_as_respects_intervening_value() {
-    assert_eq!(radio_group_paint(false, true, None), [false, true]);
+    assert_eq!(radio_group_paint(false, true, false, None), [false, true]);
 }
 
 #[test]
@@ -1021,6 +1030,6 @@ fn radio_without_as_ignores_definitely_unusable_sibling_states() {
         RadioSiblingDefect::InvalidBox,
         RadioSiblingDefect::InvalidMatrix,
     ] {
-        assert_eq!(radio_group_paint(true, false, Some(defect)), [true, false]);
+        assert_eq!(radio_group_paint(true, false, false, Some(defect)), [true, false]);
     }
 }
