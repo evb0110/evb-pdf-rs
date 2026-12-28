@@ -587,7 +587,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
     Ok(finish(bytes))
 }
 
-fn decoded_stream<S: ByteSource>(
+pub(super) fn decoded_stream<S: ByteSource>(
     source: &S,
     doc: &Document,
     streams: &HashMap<ObjectId, (u64, u64)>,
