@@ -47,6 +47,24 @@ impl CatalogWalkState {
         true
     }
 
+    /// A repeated link ends a list normally even at the limit. A new item
+    /// there would leave an editable prefix in place of the complete index.
+    pub(crate) fn enter_outline(&mut self, object: &Object, depth: usize) -> Result<bool> {
+        if depth >= CATALOG_WALK_DEPTH_LIMIT || self.exhausted() {
+            if object
+                .as_reference()
+                .is_ok_and(|id| self.visited.contains(&id))
+            {
+                return Ok(false);
+            }
+            return Err(domain_error(
+                NativeErrorCode::TooLarge,
+                "PDF outline exceeds the traversal limit",
+            ));
+        }
+        Ok(self.enter(object))
+    }
+
     pub fn exhausted(&self) -> bool {
         self.nodes >= CATALOG_WALK_NODE_LIMIT
     }
@@ -297,4 +315,41 @@ pub fn add_implicit_default_page_label_range(
             },
         );
     }
+}
+
+#[test]
+fn outline_limit_never_exposes_an_editable_prefix() {
+    use evb_pdf_wasm_support::NativeError;
+    use lopdf::{dictionary, Document};
+
+    let mut pdf = Document::new();
+    let first = pdf.add_object(dictionary! { "Title" => Object::string_literal("First") });
+    let mut last = first;
+    for _ in 1..CATALOG_WALK_NODE_LIMIT {
+        let next = pdf.add_object(dictionary! { "Title" => Object::string_literal("Index") });
+        pdf.get_dictionary_mut(last).unwrap().set("Next", next);
+        last = next;
+    }
+    let root = pdf.add_object(dictionary! { "Outlines" => dictionary! { "First" => first } });
+    pdf.trailer.set("Root", root);
+    for next in [None, Some(first)] {
+        if let Some(id) = next {
+            pdf.get_dictionary_mut(last).unwrap().set("Next", id);
+        }
+        assert_eq!(
+            read_pdf_outline(&pdf, true).unwrap().len(),
+            CATALOG_WALK_NODE_LIMIT
+        );
+    }
+    let extra = pdf.add_object(dictionary! { "Title" => Object::string_literal("Last") });
+    pdf.get_dictionary_mut(last).unwrap().set("Next", extra);
+    let error = read_pdf_outline(&pdf, true).expect_err("truncated outline was accepted");
+    assert_eq!(
+        error.downcast_ref::<NativeError>().unwrap().code,
+        NativeErrorCode::TooLarge
+    );
+    let catalog = read_pdf_document_catalog(&pdf);
+    assert!(catalog.get("bookmarks").is_none());
+    assert!(catalog["bookmarksError"].is_string());
+    assert!(catalog["pageLabels"].is_array());
 }
