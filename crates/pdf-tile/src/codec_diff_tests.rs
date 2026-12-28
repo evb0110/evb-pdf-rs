@@ -289,6 +289,25 @@ fn extract_jpx_from_pdf(pdf_bytes: &[u8]) -> (Vec<u8>, u32, u32) {
 }
 
 #[test]
+fn diff_flate_one_byte_sub_rows_wrap_and_reset_at_each_boundary() {
+    for len in [0_usize, 1, 15, 16, 17, 4096] {
+        // A filter byte alone is a short final row. Each complete row starts
+        // with 255 + 2 so the prefix sum must wrap and restart on the next row.
+        let columns = len.max(1);
+        let mut row = vec![1];
+        row.extend([255, 2, 0, 127, 128].into_iter().cycle().take(len));
+        let data = if len == 0 { row } else { row.repeat(3) };
+        assert!(check_single_stream(
+            &format!("one-byte PNG Sub length {len}"),
+            &format!("/Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 1 /BitsPerComponent 8 /Columns {columns} >>"),
+            &zlib_compress(&data),
+            &[],
+            &ImageDecodeParams::default(),
+        ));
+    }
+}
+
+#[test]
 fn diff_flate_all_bits_colors_predictors_mixed_png_and_short_rows() {
     let params = ImageDecodeParams::default();
     let mut checked = 0_usize;

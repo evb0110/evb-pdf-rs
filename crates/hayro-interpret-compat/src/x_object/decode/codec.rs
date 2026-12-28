@@ -296,6 +296,15 @@ fn unfilter_png_row(mut filter: u8, bpp: usize, previous: &[u8], current: &mut [
     }
     let head = bpp.min(current.len());
     match filter {
+        // One-byte Sub rows have a single running sum. Keep it in a register
+        // instead of reloading the byte just written for every mask pixel.
+        1 if bpp == 1 => {
+            let mut left = 0_u8;
+            for byte in current {
+                left = left.wrapping_add(*byte);
+                *byte = left;
+            }
+        }
         1 => {
             for i in head..current.len() {
                 current[i] = current[i].wrapping_add(current[i - bpp]);
