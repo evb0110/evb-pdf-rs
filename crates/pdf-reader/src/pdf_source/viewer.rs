@@ -258,7 +258,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
         purpose: PageRead<'_>,
     ) -> Result<(SourcePdf<SessionBytes<'_, S>>, ObjectId)> {
         let (source, len, indexes) = self.active_backing();
-        let (parts, id) = read_page(&source, len, indexes, page_number, purpose, None)?;
+        let (parts, id) = read_page(&source, len, indexes, page_number, purpose, None, false)?;
         Ok((SourcePdf::from_targeted_parts(parts, source, len), id))
     }
 
@@ -268,7 +268,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
     pub(super) fn page_for_text(
         &mut self,
         page_number: u32,
-        annotations: bool,
+        options: &crate::viewer_text::TextOptions,
     ) -> Result<(
         SourcePdf<SessionBytes<'_, S>>,
         ObjectId,
@@ -281,8 +281,11 @@ impl<S: ByteSource> ViewerSourceSession<S> {
             len,
             indexes,
             page_number,
-            PageRead::Text { annotations },
+            PageRead::Text {
+                annotations: options.include_annotation_text,
+            },
             Some(&text_fonts),
+            options.text_box == crate::viewer_text::TextBox::Visible,
         )?;
         Ok((
             SourcePdf::from_targeted_parts(parts, source, len),
@@ -298,7 +301,15 @@ impl<S: ByteSource> ViewerSourceSession<S> {
         purpose: PageRead<'_>,
     ) -> Result<(SourcePdf<SessionOwnedBytes<S>>, ObjectId)> {
         let (source, len, mut indexes) = self.into_active_parts();
-        let (parts, id) = read_page(&source, len, &mut indexes, page_number, purpose, None)?;
+        let (parts, id) = read_page(
+            &source,
+            len,
+            &mut indexes,
+            page_number,
+            purpose,
+            None,
+            false,
+        )?;
         Ok((SourcePdf::from_targeted_parts(parts, source, len), id))
     }
 }
@@ -310,6 +321,7 @@ fn read_page<B: ByteSource + ?Sized>(
     page_number: u32,
     purpose: PageRead<'_>,
     cached_text_fonts: Option<&crate::viewer_text::SharedTextFontCache>,
+    visible: bool,
 ) -> Result<(TargetedParts, ObjectId)> {
     let max_annotations = indexes.limits.max_annotations;
     let (parts, verified_page_id) = {
@@ -372,6 +384,19 @@ fn read_page<B: ByteSource + ?Sized>(
                     target.load_direct_keys(resolved_branch_id, PAGE_GEOMETRY_INHERITED_KEYS)?;
                 }
             }
+            if visible || matches!(purpose, PageRead::Paint) {
+                target.load_oc_properties()?;
+                if let Ok(groups) = target
+                    .document
+                    .catalog()
+                    .and_then(|catalog| catalog.get_deref(b"OCProperties", &target.document))
+                    .and_then(Object::as_dict)
+                    .and_then(|props| props.get(b"OCGs"))
+                    .cloned()
+                {
+                    target.load_value_shallow_refs(&groups)?;
+                }
+            }
             match purpose {
                 PageRead::Geometry => {}
                 PageRead::SourceDpi => {
@@ -387,22 +412,12 @@ fn read_page<B: ByteSource + ?Sized>(
                         resolved_page_id,
                         &ancestors,
                         annotations.then_some(max_annotations),
+                        visible,
                         cached_text_fonts,
                     )?;
                 }
                 PageRead::Paint => {
                     target.load_output_intents()?;
-                    target.load_oc_properties()?;
-                    if let Ok(groups) = target
-                        .document
-                        .catalog()
-                        .and_then(|catalog| catalog.get_deref(b"OCProperties", &target.document))
-                        .and_then(Object::as_dict)
-                        .and_then(|props| props.get(b"OCGs"))
-                        .cloned()
-                    {
-                        target.load_value_shallow_refs(&groups)?;
-                    }
                     target.load_page_for_scan_cleanup(verified_page_id)?;
                     target.load_viewer_page_fonts(resolved_page_id, &ancestors)?;
                 }
@@ -1520,6 +1535,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
         resolved_page_id: ObjectId,
         ancestors: &[ObjectId],
         annotation_limit: Option<usize>,
+        visible: bool,
         cached_text_fonts: Option<&crate::viewer_text::SharedTextFontCache>,
     ) -> Result<()> {
         if let Some(raw_contents) = self
@@ -1566,6 +1582,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                         &mut visited_fonts,
                         &mut visited_descriptors,
                         cached_text_fonts,
+                        visible,
                         0,
                     )?;
                     break;
@@ -1695,6 +1712,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                     visited_fonts,
                     visited_descriptors,
                     cached_text_fonts,
+                    false,
                     0,
                 )?;
             }
@@ -1711,6 +1729,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
         visited_fonts: &mut HashSet<ObjectId>,
         visited_descriptors: &mut HashSet<ObjectId>,
         cached_text_fonts: Option<&crate::viewer_text::SharedTextFontCache>,
+        visible: bool,
         depth: usize,
     ) -> Result<()> {
         if depth > MAX_VIEWER_RESOURCE_FORM_DEPTH {
@@ -1789,9 +1808,14 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                         if let Some(Object::Dictionary(prop_dict)) =
                             self.try_resolve_object(entry)?
                         {
-                            propagate_native_error(
-                                self.load_dict_keys_shallow(&prop_dict, &[b"MCID", b"ActualText"]),
-                            )?;
+                            propagate_native_error(self.load_dict_keys_shallow(
+                                &prop_dict,
+                                if visible {
+                                    &[b"MCID", b"ActualText", b"Type", b"P", b"OCGs"]
+                                } else {
+                                    &[b"MCID", b"ActualText"]
+                                },
+                            ))?;
                         }
                     }
                 }
@@ -1820,6 +1844,11 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                                 continue;
                             }
                         }
+                        if visible {
+                            if let Ok(oc) = stream.dict.get(b"OC") {
+                                self.load_oc_entry(oc.clone())?;
+                            }
+                        }
                         propagate_native_error(self.load_dict_keys_shallow(
                             &stream.dict,
                             &[b"BBox", b"Matrix", b"Length"],
@@ -1835,6 +1864,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                                 visited_fonts,
                                 visited_descriptors,
                                 cached_text_fonts,
+                                visible,
                                 depth + 1,
                             )?;
                         }
@@ -1865,7 +1895,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
             self.load_direct_keys(resolved_branch_id, PAGE_GEOMETRY_INHERITED_KEYS)?;
         }
 
-        self.load_viewer_page_text_objects(resolved_page_id, ancestors, None, None)
+        self.load_viewer_page_text_objects(resolved_page_id, ancestors, None, false, None)
     }
 
     fn load_contents_stream_skeletons(

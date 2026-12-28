@@ -99,6 +99,8 @@ pub enum TextBox {
     /// Intersected `CropBox ∩ MediaBox` (falling back to `MediaBox`).
     #[default]
     View,
+    /// View box with display layers and conservative graphics clipping.
+    Visible,
     /// Uncropped page `MediaBox`.
     Media,
 }
@@ -431,8 +433,10 @@ fn extract_page_content_inner<S: ByteSource>(
     };
 
     let box_rect = match options.text_box {
-        TextBox::View => crate::page_geometry::resolve_page_view(document, page_id)
-            .map_err(|_| Decline::MalformedPageStructure)?,
+        TextBox::View | TextBox::Visible => {
+            crate::page_geometry::resolve_page_view(document, page_id)
+                .map_err(|_| Decline::MalformedPageStructure)?
+        }
         TextBox::Media => {
             crate::page_geometry::resolve_inherited_box(document, page_id, b"MediaBox")
                 .map_err(|_| Decline::MalformedPageStructure)?

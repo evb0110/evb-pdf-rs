@@ -220,8 +220,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
                 options,
             } => {
                 self.prepare_backing(ReadPolicy::Display, password)?;
-                let (pdf, id, text_fonts) =
-                    self.page_for_text(page_number, options.include_annotation_text)?;
+                let (pdf, id, text_fonts) = self.page_for_text(page_number, &options)?;
                 let content =
                     read_page_text_with_cache(&pdf, id, &options, limits, Some(text_fonts))?;
                 const HEAD: &[u8] = br#"{"kind":"text","content":"#;

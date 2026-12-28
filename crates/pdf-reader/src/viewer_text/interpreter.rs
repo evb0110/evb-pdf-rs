@@ -6,7 +6,9 @@ use std::rc::Rc;
 
 use lopdf::{content::Operation, Dictionary, Document, Object, ObjectId, Stream};
 
-use super::annotations::{resolve_appearance_resources, AnnotationAppearance};
+use super::annotations::{
+    axial_aligned_bounding_box, resolve_appearance_resources, AnnotationAppearance,
+};
 use super::fonts::{FontCache, ResolvedFont, SharedTextFontCache};
 use super::intersector::LinkTextIntersector;
 use super::pdf_helpers::{
@@ -18,6 +20,7 @@ use super::{
     Decline, Limits, PdfMarkedContent, PdfTextContent, PdfTextContentEntry, PdfTextItem,
     PdfTextStyle, TextOptions,
 };
+use crate::pdf_source::viewer::layers::ResolvedLayers;
 use crate::pdf_source::{ByteSource, SourcePdf};
 
 const TRACKING_SPACE_FACTOR: f64 = 0.102;
@@ -31,8 +34,64 @@ const VERTICAL_SHIFT_RATIO: f64 = 0.25;
 /// The fonts one stream has named so far, a refused one with its reason.
 type ScopedFonts = HashMap<Vec<u8>, Result<Rc<ResolvedFont>, Decline>>;
 
+type Bounds = [f64; 4];
+
+#[derive(Default)]
+struct PathBounds {
+    bounds: Option<Bounds>,
+    pending: bool,
+    uncertain: bool,
+}
+
+impl PathBounds {
+    fn add(&mut self, op: &str, operands: &[Object], matrix: Matrix2D) -> Option<()> {
+        let expected = match op {
+            "m" | "l" => 2,
+            "c" => 6,
+            _ => 4,
+        };
+        if operands.len() != expected {
+            return None;
+        }
+        for pair in operands.chunks_exact(2) {
+            let x = object_to_finite_f64(&pair[0])?;
+            let y = object_to_finite_f64(&pair[1])?;
+            let rect = if op == "re" {
+                [
+                    x,
+                    y,
+                    x + object_to_finite_f64(&operands[2])?,
+                    y + object_to_finite_f64(&operands[3])?,
+                ]
+            } else {
+                [x, y, x, y]
+            };
+            // The control polygon encloses the curve, even after transformation.
+            let [l, b, r, t] = axial_aligned_bounding_box(rect, matrix).ok()?;
+            let p = self.bounds.get_or_insert([l, b, r, t]);
+            *p = [p[0].min(l), p[1].min(b), p[2].max(r), p[3].max(t)];
+            if op == "re" {
+                break;
+            }
+        }
+        Some(())
+    }
+
+    fn finish(&mut self, state: &mut TextState) {
+        let path = std::mem::take(self);
+        if path.pending && !path.uncertain {
+            if let Some([l, b, r, t]) = path.bounds {
+                let p = state.clip.get_or_insert([l, b, r, t]);
+                *p = [p[0].max(l), p[1].max(b), p[2].min(r), p[3].min(t)];
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct TextState {
+    clip: Option<Bounds>,
+    hidden_at: Option<usize>,
     ctm: Matrix2D,
     text_matrix: Matrix2D,
     text_line_matrix: Matrix2D,
@@ -51,6 +110,8 @@ impl TextState {
     fn new(ctm: Matrix2D) -> Self {
         Self {
             ctm,
+            clip: None,
+            hidden_at: None,
             text_matrix: Matrix2D::IDENTITY,
             text_line_matrix: Matrix2D::IDENTITY,
             char_spacing: 0.0,
@@ -63,6 +124,24 @@ impl TextState {
             font_key: None,
             font: None,
         }
+    }
+
+    fn clipped(&self, width: f64, vertical: bool) -> bool {
+        let Some([l, b, r, t]) = self.clip else {
+            return false;
+        };
+        let advance = width / self.font_size;
+        if !advance.is_finite() || advance == 0.0 {
+            return false;
+        }
+        let rect = if vertical {
+            [-1., 0., 1., advance]
+        } else {
+            [0., -1., advance, 1.]
+        };
+        self.current_text_transform()
+            .and_then(|m| axial_aligned_bounding_box(rect, m))
+            .is_ok_and(|[x, y, u, v]| u < l || x > r || v < b || y > t || l > r || b > t)
     }
 
     #[inline]
@@ -260,6 +339,7 @@ enum TextEnd {
 
 struct TextExtractor<'a, 'b, S: ByteSource> {
     pdf: &'a SourcePdf<S>,
+    layers: Option<ResolvedLayers>,
     options: &'a TextOptions,
     view_box: [f64; 4],
     lang: Option<String>,
@@ -300,6 +380,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         Self {
             pdf,
             options: context.options,
+            layers: None,
             view_box: context.view_box,
             lang: context.lang,
             page_id_prefix: context.page_id_prefix,
@@ -332,6 +413,13 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         resources: &LoadedResources,
         annotation_appearances: &[AnnotationAppearance<'_>],
     ) -> Result<PdfTextContent, Decline> {
+        if self.options.text_box == super::TextBox::Visible {
+            let doc = &self.pdf.document;
+            if let Ok(root) = doc.trailer.get(b"Root").and_then(Object::as_reference) {
+                self.layers = ResolvedLayers::from_document(doc, root, Default::default())
+                    .map_err(|_| Decline::UnsupportedMarkedContent)?;
+            }
+        }
         let initial_state = TextState::new(Matrix2D::IDENTITY);
         self.eval_stream(operations, resources, initial_state, None)?;
         for appearance in annotation_appearances {
@@ -537,6 +625,8 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
     ) -> Result<(), Decline> {
         let document = &self.pdf.document;
         let tolerant = self.options.keeps_readable_text();
+        let visible = self.options.text_box == super::TextBox::Visible;
+        let mut path = PathBounds::default();
         let mut stack: Vec<TextState> = Vec::new();
         let mut in_text = false;
         let mut compat_depth = 0usize;
@@ -571,7 +661,11 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                     }
                     "Q" => {
                         require_empty_operands(operands)?;
-                        state = stack.pop().ok_or(Decline::InvalidNesting)?;
+                        // Marked content and the current path are outside the graphics stack.
+                        state = TextState {
+                            hidden_at: state.hidden_at,
+                            ..stack.pop().ok_or(Decline::InvalidNesting)?
+                        };
                     }
                     "cm" => {
                         // Not allowed inside BT/ET, but viewers all apply it there.
@@ -864,6 +958,19 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                         }
                         let has_active_at =
                             has_active_actual_text(&parent_actual_text, &actual_text_stack);
+                        if tag == b"OC" && state.hidden_at.is_none() {
+                            if let Some(layers) = &self.layers {
+                                let oc = match props_arg {
+                                    Object::Name(name) => resources.properties.get(name),
+                                    _ => Some(props_arg),
+                                };
+                                if oc.is_some_and(|o| {
+                                    matches!(layers.is_oc_visible(document, o), Ok(false))
+                                }) {
+                                    state.hidden_at = Some(marked_content_level + 1);
+                                }
+                            }
+                        }
                         let needs_mcid = self.options.include_marked_content;
                         let needs_actual_text = self.options.apply_actual_text && !has_active_at;
                         let props_dict = if needs_mcid || needs_actual_text {
@@ -941,6 +1048,9 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                         {
                             self.flush_chunk(&mut chunk)?;
                         }
+                        if state.hidden_at == Some(marked_content_level) {
+                            state.hidden_at = None;
+                        }
                         marked_content_level -= 1;
                         if self.options.include_marked_content {
                             self.push_entry(PdfTextContentEntry::MarkedContent(
@@ -979,6 +1089,16 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                             .ok_or(Decline::UnsupportedXObject)?;
                         let (xobj_id, xobj_stream) = resolve_stream(document, raw_xobj)
                             .ok_or(Decline::UnsupportedXObject)?;
+                        if state.hidden_at.is_some()
+                            || self.layers.as_ref().is_some_and(|layers| {
+                                matches!(
+                                    layers.is_annotation_visible(document, &xobj_stream.dict),
+                                    Ok(false)
+                                )
+                            })
+                        {
+                            return Ok(());
+                        }
                         let subtype = xobj_stream
                             .dict
                             .get(b"Subtype")
@@ -1016,6 +1136,15 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                             return Err(Decline::InvalidNesting);
                         }
                         compat_depth -= 1;
+                    }
+                    "m" | "l" | "c" | "v" | "y" | "re" if visible => {
+                        if path.add(op, operands, state.ctm).is_none() {
+                            path.uncertain = true;
+                        }
+                    }
+                    "W" | "W*" if visible => path.pending = true,
+                    "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" if visible => {
+                        path.finish(&mut state)
                     }
                     // Known non-text PDF graphics/path/color/inline-image operators.
                     "w" | "J" | "j" | "M" | "d" | "ri" | "i" | "m" | "l" | "c" | "v" | "y"
@@ -1434,8 +1563,12 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 if font.word_spacing_applies(code) {
                     char_spacing += state.word_spacing;
                 }
-                if category.is_whitespace || omitted {
-                    if omitted {
+                let hidden = state.hidden_at.is_some() || state.clipped(scaled_dim, vertical);
+                if category.is_whitespace || omitted || hidden {
+                    if hidden {
+                        self.flush_chunk(chunk)?;
+                        reset_last_chars(two_last_chars, two_last_chars_pos);
+                    } else if omitted {
                         self.unmapped_glyphs += 1;
                         let (x, y) = if vertical {
                             (0.0, 0.5 * scaled_dim)

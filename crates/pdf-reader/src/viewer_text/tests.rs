@@ -7501,3 +7501,64 @@ fn a_known_number_of_omitted_glyphs_differs_from_an_unknown_one() {
         assert!(shown.get("hasUncountedText").is_none(), "{name}");
     }
 }
+
+fn visible_page_text(bytes: &[u8], metrics: bool) -> String {
+    let reply = op54_text(
+        bytes,
+        serde_json::json!({
+            "textBox": "visible", "includeMarkedContent": true, "omitUnmappedText": true,
+            "disableNormalization": true, "includeCharMetrics": metrics
+        }),
+    );
+    joined_text(&reply["content"]).split_whitespace().collect()
+}
+
+#[test]
+fn visible_page_layers_follow_display_in_nested_scopes_and_forms() {
+    let (bytes, page) = single_page_helv_pdf(b"/OC /Hidden BDC /Span BMC BT /F1 10 Tf 10 100 Td (secret) Tj ET EMC EMC /Field Do BT /F1 10 Tf 10 50 Td (public) Tj ET");
+    let mut doc = Document::load_mem(&bytes).unwrap();
+    let layer =
+        doc.add_object(dictionary! {"Type"=>"OCG", "Name"=>Object::string_literal("Draft")});
+    doc.catalog_mut().unwrap().set("OCProperties", dictionary! {
+        "OCGs"=>vec![Object::Reference(layer)], "D"=>dictionary! {"OFF"=>vec![Object::Reference(layer)]}
+    });
+    let form = doc.add_object(Stream::new(
+        dictionary! {"Type"=>"XObject","Subtype"=>"Form","OC"=>layer,
+        "BBox"=>vec![0.into(),0.into(),500.into(),500.into()]},
+        b"BT /F1 10 Tf 10 200 Td (form) Tj ET".to_vec(),
+    ));
+    let resources = doc
+        .get_dictionary_mut(page)
+        .unwrap()
+        .get_mut(b"Resources")
+        .unwrap()
+        .as_dict_mut()
+        .unwrap();
+    resources.set("Properties", dictionary! {"Hidden"=>layer});
+    resources.set("XObject", dictionary! {"Field"=>form});
+    let mut pdf = Vec::new();
+    doc.save_to(&mut pdf).unwrap();
+    for metrics in [false, true] {
+        assert_eq!(visible_page_text(&pdf, metrics), "public");
+    }
+    let all = joined_text(&op54_text(&pdf, serde_json::json!({"textBox":"media"}))["content"]);
+    assert!(all.contains("secret") && all.contains("form"));
+}
+
+#[test]
+fn visible_page_clips_intersect_then_restore_and_preserve_ocr() {
+    let (pdf, _) = single_page_helv_pdf(b"q 0 0 200 200 re W n q 0 0 100 100 re W* n BT /F1 10 Tf 20 150 Td (hidden) Tj ET Q BT /F1 10 Tf 3 Tr 20 150 Td (ocr) Tj ET Q BT /F1 10 Tf 20 300 Td (restored) Tj ET");
+    for metrics in [false, true] {
+        assert_eq!(visible_page_text(&pdf, metrics), "ocrrestored");
+    }
+    assert!(
+        joined_text(&op54_text(&pdf, serde_json::json!({"textBox":"media"}))["content"])
+            .contains("hidden")
+    );
+}
+
+#[test]
+fn visible_page_path_bounds_keep_uncertain_glyphs_and_follow_the_transform() {
+    let (pdf, _) = single_page_helv_pdf(b"q 1 0 0 1 100 0 cm 0 0 m 100 0 l 0 100 l h W n BT /F1 10 Tf 80 80 Td (X) Tj 0 25 Td (Y) Tj 0 50 Td (Z) Tj ET Q");
+    assert_eq!(visible_page_text(&pdf, false), "XY");
+}
