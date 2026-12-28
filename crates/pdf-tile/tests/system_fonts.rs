@@ -7,10 +7,10 @@
 //! by 100..300. It has U+30FC without a shape for vertical text, and no soft hyphen.
 
 use evb_pdf_tile::{
-    set_system_fonts, CjkCollection, SinglePageSlice, SystemFont, SystemFontMatch, SystemFontQuery,
-    TileBackground,
+    set_system_fonts, CjkCollection, SinglePageSlice, SystemFont, SystemFontQuery, TileBackground,
 };
 use std::sync::{Arc, Mutex, Once};
+use std::task::Poll;
 
 const SIDE: u32 = 200;
 
@@ -22,56 +22,17 @@ fn lend_boxes() {
         let data: &'static [u8] = include_bytes!("fixtures/boxes.ttf");
         let boxes = SystemFont::new(Arc::new(data), "TestBoxes", 400.0).unwrap();
         assert!(SystemFont::new(Arc::new(data), "Other", 400.0).is_none());
-        let delayed = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let arrivals = Arc::new(std::sync::atomic::AtomicU64::new(0));
         set_system_fonts(Arc::new(move |query| {
-            if query.name == b"PendingTest" {
-                use std::sync::atomic::Ordering::Relaxed;
-                if query.character == '本' {
-                    delayed.fetch_add(1, Relaxed);
-                } else if delayed.load(Relaxed) == 0 {
-                    ASKED.lock().unwrap().push(query.clone());
-                    return SystemFontMatch {
-                        glyph: None,
-                        provisional: Some((delayed.clone(), 0)),
-                    };
-                }
-            }
-            if query.name == b"TileTest"
-                && tile_clock().load(std::sync::atomic::Ordering::Acquire) == 0
-            {
-                let mut fallback = query.clone();
-                fallback.character = 'Б';
-                let mut glyph = boxes.resolve(&fallback).unwrap();
-                glyph.uncertain = true;
-                return SystemFontMatch {
-                    glyph: Some(glyph),
-                    provisional: Some((tile_clock(), 0)),
-                };
-            }
             ASKED.lock().unwrap().push(query.clone());
-            if query.name == b"ProvisionalTest" {
-                use std::sync::atomic::Ordering::Relaxed;
-                if query.character == '本' {
-                    arrivals.fetch_add(1, Relaxed);
-                } else if arrivals.load(Relaxed) == 0 {
-                    let mut fallback = query.clone();
-                    fallback.character = 'Б';
-                    let mut glyph = boxes.resolve(&fallback).unwrap();
-                    glyph.uncertain = true;
-                    return SystemFontMatch {
-                        glyph: Some(glyph),
-                        provisional: Some((arrivals.clone(), 0)),
-                    };
-                }
+            if query.name == b"PendingTest"
+                || (query.name == b"TileTest" && !READY.load(std::sync::atomic::Ordering::Acquire))
+            {
+                return Poll::Pending;
             }
-            SystemFontMatch {
-                glyph: boxes.resolve(query).map(|mut glyph| {
-                    glyph.uncertain = query.name == b"OtherRegion";
-                    glyph
-                }),
-                provisional: None,
-            }
+            Poll::Ready(boxes.resolve(query).map(|mut glyph| {
+                glyph.uncertain = query.name == b"OtherRegion";
+                glyph
+            }))
         }));
     });
 }
@@ -156,46 +117,24 @@ fn draw(pdf: Vec<u8>) -> Drawn {
 }
 
 #[test]
-fn a_provisional_form_refreshes_only_after_a_font_arrives() {
-    let font = collection_font("ProvisionalTest", "90ms-RKSJ-H", "");
-    // Two narrow fallbacks, then 本 signals arrival. The final two 日 use the wide face.
-    let drawn = draw(page(
-        &font,
-        &[],
-        "BT /F 30 Tf 10 60 Td <93FA93FA967B93FA93FA> Tj ET",
-    ));
-    assert_eq!(drawn.ink.unwrap()[2], 157);
-    let requests: String = asked("ProvisionalTest")
-        .iter()
-        .map(|q| q.character)
-        .collect();
-    assert_eq!(requests, "日本日");
-}
-
-#[test]
-fn a_temporary_miss_retries_only_when_a_font_arrives() {
+fn a_pending_page_asks_only_once_for_each_code() {
     let font = collection_font("PendingTest", "90ms-RKSJ-H", "");
     let content = format!(
         "BT /F 20 Tf 10 60 Td <{}> Tj 1 0 0 1 10 60 Tm <967B93FA> Tj ET",
         "93FA".repeat(20_000)
     );
-    let drawn = draw(page(&font, &[], &content));
-    assert_eq!(asked("PendingTest").len(), 3);
-    assert_eq!(drawn.ink.unwrap()[2], 48);
+    assert!(draw(page(&font, &[], &content)).lacks_text);
+    assert_eq!(asked("PendingTest").len(), 2);
 }
 
-fn tile_clock() -> Arc<std::sync::atomic::AtomicU64> {
-    static CLOCK: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>> =
-        std::sync::OnceLock::new();
-    CLOCK.get_or_init(Default::default).clone()
-}
+static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[test]
-fn adjacent_tiles_refresh_only_the_provisional_form() {
+fn adjacent_tiles_share_the_pending_page_until_reprepared() {
     lend_boxes();
     let font = collection_font("TileTest", "90ms-RKSJ-H", "");
-    let mut page =
-        SinglePageSlice::open(page(&font, &[], "BT /F 30 Tf 10 60 Td <93FA> Tj ET")).unwrap();
+    let pdf = page(&font, &[], "BT /F 30 Tf 10 60 Td <93FA> Tj ET");
+    let mut page = SinglePageSlice::open(pdf.clone()).unwrap();
     let tile = |page: &mut SinglePageSlice, x: i32| {
         page.render_view_tile(
             100,
@@ -214,12 +153,15 @@ fn adjacent_tiles_refresh_only_the_provisional_form() {
         .0
     };
     let first = tile(&mut page, 0);
-    assert_eq!(page.provisional_generation(), Some(0));
+    assert!(page.awaits_fonts());
     let other = tile(&mut page, 100);
-    assert_eq!(page.provisional_generation(), None);
-    tile_clock().store(1, std::sync::atomic::Ordering::Release);
+    assert!(page.awaits_fonts());
+    assert_eq!(asked("TileTest").len(), 1);
+    READY.store(true, std::sync::atomic::Ordering::Release);
+    let mut page = SinglePageSlice::open(pdf).unwrap();
     assert!(first != tile(&mut page, 0));
     assert!(other == tile(&mut page, 100));
+    assert!(!page.awaits_fonts());
 }
 
 #[test]

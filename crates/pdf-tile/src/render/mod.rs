@@ -272,15 +272,6 @@ impl<'a, 'r> Device<'a> for Renderer<'r> {
         props: DrawProps<'a>,
         draw_mode: &DrawMode,
     ) {
-        #[cfg(not(target_family = "wasm"))]
-        if !matches!(draw_mode, DrawMode::Invisible) {
-            glyph::note_provisional(
-                self.global,
-                glyph_run,
-                &props,
-                Rect::new(0., 0., self.ctx.width() as f64, self.ctx.height() as f64),
-            );
-        }
         Self::draw_glyph_run(self, glyph_run, props, draw_mode);
     }
 

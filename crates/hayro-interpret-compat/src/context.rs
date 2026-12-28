@@ -78,18 +78,12 @@ impl FontCodeTable {
         };
         // Hidden text, such as that of a scan, needs no shapes.
         #[cfg(not(target_family = "wasm"))]
-        if visible && let Some(system) = &self.system {
-            if info
-                .outline
-                .as_ref()
-                .is_some_and(|(glyph, _)| glyph.needs_refresh())
-            {
-                *info = Self::compute(font, code);
-            }
-            if !info.settled {
-                system.settle(font, code, info);
-                info.settled = true;
-            }
+        if visible
+            && !info.settled
+            && let Some(system) = &self.system
+        {
+            system.settle(font, code, info);
+            info.settled = true;
         }
         info
     }

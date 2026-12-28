@@ -102,6 +102,8 @@ pub enum InterpreterWarning {
     TextNotDrawn,
     /// A rendered shape depends on an installed font.
     SystemFontUsed,
+    /// The host has not yet finished listing installed fonts.
+    FontsPending,
     /// The normal appearance of an annotation could not be loaded.
     UnresolvedAnnotationAppearance,
 }

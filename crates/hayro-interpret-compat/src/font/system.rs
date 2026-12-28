@@ -22,6 +22,7 @@ use skrifa::{DrawMemory, PathSink, ScalerFont, Tag};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 const SERIF: u32 = 1 << 1;
 const FIXED_PITCH: u32 = 1 << 0;
@@ -34,16 +35,7 @@ const FREE_IN_WIN_ANSI: [u32; 6] = [0x7F, 0x81, 0x8D, 0x8F, 0x90, 0x9D];
 
 /// Finds an installed font for a character of a font that the PDF does not carry.
 /// It must not panic: it is called while the page's fonts are locked.
-pub type SystemFontFn = Arc<dyn Fn(&SystemFontQuery) -> SystemFontMatch + Send + Sync>;
-
-/// A shape or a miss, valid until the indicated font generation changes.
-#[derive(Default)]
-pub struct SystemFontMatch {
-    /// None if no available font has a usable outline.
-    pub glyph: Option<SystemGlyph>,
-    /// Only present while waiting for a directory or a better face.
-    pub provisional: Option<(Arc<AtomicU64>, u64)>,
-}
+pub type SystemFontFn = Arc<dyn Fn(&SystemFontQuery) -> Poll<Option<SystemGlyph>> + Send + Sync>;
 
 /// One of Adobe's East Asian character collections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -254,19 +246,6 @@ pub struct SystemGlyph {
     /// The outline from the search, for the first who draws it. The renderer keeps
     /// it from then on, once for all fonts of a page.
     found: Arc<Mutex<Option<BezPath>>>,
-}
-
-impl super::OutlineGlyph {
-    /// The font generation on which this provisional outline or gap depends.
-    pub fn provisional_generation(&self) -> Option<u64> {
-        self.provisional.as_ref().map(|(_, seen)| *seen)
-    }
-
-    pub(crate) fn needs_refresh(&self) -> bool {
-        self.provisional
-            .as_ref()
-            .is_some_and(|(clock, seen)| clock.load(Ordering::Acquire) != *seen)
-    }
 }
 
 impl SystemShape {
@@ -511,11 +490,15 @@ impl SystemText {
         }
         let result = text
             .filter(|text| !needs_shaping(text.character))
-            .map(|text| self.shape(text, !font.is_horizontal()))
-            .unwrap_or_default();
-        glyph.provisional = result.provisional;
-        if let Some(lent) = result.glyph {
-            (self.warning_sink)(if lent.uncertain && glyph.provisional.is_none() {
+            .map_or(Poll::Ready(None), |text| {
+                self.shape(text, !font.is_horizontal())
+            });
+        let Poll::Ready(shape) = result else {
+            (self.warning_sink)(InterpreterWarning::FontsPending);
+            return;
+        };
+        if let Some(lent) = shape {
+            (self.warning_sink)(if lent.uncertain {
                 InterpreterWarning::TextNotDrawn
             } else {
                 InterpreterWarning::SystemFontUsed
@@ -535,13 +518,11 @@ impl SystemText {
             if !self.composite || glyph.outline().is_empty() {
                 glyph.lend(SystemShape::NOTHING, key);
             }
-            if glyph.provisional.is_none() {
-                (self.warning_sink)(InterpreterWarning::TextNotDrawn);
-            }
+            (self.warning_sink)(InterpreterWarning::TextNotDrawn);
         }
     }
 
-    fn shape(&self, mut text: Text, vertical: bool) -> SystemFontMatch {
+    fn shape(&self, mut text: Text, vertical: bool) -> Poll<Option<SystemGlyph>> {
         // A soft hyphen that a PDF paints is a hyphen. Printer drivers name it so,
         // because fonts have one glyph for both.
         if text.character == '\u{AD}' {
@@ -802,7 +783,7 @@ mod tests {
         data.extend(b"trailer\n<</Root 1 0 R>>\n%%EOF\n");
         let pdf = Pdf::new(data).unwrap();
         let settings = InterpreterSettings {
-            system_fonts: Some(Arc::new(|_| SystemFontMatch::default())),
+            system_fonts: Some(Arc::new(|_| Poll::Ready(None))),
             ..InterpreterSettings::default()
         };
         let mut maps = rustc_hash::FxHashMap::default();

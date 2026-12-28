@@ -19,9 +19,7 @@ mod type3;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use system::SystemText;
 #[cfg(not(target_family = "wasm"))]
-pub use system::{
-    CjkCollection, SystemFont, SystemFontFn, SystemFontMatch, SystemFontQuery, SystemGlyph,
-};
+pub use system::{CjkCollection, SystemFont, SystemFontFn, SystemFontQuery, SystemGlyph};
 
 pub(crate) use hayro_font::{CharCode, Font, FontCache, FontGlyph, UNITS_PER_EM};
 pub use hayro_font::{
@@ -34,8 +32,6 @@ pub struct OutlineGlyph {
     glyph: hayro_font::OutlineGlyph,
     #[cfg(not(target_family = "wasm"))]
     lent: Option<system::SystemShape>,
-    #[cfg(not(target_family = "wasm"))]
-    provisional: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
 }
 
 impl OutlineGlyph {
@@ -44,8 +40,6 @@ impl OutlineGlyph {
             glyph,
             #[cfg(not(target_family = "wasm"))]
             lent: None,
-            #[cfg(not(target_family = "wasm"))]
-            provisional: None,
         }
     }
 

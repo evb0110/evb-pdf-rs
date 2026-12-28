@@ -24,8 +24,7 @@ pub use view::ViewRect;
 
 #[cfg(not(target_family = "wasm"))]
 pub use hayro_interpret::font::{
-    CjkCollection, FontData, SystemFont, SystemFontFn, SystemFontMatch, SystemFontQuery,
-    SystemGlyph,
+    CjkCollection, FontData, SystemFont, SystemFontFn, SystemFontQuery, SystemGlyph,
 };
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
@@ -116,8 +115,8 @@ static SYSTEM_FONTS: std::sync::OnceLock<SystemFontFn> = std::sync::OnceLock::ne
 
 /// Lend shapes to text whose font the PDF does not carry, on every page that
 /// this process draws from now on. The host sets this once, so that the screen,
-/// a print and an exported picture agree. It is asked once per font and code on a page,
-/// from any drawing thread. Temporary answers expire on font arrival.
+/// a print and an exported picture agree. It is asked once for each character
+/// of a font on a page, from any thread that draws.
 ///
 /// Without it such text has only the built-in Latin fonts, as in the browser.
 #[cfg(not(target_family = "wasm"))]
@@ -381,20 +380,15 @@ impl SinglePageSlice {
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn lacks_text(&self) -> bool {
-        self.text_status() == 2 || self.provisional_generation().is_some()
+        self.text_status() >= 2
     }
 
-    /// Earliest outstanding installed font used in the current tile.
+    /// Reprepare this page once the host has finished listing fonts. Even a
+    /// neighbouring tile can be reached by an outline we have not seen yet.
+    #[cfg(not(target_family = "wasm"))]
     #[must_use]
-    pub fn provisional_generation(&self) -> Option<u64> {
-        let seen = self.pdf.with_dependent(|_, cache| {
-            cache
-                .bands
-                .text_status
-                .pending
-                .load(std::sync::atomic::Ordering::Relaxed)
-        });
-        (seen != u64::MAX).then_some(seen)
+    pub fn awaits_fonts(&self) -> bool {
+        self.text_status() == 3
     }
 
     /// Whether a complete page depends on installed font data.
@@ -408,7 +402,7 @@ impl SinglePageSlice {
     fn text_status(&self) -> u8 {
         use std::sync::atomic::Ordering::Relaxed;
         self.pdf
-            .with_dependent(|_, cache| cache.bands.text_status.status.load(Relaxed))
+            .with_dependent(|_, cache| cache.bands.text_status.load(Relaxed))
     }
 
     fn render_tile_with_scratch(
