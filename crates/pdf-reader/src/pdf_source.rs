@@ -6352,4 +6352,314 @@ mod tests {
             ends.scanned_bytes()
         );
     }
+
+    #[test]
+    fn warmed_session_page_tree_cache_matches_fresh_session_on_unverified_objstm_ancestors() {
+        use super::viewer::PageRead;
+        use super::ReadPolicy;
+        // Build a PDF 1.5 with an /XRef stream where /Catalog (1) and /Pages (2)
+        // live in an /ObjStm (6) whose stream has wrong /Length and NO `endstream`
+        // (ends directly at `endobj`), while /Page (3), /Contents (4), /Image (5)
+        // are ordinary valid uncompressed objects.
+        let catalog = b"<< /Type /Catalog /Pages 2 0 R >>";
+        let pages = b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 20 20] >>";
+        let objstm_header = format!("1 0 2 {} ", catalog.len() + 1);
+        let first = objstm_header.len();
+        let mut objstm_body = objstm_header.into_bytes();
+        objstm_body.extend_from_slice(catalog);
+        objstm_body.push(b'\n');
+        objstm_body.extend_from_slice(pages);
+
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        let mut offsets = [0usize; 8];
+
+        offsets[3] = pdf.len();
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /I 5 0 R >> >> >>\nendobj\n",
+        );
+        offsets[4] = pdf.len();
+        pdf.extend_from_slice(b"4 0 obj\n<< /Length 5 >>\nstream\n/I Do\nendstream\nendobj\n");
+        offsets[5] = pdf.len();
+        pdf.extend_from_slice(
+            b"5 0 obj\n<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\nRGB\nendstream\nendobj\n",
+        );
+        offsets[6] = pdf.len();
+        pdf.extend_from_slice(
+            format!("6 0 obj\n<< /Type /ObjStm /N 2 /First {first} /Length 99999 >>\nstream\n")
+                .as_bytes(),
+        );
+        pdf.extend_from_slice(&objstm_body);
+        pdf.extend_from_slice(b"\nendobj\n");
+
+        offsets[7] = pdf.len();
+        // /XRef stream with /W [1 4 1], Size 8 (objs 0..=7).
+        let mut xref_data = Vec::new();
+        let push_entry = |buf: &mut Vec<u8>, ty: u8, f2: u32, f3: u8| {
+            buf.push(ty);
+            buf.extend_from_slice(&f2.to_be_bytes());
+            buf.push(f3);
+        };
+        push_entry(&mut xref_data, 0, 0, 255); // 0: free
+        push_entry(&mut xref_data, 2, 6, 0); // 1: /Catalog in ObjStm 6 slot 0
+        push_entry(&mut xref_data, 2, 6, 1); // 2: /Pages in ObjStm 6 slot 1
+        push_entry(&mut xref_data, 1, offsets[3] as u32, 0);
+        push_entry(&mut xref_data, 1, offsets[4] as u32, 0);
+        push_entry(&mut xref_data, 1, offsets[5] as u32, 0);
+        push_entry(&mut xref_data, 1, offsets[6] as u32, 0);
+        push_entry(&mut xref_data, 1, offsets[7] as u32, 0);
+        pdf.extend_from_slice(
+            format!(
+                "7 0 obj\n<< /Type /XRef /Size 8 /W [1 4 1] /Root 1 0 R /Length {} >>\nstream\n",
+                xref_data.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&xref_data);
+        pdf.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{}\n%%EOF\n", offsets[7]).as_bytes(),
+        );
+
+        let len = pdf.len() as u64;
+        let opts = super::viewer::appearances::ReaderSliceOptions::default();
+
+        // 1. Fresh sessions (baseline expectations).
+        let mut fresh_paint = ViewerSourceSession::request(pdf.as_slice(), len).unwrap();
+        assert!(
+            fresh_paint.page(1, PageRead::Paint).is_err(),
+            "fresh Paint must refuse unverified /ObjStm ancestor"
+        );
+        let mut fresh_img = ViewerSourceSession::request(pdf.as_slice(), len).unwrap();
+        assert!(
+            fresh_img.page(1, PageRead::Image(b"I")).is_err(),
+            "fresh Image must refuse unverified /ObjStm ancestor"
+        );
+        let mut fresh_idx = super::viewer::ViewerIndexes::new(pdf.as_slice(), len).unwrap();
+        let fresh_slice = super::viewer::slice::read_selected_page_slice(
+            pdf.as_slice(),
+            len,
+            &mut fresh_idx,
+            1,
+            1 << 20,
+            0,
+            &opts,
+        )
+        .unwrap();
+        assert!(
+            !fresh_slice.complete,
+            "fresh Display slice must report complete=false for unverified /ObjStm ancestor"
+        );
+
+        // 2. Warmed persistent session: Geometry and Text first, then Paint, Image, and Slice.
+        let mut warmed = ViewerSourceSession::persistent(pdf.as_slice(), len).unwrap();
+        assert!(
+            warmed.page(1, PageRead::Geometry).is_ok(),
+            "Display Geometry should recover unverified /ObjStm ancestor"
+        );
+        assert!(
+            warmed
+                .page(1, PageRead::Text { annotations: false })
+                .is_ok(),
+            "Display Text should recover unverified /ObjStm ancestor"
+        );
+        assert!(
+            warmed.page(1, PageRead::Paint).is_err(),
+            "warmed Paint must still refuse unverified /ObjStm ancestor (must match fresh)"
+        );
+        assert!(
+            warmed.page(1, PageRead::Image(b"I")).is_err(),
+            "warmed Image must still refuse unverified /ObjStm ancestor (must match fresh)"
+        );
+        warmed.prepare_backing(ReadPolicy::Display, None).unwrap();
+        let (wsrc, wlen, widx) = warmed.active_backing();
+        let warmed_slice =
+            super::viewer::slice::read_selected_page_slice(&wsrc, wlen, widx, 1, 1 << 20, 0, &opts)
+                .unwrap();
+        assert!(
+            !warmed_slice.complete,
+            "warmed Display slice must still report complete=false (must match fresh)"
+        );
+        let warmed_slice_second =
+            super::viewer::slice::read_selected_page_slice(&wsrc, wlen, widx, 1, 1 << 20, 0, &opts)
+                .unwrap();
+        assert!(
+            !warmed_slice_second.complete,
+            "second consecutive Display slice must still report complete=false"
+        );
+
+        // 3. Failed traversal touching a damaged intermediate /Pages node must not poison
+        //    a cache already warmed by a healthy sibling branch.
+        let p2_pages = b"<< /Type /Pages /Parent 2 0 R /Kids [9 0 R 10 0 R] /Count 2 >>";
+        let hdr2 = "8 0 ";
+        let mut stm2 = hdr2.as_bytes().to_vec();
+        stm2.extend_from_slice(p2_pages);
+        let mut nested = b"%PDF-1.5\n".to_vec();
+        let mut off2 = [0usize; 13];
+        off2[1] = nested.len();
+        nested.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        off2[2] = nested.len();
+        nested.extend_from_slice(
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 8 0 R] /Count 3 /MediaBox [0 0 20 20] >>\nendobj\n",
+        );
+        off2[3] = nested.len();
+        nested.extend_from_slice(
+            b"3 0 obj\n<< /Type /Pages /Parent 2 0 R /Kids [4 0 R] /Count 1 >>\nendobj\n",
+        );
+        off2[4] = nested.len();
+        nested.extend_from_slice(
+            b"4 0 obj\n<< /Type /Page /Parent 3 0 R /Contents 5 0 R >>\nendobj\n",
+        );
+        off2[5] = nested.len();
+        nested.extend_from_slice(b"5 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n");
+        // Page 2 (obj 9) is a broken cyclic node so traversing page 2 FAILS after loading obj 8!
+        off2[9] = nested.len();
+        nested.extend_from_slice(b"9 0 obj\n9 0 R\nendobj\n");
+        // Page 3 (obj 10) is a healthy page under damaged intermediate /Pages 8!
+        off2[10] = nested.len();
+        nested.extend_from_slice(
+            b"10 0 obj\n<< /Type /Page /Parent 8 0 R /Contents 5 0 R >>\nendobj\n",
+        );
+        // Damaged /ObjStm 11 holding /Pages 8 with NO `endstream`.
+        off2[11] = nested.len();
+        nested.extend_from_slice(
+            format!(
+                "11 0 obj\n<< /Type /ObjStm /N 1 /First {} /Length 99999 >>\nstream\n",
+                hdr2.len()
+            )
+            .as_bytes(),
+        );
+        nested.extend_from_slice(&stm2);
+        nested.extend_from_slice(b"\nendobj\n");
+        off2[12] = nested.len();
+        let mut x2 = Vec::new();
+        push_entry(&mut x2, 0, 0, 255);
+        push_entry(&mut x2, 1, off2[1] as u32, 0);
+        push_entry(&mut x2, 1, off2[2] as u32, 0);
+        push_entry(&mut x2, 1, off2[3] as u32, 0);
+        push_entry(&mut x2, 1, off2[4] as u32, 0);
+        push_entry(&mut x2, 1, off2[5] as u32, 0);
+        push_entry(&mut x2, 0, 0, 0);
+        push_entry(&mut x2, 0, 0, 0);
+        push_entry(&mut x2, 2, 11, 0); // 8: intermediate /Pages in damaged ObjStm 11
+        push_entry(&mut x2, 1, off2[9] as u32, 0);
+        push_entry(&mut x2, 1, off2[10] as u32, 0);
+        push_entry(&mut x2, 1, off2[11] as u32, 0);
+        push_entry(&mut x2, 1, off2[12] as u32, 0);
+        nested.extend_from_slice(
+            format!(
+                "12 0 obj\n<< /Type /XRef /Size 13 /W [1 4 1] /Root 1 0 R /Length {} >>\nstream\n",
+                x2.len()
+            )
+            .as_bytes(),
+        );
+        nested.extend_from_slice(&x2);
+        nested.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{}\n%%EOF\n", off2[12]).as_bytes(),
+        );
+        let nlen = nested.len() as u64;
+        let mut s2 = ViewerSourceSession::persistent(nested.as_slice(), nlen).unwrap();
+        // Warm cache on healthy page 1.
+        assert!(s2.page(1, PageRead::Geometry).is_ok());
+        // Failed traversal on page 2 touches damaged ObjStm 11 for intermediate /Pages 8.
+        assert!(s2.page(2, PageRead::Geometry).is_err());
+        // Subsequent Paint on page 3 (under obj 8) must still refuse, and Slice must say complete=false!
+        assert!(
+            s2.page(3, PageRead::Paint).is_err(),
+            "Paint on page 3 after failed page-2 traversal must refuse damaged intermediate /Pages"
+        );
+        s2.prepare_backing(ReadPolicy::Display, None).unwrap();
+        let (src2, len2, idx2) = s2.active_backing();
+        let p3_slice =
+            super::viewer::slice::read_selected_page_slice(&src2, len2, idx2, 3, 1 << 20, 0, &opts)
+                .unwrap();
+        assert!(
+            !p3_slice.complete,
+            "Display slice on page 3 after failed page-2 traversal must report complete=false"
+        );
+    }
+
+    #[test]
+    fn healthy_1000_page_file_keeps_page_tree_cache_ancestor_reads_constant() {
+        use super::viewer::PageRead;
+        struct CountingSource<'a> {
+            bytes: &'a [u8],
+            watch_start: u64,
+            watch_end: u64,
+            hits: std::cell::Cell<usize>,
+        }
+        impl ByteSource for CountingSource<'_> {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let end = offset.saturating_add(buf.len() as u64);
+                if offset < self.watch_end && end > self.watch_start {
+                    self.hits.set(self.hits.get() + 1);
+                }
+                self.bytes.read_at(offset, buf)
+            }
+            fn copy_range(
+                &self,
+                offset: u64,
+                len: u64,
+                output: &mut impl std::io::Write,
+            ) -> std::io::Result<()> {
+                let end = offset.saturating_add(len);
+                if offset < self.watch_end && end > self.watch_start {
+                    self.hits.set(self.hits.get() + 1);
+                }
+                self.bytes.copy_range(offset, len, output)
+            }
+        }
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize; 1004];
+        offsets[1] = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let mut kids = String::new();
+        for p in 0..1000u32 {
+            kids.push_str(&format!("{} 0 R ", 4 + p));
+        }
+        // Put pages 1..=1000 first, and /Pages 2 far away so its 64 KiB range-cache
+        // window does not overlap page objects, isolating ancestor reads cleanly.
+        offsets[3] = pdf.len();
+        pdf.extend_from_slice(b"3 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n");
+        for p in 0..1000u32 {
+            let id = (4 + p) as usize;
+            offsets[id] = pdf.len();
+            pdf.extend_from_slice(
+                format!("{id} 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 3 0 R >>\nendobj\n")
+                    .as_bytes(),
+            );
+        }
+        pdf.extend(std::iter::repeat_n(b' ', 128 * 1024));
+        let pages_start = pdf.len() as u64;
+        offsets[2] = pdf.len();
+        pdf.extend_from_slice(
+            format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count 1000 /MediaBox [0 0 612 792] >>\nendobj\n")
+                .as_bytes(),
+        );
+        let pages_end = pdf.len() as u64;
+        pdf.extend(std::iter::repeat_n(b' ', 128 * 1024));
+        let xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 1004\n0000000000 65535 f \n");
+        for &off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 1004 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        let len = pdf.len() as u64;
+        let source = CountingSource {
+            bytes: &pdf,
+            watch_start: pages_start,
+            watch_end: pages_end,
+            hits: std::cell::Cell::new(0),
+        };
+        let mut session = ViewerSourceSession::persistent(&source, len).unwrap();
+        for page in 1..=1000u32 {
+            assert!(session.page(page, PageRead::Geometry).is_ok());
+        }
+        let ancestor_reads = source.hits.get();
+        eprintln!("1000-page healthy ancestor range reads: {ancestor_reads}");
+        assert!(
+            ancestor_reads <= 2,
+            "1000-page healthy file re-read /Pages ancestor too many times: {ancestor_reads}"
+        );
+    }
 }
