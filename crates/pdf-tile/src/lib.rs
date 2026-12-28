@@ -24,7 +24,7 @@ pub use view::ViewRect;
 
 #[cfg(not(target_family = "wasm"))]
 pub use hayro_interpret::font::{
-    CjkCollection, FontData, SystemFont, SystemFontFn, SystemFontQuery,
+    CjkCollection, FontData, SystemFont, SystemFontFn, SystemFontQuery, SystemGlyph,
 };
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};

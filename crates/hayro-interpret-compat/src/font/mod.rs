@@ -19,7 +19,7 @@ mod type3;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use system::SystemText;
 #[cfg(not(target_family = "wasm"))]
-pub use system::{CjkCollection, SystemFont, SystemFontFn, SystemFontQuery};
+pub use system::{CjkCollection, SystemFont, SystemFontFn, SystemFontQuery, SystemGlyph};
 
 pub(crate) use hayro_font::{CharCode, Font, FontCache, FontGlyph, UNITS_PER_EM};
 pub use hayro_font::{

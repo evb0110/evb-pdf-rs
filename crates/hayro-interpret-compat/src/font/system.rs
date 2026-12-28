@@ -34,7 +34,7 @@ const FREE_IN_WIN_ANSI: [u32; 6] = [0x7F, 0x81, 0x8D, 0x8F, 0x90, 0x9D];
 
 /// Finds an installed font for a character of a font that the PDF does not carry.
 /// It must not panic: it is called while the page's fonts are locked.
-pub type SystemFontFn = Arc<dyn Fn(&SystemFontQuery) -> Option<SystemFont> + Send + Sync>;
+pub type SystemFontFn = Arc<dyn Fn(&SystemFontQuery) -> Option<SystemGlyph> + Send + Sync>;
 
 /// One of Adobe's East Asian character collections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -54,6 +54,10 @@ pub enum CjkCollection {
 pub struct SystemFontQuery {
     /// The character.
     pub character: char,
+    /// Only an explicit mapping for this variation sequence is acceptable.
+    pub selector: Option<char>,
+    /// Whether vertical punctuation is needed.
+    pub vertical: bool,
     /// The collection of a CID font, which tells one language's Han from another's.
     pub collection: Option<CjkCollection>,
     /// The font name as the PDF writes it, which may not be UTF-8. It is for a
@@ -104,25 +108,34 @@ impl SystemFont {
         Some(Self(Arc::new(Inner { id, font })))
     }
 
-    /// Whether the font has a glyph for a character.
-    pub fn has(&self, character: char) -> bool {
-        self.0.font.charmap().map_unicode(character).is_some()
-    }
-
-    /// The glyph for a character. `vertical` has the language of vertical text.
-    fn glyph(&self, text: Text, vertical: Option<Tag>) -> Option<skrifa::GlyphId> {
+    /// Resolve the requested form before the host commits to this face.
+    pub fn resolve(&self, query: &SystemFontQuery) -> Option<SystemGlyph> {
         let charmap = self.0.font.charmap();
-        let glyph = text
-            .selector
-            .and_then(|selector| charmap.map_unicode_variant(text.character, selector))
-            .or_else(|| charmap.map_unicode(text.character))?;
-        let Some(language) = vertical else {
-            return Some(glyph);
+        let mut glyph = match query.selector {
+            Some(selector) => charmap.map_unicode_variant(query.character, selector)?,
+            None => charmap.map_unicode(query.character)?,
         };
-        match self.vertical_glyph(glyph, language) {
-            Some(vertical) => Some(vertical),
-            None => (!turns_in_vertical_text(text.character)).then_some(glyph),
+        if query.vertical {
+            let language = match query.collection {
+                Some(CjkCollection::SimplifiedChinese) => b"ZHS ",
+                Some(CjkCollection::TraditionalChinese) => b"ZHT ",
+                Some(CjkCollection::Korean) => b"KOR ",
+                _ => b"JAN ",
+            };
+            match self.vertical_glyph(glyph, Tag::new(language)) {
+                Some(vertical) => glyph = vertical,
+                None if turns_in_vertical_text(query.character) => return None,
+                None => {}
+            }
         }
+        if glyph.to_u32() == 0 {
+            return None;
+        }
+        Some(SystemGlyph {
+            font: self.clone(),
+            glyph,
+            found: Arc::new(Mutex::new(Some(self.outline(glyph)?))),
+        })
     }
 
     fn vertical_glyph(&self, glyph: skrifa::GlyphId, language: Tag) -> Option<skrifa::GlyphId> {
@@ -213,10 +226,11 @@ fn postscript_name(font: &skrifa::Font) -> String {
 /// What is drawn in place of a glyph of the PDF font: a glyph of a system font,
 /// or nothing.
 #[derive(Clone)]
-pub(super) struct SystemShape(Option<LentGlyph>);
+pub(super) struct SystemShape(Option<SystemGlyph>);
 
+/// A glyph with a verified outline for the requested form.
 #[derive(Clone)]
-struct LentGlyph {
+pub struct SystemGlyph {
     font: SystemFont,
     glyph: skrifa::GlyphId,
     /// The outline from the search, for the first who draws it. The renderer keeps
@@ -319,6 +333,8 @@ impl SystemText {
             warning_sink: settings.warning_sink.clone(),
             query: SystemFontQuery {
                 character: ' ',
+                selector: None,
+                vertical: false,
                 collection: collection(&font),
                 serif: flags & SERIF != 0,
                 bold: flags & FORCE_BOLD != 0
@@ -385,7 +401,9 @@ impl SystemText {
         }
         // A collection identifies the region of shared characters. It does
         // not make an already readable Latin outline a candidate for replacement.
-        if self.composite && !self.pictures && text.is_some_and(|text| is_built_in(text.character))
+        if self.composite
+            && !self.pictures
+            && text.is_some_and(|text| text.selector.is_none() && is_built_in(text.character))
         {
             return;
         }
@@ -402,12 +420,11 @@ impl SystemText {
                 1.0
             };
         } else {
-            // An Identity code need not have a Unicode mapping. Leave its
-            // original outline and cache key alone if the host cannot help.
-            if self.composite && !glyph.outline().is_empty() {
-                return;
+            // A stand-in outline may still carry useful ink, but it cannot
+            // confirm the identity of an unresolved character.
+            if !self.composite || glyph.outline().is_empty() {
+                glyph.lend(SystemShape::NOTHING, key);
             }
-            glyph.lend(SystemShape::NOTHING, key);
             (self.warning_sink)(InterpreterWarning::TextNotDrawn);
         }
     }
@@ -418,24 +435,13 @@ impl SystemText {
         if text.character == '\u{AD}' {
             text.character = '-';
         }
-        let font = (self.fonts)(&SystemFontQuery {
+        let lent = (self.fonts)(&SystemFontQuery {
             character: text.character,
+            selector: text.selector,
+            vertical,
             ..self.query.clone()
         })?;
-        let language = match self.query.collection {
-            Some(CjkCollection::SimplifiedChinese) => b"ZHS ",
-            Some(CjkCollection::TraditionalChinese) => b"ZHT ",
-            Some(CjkCollection::Korean) => b"KOR ",
-            _ => b"JAN ",
-        };
-        let glyph = font.glyph(text, vertical.then(|| Tag::new(language)))?;
-        let outline = font.outline(glyph)?;
-        let advance = font.advance(glyph);
-        let lent = LentGlyph {
-            font,
-            glyph,
-            found: Arc::new(Mutex::new(Some(outline))),
-        };
+        let advance = lent.font.advance(lent.glyph);
         Some((SystemShape(Some(lent)), advance))
     }
 }
@@ -615,9 +621,11 @@ fn single_character(text: BfString) -> Option<Text> {
 }
 
 fn is_blank(c: char) -> bool {
-    c.is_whitespace()
-        || c.is_control()
-        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}' | '\u{3164}' | '\u{FEFF}')
+    // Only Unicode space separators prove that no ink belongs here.
+    matches!(
+        u32::from(c),
+        0x20 | 0xA0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000
+    )
 }
 
 /// Characters that a composite font finds in each built-in text font. It misses
@@ -633,7 +641,8 @@ fn is_built_in(c: char) -> bool {
 /// Scripts whose letters change with their neighbours, and private characters.
 /// One character does not tell which form of the letter the PDF font has.
 fn needs_shaping(c: char) -> bool {
-    matches!(u32::from(c),
+    c.is_control()
+        || matches!(u32::from(c),
         0x0600..=0x0DFF | 0x0E80..=0x109F | 0x1700..=0x18AF | 0x1900..=0x1CFF | 0xA800..=0xABFF
         | 0xE000..=0xF8FF | 0xF0000.. | 0xFFFD)
 }

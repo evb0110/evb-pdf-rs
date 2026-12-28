@@ -23,7 +23,7 @@ fn lend_boxes() {
         assert!(SystemFont::new(Arc::new(data), "Other", 400.0).is_none());
         set_system_fonts(Arc::new(move |query| {
             ASKED.lock().unwrap().push(query.clone());
-            boxes.has(query.character).then(|| boxes.clone())
+            boxes.resolve(query)
         }));
     });
 }
@@ -78,6 +78,7 @@ struct Drawn {
     /// The box around the dark pixels in points from the bottom left corner.
     ink: Option<[u32; 4]>,
     lacks_text: bool,
+    pixels: Vec<u8>,
 }
 
 fn draw(pdf: Vec<u8>) -> Drawn {
@@ -100,6 +101,7 @@ fn draw(pdf: Vec<u8>) -> Drawn {
     Drawn {
         ink,
         lacks_text: page.lacks_text(),
+        pixels,
     }
 }
 
@@ -329,6 +331,13 @@ fn a_glyph_number_is_never_taken_for_a_character() {
     };
     // Glyph 36 of the built-in font is a letter, but no Б.
     assert_eq!(show("0411", "0024").ink, Some([25, 60, 45, 95]));
+    let (font, _) = identity_font("NumberTest", "");
+    let original_pixels = draw(page(
+        &font.replace("/ToUnicode 5 0 R", ""),
+        &[],
+        "BT /F 50 Tf 20 60 Td <0024> Tj ET",
+    ))
+    .pixels;
     // Not a known character, one without a font, two characters, Arabic, private.
     for (to_unicode, code) in [
         ("0041", "0025"),
@@ -337,6 +346,9 @@ fn a_glyph_number_is_never_taken_for_a_character() {
         ("0628", "0024"),
         ("E001", "0024"),
         ("0000", "0024"),
+        ("0015", "0024"),
+        ("FFFD", "0024"),
+        ("0411FE00", "0024"),
     ] {
         let drawn = show(to_unicode, code);
         // With no usable replacement, preserve the exact ink bounds measured
@@ -346,14 +358,19 @@ fn a_glyph_number_is_never_taken_for_a_character() {
             _ => [22, 59, 68, 97],
         };
         assert_eq!(drawn.ink, Some(original), "{to_unicode}");
-        assert!(!drawn.lacks_text, "{to_unicode}");
+        assert!(drawn.lacks_text, "{to_unicode}");
+        if code == "0024" {
+            assert!(drawn.pixels == original_pixels, "{to_unicode}");
+        }
     }
     // The hyphen of a printer driver, which names it a soft hyphen.
     let hyphen = show("00AD", "0024");
     assert_eq!(hyphen.ink, Some([25, 75, 35, 80]));
     assert!(!hyphen.lacks_text);
-    let space = show("0020", "0024");
-    assert!(space.ink.is_none() && !space.lacks_text);
+    for value in ["0020", "00A0", "2003", "3000"] {
+        let space = show(value, "0024");
+        assert!(space.ink.is_none() && !space.lacks_text, "{value}");
+    }
 }
 
 #[test]
@@ -384,7 +401,7 @@ fn an_unmapped_identity_code_keeps_its_existing_outline() {
     let font = font.replace("/ToUnicode 5 0 R", "");
     let drawn = draw(page(&font, &[], "BT /F 50 Tf 20 60 Td <0024> Tj ET"));
     assert_eq!(drawn.ink, Some([22, 59, 68, 97]));
-    assert!(!drawn.lacks_text);
+    assert!(drawn.lacks_text);
     let absent = draw(page(&font, &[], "BT /F 50 Tf 20 60 Td <F000> Tj ET"));
     assert!(absent.ink.is_none() && absent.lacks_text);
     assert!(asked("UnmappedTest").is_empty());
