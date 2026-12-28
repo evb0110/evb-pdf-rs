@@ -409,6 +409,20 @@ impl Layout {
     }
 }
 
+pub(crate) struct TextStatus {
+    pub status: AtomicU8,
+    pub pending: std::sync::atomic::AtomicU64,
+}
+
+impl Default for TextStatus {
+    fn default() -> Self {
+        Self {
+            status: AtomicU8::new(0),
+            pending: std::sync::atomic::AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
 pub(crate) struct Bands {
     pub budget: ImageBudget,
     layouts: HashMap<ObjectIdentifier, Layout>,
@@ -428,7 +442,7 @@ pub(crate) struct Bands {
     /// Whether the current tile lacks a picture that no codec could read.
     lost_picture: Arc<AtomicBool>,
     /// Shared with the threads that draw strips of the same page.
-    pub text_status: Arc<AtomicU8>,
+    pub text_status: Arc<TextStatus>,
     inflater: RefCell<Inflater>,
 }
 
@@ -454,7 +468,7 @@ impl Bands {
     pub fn with_partial(
         partial: HashMap<ObjectIdentifier, bool>,
         job: bool,
-        text_status: Arc<AtomicU8>,
+        text_status: Arc<TextStatus>,
         stop: Stop,
     ) -> Self {
         Self {
@@ -520,10 +534,10 @@ impl Bands {
         Arc::new(move |warning| match warning {
             InterpreterWarning::ImageDecodeFailure => picture.store(true, Ordering::Relaxed),
             InterpreterWarning::TextNotDrawn => {
-                text.store(2, Ordering::Relaxed);
+                text.status.store(2, Ordering::Relaxed);
             }
             InterpreterWarning::SystemFontUsed => {
-                text.fetch_max(1, Ordering::Relaxed);
+                text.status.fetch_max(1, Ordering::Relaxed);
             }
             _ => {}
         })

@@ -24,7 +24,8 @@ pub use view::ViewRect;
 
 #[cfg(not(target_family = "wasm"))]
 pub use hayro_interpret::font::{
-    CjkCollection, FontData, SystemFont, SystemFontFn, SystemFontQuery, SystemGlyph,
+    CjkCollection, FontData, SystemFont, SystemFontFn, SystemFontMatch, SystemFontQuery,
+    SystemGlyph,
 };
 
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
@@ -380,7 +381,20 @@ impl SinglePageSlice {
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn lacks_text(&self) -> bool {
-        self.text_status() == 2
+        self.text_status() == 2 || self.provisional_generation().is_some()
+    }
+
+    /// Earliest outstanding installed font used in the current tile.
+    #[must_use]
+    pub fn provisional_generation(&self) -> Option<u64> {
+        let seen = self.pdf.with_dependent(|_, cache| {
+            cache
+                .bands
+                .text_status
+                .pending
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+        (seen != u64::MAX).then_some(seen)
     }
 
     /// Whether a complete page depends on installed font data.
@@ -394,7 +408,7 @@ impl SinglePageSlice {
     fn text_status(&self) -> u8 {
         use std::sync::atomic::Ordering::Relaxed;
         self.pdf
-            .with_dependent(|_, cache| cache.bands.text_status.load(Relaxed))
+            .with_dependent(|_, cache| cache.bands.text_status.status.load(Relaxed))
     }
 
     fn render_tile_with_scratch(

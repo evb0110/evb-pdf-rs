@@ -12,7 +12,7 @@ use hayro_interpret::hayro_syntax::object::ObjectIdentifier;
 use hayro_interpret::Stop;
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
 use std::thread;
@@ -144,6 +144,16 @@ impl SinglePageSlice {
         validate::validate_matrix(pdf_to_target)?;
         self.pdf
             .with_dependent(|_, cache| cache.bands.budget.check())?;
+        let reset = |page: &Self| {
+            page.pdf.with_dependent(|_, cache| {
+                cache
+                    .bands
+                    .text_status
+                    .pending
+                    .store(u64::MAX, Ordering::Relaxed)
+            })
+        };
+        reset(self);
         let kept = |page: &Self| {
             page.view
                 .as_ref()
@@ -167,6 +177,12 @@ impl SinglePageSlice {
             {
                 if alone {
                     return Ok(picture);
+                }
+                // A whole-view picture would freeze a temporary shape and mark
+                // its neighbours. Draw only this tile until the font arrives.
+                if self.provisional_generation().is_some() {
+                    reset(self);
+                    return self.render_tile(width, height, background, pdf_to_target);
                 }
                 let (pixels, partial) = picture.shown();
                 self.view = Some(ViewPicture {
@@ -334,7 +350,7 @@ impl SinglePageSlice {
         drawing: Option<Arc<crate::drawing::Drawing>>,
         partial: HashMap<ObjectIdentifier, bool>,
         job: bool,
-        text_status: Arc<AtomicU8>,
+        text_status: Arc<crate::bands::TextStatus>,
         stop: Stop,
     ) -> Self {
         Self {

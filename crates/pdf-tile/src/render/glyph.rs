@@ -109,6 +109,34 @@ fn fill_outline_at(
     (unhinted_outline_at(global, glyph, id), transform, false)
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn note_provisional(
+    global: &GlobalState,
+    run: &GlyphRun<'_, '_>,
+    props: &DrawProps<'_>,
+    target: Rect,
+) {
+    for glyph in run.glyphs() {
+        let Glyph::Outline(outline) = &**glyph else {
+            continue;
+        };
+        let Some(seen) = outline.provisional_generation() else {
+            continue;
+        };
+        if !rect_misses_target(
+            props.transform * glyph.transform(),
+            Rect::new(0., -250., 1000., 1000.),
+            target,
+        ) {
+            global
+                .bands
+                .text_status
+                .pending
+                .fetch_min(seen, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// EVB: returns `true` when every glyph in a filled outline run is empty or
 /// lies completely outside `target`, allowing `TileDevice` to skip materializing
 /// `vello_cpu` for off-tile headers, footers, and watermarks.

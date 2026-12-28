@@ -2059,6 +2059,8 @@ impl<'a> Device<'a> for TileDevice<'_> {
         if matches!(draw_mode, DrawMode::Invisible) || glyph_run.glyphs().is_empty() {
             return;
         }
+        #[cfg(not(target_family = "wasm"))]
+        super::glyph::note_provisional(self.global, glyph_run, &props, self.target_rect());
         if !matches!(self.state, DirectState::Vello)
             && matches!(draw_mode, DrawMode::Fill(_))
             && outline_fill_run_misses_target(self.global, glyph_run, &props, self.target_rect())

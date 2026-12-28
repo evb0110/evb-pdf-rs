@@ -87,7 +87,8 @@ impl FontCodeTable {
                 *info = Self::compute(font, code);
             }
             if !info.settled {
-                info.settled = system.settle(font, code, info);
+                system.settle(font, code, info);
+                info.settled = true;
             }
         }
         info
