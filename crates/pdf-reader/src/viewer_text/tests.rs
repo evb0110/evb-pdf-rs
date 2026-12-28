@@ -7612,3 +7612,42 @@ fn visible_page_broken_membership_keeps_marked_text_and_forms() {
     doc.save_to(&mut pdf).unwrap();
     assert_eq!(visible_page_text(&pdf, true), "markedformend");
 }
+
+#[test]
+fn visible_page_keeps_oblique_overhang_outside_advance() {
+    // Helvetica-Oblique f advances 278 units but its ink extends to 416.
+    let (bytes, _) = single_page_helv_pdf(b"30 52 1 6 re W n BT /F1 10 Tf 27 50 Td (f) Tj ET");
+    let mut doc = Document::load_mem(&bytes).unwrap();
+    for obj in doc.objects.values_mut() {
+        if let Ok(font) = obj.as_dict_mut() {
+            if font.has(b"BaseFont") {
+                font.set("BaseFont", "Helvetica-Oblique");
+            }
+        }
+    }
+    let mut pdf = Vec::new();
+    doc.save_to(&mut pdf).unwrap();
+    assert_eq!(visible_page_text(&pdf, true), "f");
+}
+
+#[test]
+fn visible_page_intersects_transformed_form_box_with_parent_clip() {
+    let (bytes, page) = single_page_helv_pdf(b"q 0 0 500 270 re W n /Field Do Q");
+    let mut doc = Document::load_mem(&bytes).unwrap();
+    let form = doc.add_object(Stream::new(
+        dictionary! {"Type"=>"XObject","Subtype"=>"Form",
+        "Matrix"=>vec![1.into(),0.into(),0.into(),1.into(),0.into(),200.into()],
+        "BBox"=>vec![0.into(),0.into(),100.into(),100.into()]},
+        b"BT /F1 10 Tf 10 40 Td (in) Tj 0 50 Td (parent) Tj 0 -150 Td (form) Tj ET".to_vec(),
+    ));
+    doc.get_dictionary_mut(page)
+        .unwrap()
+        .get_mut(b"Resources")
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("XObject", dictionary! {"Field"=>form});
+    let mut pdf = Vec::new();
+    doc.save_to(&mut pdf).unwrap();
+    assert_eq!(visible_page_text(&pdf, false), "in");
+}

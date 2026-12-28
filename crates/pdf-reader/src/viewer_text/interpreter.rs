@@ -80,9 +80,8 @@ impl PathBounds {
     fn finish(&mut self, state: &mut TextState) {
         let path = std::mem::take(self);
         if path.pending && !path.uncertain {
-            if let Some([l, b, r, t]) = path.bounds {
-                let p = state.clip.get_or_insert([l, b, r, t]);
-                *p = [p[0].max(l), p[1].max(b), p[2].min(r), p[3].min(t)];
+            if let Some(bounds) = path.bounds {
+                state.intersect_clip(bounds);
             }
         }
     }
@@ -126,16 +125,12 @@ impl TextState {
         }
     }
 
-    fn clipped(&self, [l, b, r, t]: Bounds, width: f64, vertical: bool) -> bool {
-        let advance = width / self.font_size;
-        if !advance.is_finite() || advance == 0.0 {
-            return false;
-        }
-        let rect = if vertical {
-            [-1., 0., 1., advance]
-        } else {
-            [0., -1., advance, 1.]
-        };
+    fn intersect_clip(&mut self, [l, b, r, t]: Bounds) {
+        let p = self.clip.get_or_insert([l, b, r, t]);
+        *p = [p[0].max(l), p[1].max(b), p[2].min(r), p[3].min(t)];
+    }
+
+    fn clipped(&self, [l, b, r, t]: Bounds, rect: Bounds) -> bool {
         self.current_text_transform()
             .and_then(|m| axial_aligned_bounding_box(rect, m))
             .is_ok_and(|[x, y, u, v]| u < l || x > r || v < b || y > t || l > r || b > t)
@@ -1306,6 +1301,17 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
 
         let mut child_state = parent_state.clone();
         child_state.ctm = form_matrix.concat_onto(parent_state.ctm)?;
+        if self.options.text_box == super::TextBox::Visible {
+            if let Some(bounds) = stream
+                .dict
+                .get(b"BBox")
+                .ok()
+                .and_then(|raw| super::fonts::parse_rect_array(document, raw).ok())
+                .and_then(|rect| axial_aligned_bounding_box(rect, child_state.ctm).ok())
+            {
+                child_state.intersect_clip(bounds);
+            }
+        }
         if owned_resources.is_some() {
             // Clear font_key when entering a Form with its own /Resources so
             // a `Tf` naming `/F1` resolves against the Form's font dictionary.
@@ -1550,7 +1556,7 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         // Both are constant across a text-showing operation. Ordinary runs
         // need no per-glyph transform for visibility.
         let hidden_layer = state.hidden_at.is_some();
-        let clip = state.clip;
+        let clip = state.clip.zip(font.ink_bounds);
         let res = font.for_each_decoded_glyph(
             raw_bytes,
             &mut glyphs_left,
@@ -1571,8 +1577,8 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                 if font.word_spacing_applies(code) {
                     char_spacing += state.word_spacing;
                 }
-                let hidden = hidden_layer
-                    || clip.is_some_and(|bounds| state.clipped(bounds, scaled_dim, vertical));
+                let hidden =
+                    hidden_layer || clip.is_some_and(|(bounds, ink)| state.clipped(bounds, ink));
                 if category.is_whitespace || omitted || hidden {
                     if hidden {
                         self.flush_chunk(chunk)?;
