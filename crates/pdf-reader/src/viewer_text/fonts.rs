@@ -577,6 +577,9 @@ enum FontUnicode {
     },
 }
 
+// A wrong descriptor can still miss ink extending over one em beyond the em square.
+const MIN_INK_BOUNDS: [f64; 4] = [-1., -1., 2., 2.];
+
 const STANDARD_FONT_MATRIX_SCALE: f64 = 0.001;
 
 struct Type3FontMetrics {
@@ -630,6 +633,7 @@ enum ResolvedFontMetrics {
 }
 
 pub(super) struct ResolvedFont {
+    pub(super) ink_bounds: Option<[f64; 4]>,
     pub(super) style_name: String,
     pub(super) base_name: String,
     pub(super) style: PdfTextStyle,
@@ -1288,6 +1292,11 @@ fn resolve_font_uncached<S: ByteSource>(
                 .map(|(_, d)| d);
             let style = infer_font_style(document, descriptor, base_font, vertical);
             Ok(Rc::new(ResolvedFont {
+                ink_bounds: if vertical {
+                    None
+                } else {
+                    ink_bounds(document, descriptor)
+                },
                 style_name,
                 base_name,
                 style,
@@ -1317,6 +1326,16 @@ fn resolve_font_uncached<S: ByteSource>(
             )?;
             let style = infer_font_style(document, descriptor, base_font, false);
             Ok(Rc::new(ResolvedFont {
+                ink_bounds: if subtype == b"Type1"
+                    && !font_dict.has(b"FontDescriptor")
+                    && super::metric_aliases::standard_name(base_font)
+                        .is_some_and(|name| name.as_bytes() == base_font)
+                {
+                    // Padded union of the standard 14 AFM boxes, in em units.
+                    Some(MIN_INK_BOUNDS)
+                } else {
+                    ink_bounds(document, descriptor)
+                },
                 style_name,
                 base_name,
                 style,
@@ -1492,6 +1511,7 @@ fn resolve_type3_font<S: ByteSource>(
     let style = infer_font_style(document, descriptor, font_name, false);
     let base_name = style_name.clone();
     Ok(Rc::new(ResolvedFont {
+        ink_bounds: None,
         style_name,
         base_name,
         style,
@@ -1510,7 +1530,19 @@ fn resolve_type3_font<S: ByteSource>(
     }))
 }
 
-fn parse_rect_array(document: &Document, object: &Object) -> Result<[f64; 4], Decline> {
+// Horizontal fonts use a 1000-unit PDF box. Leave room for rounding
+// and font substitution. Vertical origins and Type 3 matrices need separate bounds.
+fn ink_bounds(document: &Document, descriptor: Option<&Dictionary>) -> Option<[f64; 4]> {
+    let [l, b, r, t] = parse_rect_array(document, descriptor?.get(b"FontBBox").ok()?).ok()?;
+    (l < r && b < t).then_some([
+        (l / 1000. - 0.25).min(MIN_INK_BOUNDS[0]),
+        (b / 1000. - 0.25).min(MIN_INK_BOUNDS[1]),
+        (r / 1000. + 0.25).max(MIN_INK_BOUNDS[2]),
+        (t / 1000. + 0.25).max(MIN_INK_BOUNDS[3]),
+    ])
+}
+
+pub(super) fn parse_rect_array(document: &Document, object: &Object) -> Result<[f64; 4], Decline> {
     let items = resolve_array(document, object).ok_or(Decline::UnsupportedFontMetrics)?;
     if items.len() != 4 {
         return Err(Decline::UnsupportedFontMetrics);
