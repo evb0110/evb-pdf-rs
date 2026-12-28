@@ -116,8 +116,8 @@ static SYSTEM_FONTS: std::sync::OnceLock<SystemFontFn> = std::sync::OnceLock::ne
 
 /// Lend shapes to text whose font the PDF does not carry, on every page that
 /// this process draws from now on. The host sets this once, so that the screen,
-/// a print and an exported picture agree. It is asked once for each character
-/// of a font on a page, from any thread that draws.
+/// a print and an exported picture agree. It is asked once per font and code on a page,
+/// from any drawing thread. Temporary answers expire on font arrival.
 ///
 /// Without it such text has only the built-in Latin fonts, as in the browser.
 #[cfg(not(target_family = "wasm"))]

@@ -123,11 +123,14 @@ pub(super) fn note_provisional(
         let Some(seen) = outline.provisional_generation() else {
             continue;
         };
-        if !rect_misses_target(
-            props.transform * glyph.transform(),
-            Rect::new(0., -250., 1000., 1000.),
-            target,
-        ) {
+        // EVB: include both the gap a preferred glyph could fill and the
+        // current substitute's overhang, which must disappear on renewal.
+        let id = glyph
+            .outline_glyph_key()
+            .unwrap_or_else(|| outline.identifier().glyph_key());
+        let bounds = unhinted_outline_at(global, outline, id).cbox;
+        let cell = Rect::new(0., -250., 1000., 1000.).union(bounds);
+        if !rect_misses_target(props.transform * glyph.transform(), cell, target) {
             global
                 .bands
                 .text_status
