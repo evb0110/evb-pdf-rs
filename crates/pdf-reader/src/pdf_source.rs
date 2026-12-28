@@ -70,6 +70,11 @@ pub trait ByteSource {
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()>;
     fn copy_range(&self, offset: u64, len: u64, output: &mut impl Write) -> io::Result<()>;
 
+    /// Optional sibling read-ahead in traversal order (absolute offset, length).
+    /// At most 16 probes of 4 KiB each. Ignore on cancellation or failure.
+    /// The reader still requests each object normally and reports errors there.
+    fn hint_ranges(&self, _ranges: impl Iterator<Item = (u64, usize)>) {}
+
     /// Returns already-cached contiguous bytes starting at `offset` (up to
     /// `max_len`) without performing any host read, or `None` if uncached.
     fn cached_prefix(&self, _offset: u64, _max_len: usize) -> Option<Vec<u8>> {
@@ -84,6 +89,10 @@ impl<T: ByteSource + ?Sized> ByteSource for &T {
 
     fn copy_range(&self, offset: u64, len: u64, output: &mut impl Write) -> io::Result<()> {
         (**self).copy_range(offset, len, output)
+    }
+
+    fn hint_ranges(&self, ranges: impl Iterator<Item = (u64, usize)>) {
+        (**self).hint_ranges(ranges);
     }
 
     fn cached_prefix(&self, offset: u64, max_len: usize) -> Option<Vec<u8>> {
@@ -1797,6 +1806,40 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
         Ok(())
     }
 
+    fn hint_kids(&self, kids: &[ObjectId]) {
+        let reader = self.loader.reader;
+        let mut seen = Vec::new();
+        reader
+            .bytes
+            .hint_ranges(kids.iter().rev().filter_map(|&id| {
+                if self.document.objects.contains_key(&id) {
+                    return None;
+                }
+                let offset = match self.index.entry(id.0)? {
+                    XrefEntry::Offset { offset, generation } if generation == id.1 => offset,
+                    XrefEntry::InStream { container, .. } if id.1 == 0 => {
+                        match self.index.entry(container)? {
+                            XrefEntry::Offset {
+                                offset,
+                                generation: 0,
+                            } if !self.loader.containers.contains_key(&offset) => offset,
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                };
+                let start = reader.base.checked_add(offset)?;
+                if start >= reader.len || seen.contains(&start) {
+                    return None;
+                }
+                seen.push(start);
+                Some((
+                    start,
+                    (reader.len - start).min(FIRST_WINDOW_BYTES as u64) as usize,
+                ))
+            }));
+    }
+
     /// Loads catalog + every `/Pages` and `/Page` node in the page tree, and
     /// optionally their inherited geometry keys. Never follows `/Contents`,
     /// `/Resources`, `/Annots`, `/StructTreeRoot`, or `/Outlines`.
@@ -1811,7 +1854,21 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
             collect_object_references(root, &mut pending);
         }
         let mut visited = HashSet::new();
-        while let Some(id) = pending.pop() {
+        // Stack intervals isolate siblings from geometry references and nested
+        // subtrees. Offer the next batch only when DFS actually reaches it.
+        let mut siblings = Vec::<(usize, usize)>::new();
+        while let Some(&id) = pending.last() {
+            if let Some(&(first, end)) = siblings.last() {
+                if pending.len() == end {
+                    siblings.pop();
+                    let start = first.max(end.saturating_sub(16));
+                    self.hint_kids(&pending[start..end]);
+                    if start > first {
+                        siblings.push((first, start));
+                    }
+                }
+            }
+            pending.pop();
             if !visited.insert(id) {
                 continue;
             }
@@ -1821,7 +1878,11 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                     Object::Dictionary(node) => {
                         for &key in keys {
                             if let Ok(value) = node.get(key) {
+                                let first = pending.len();
                                 collect_object_references(value, &mut pending);
+                                if key == b"Kids" && pending.len() > first {
+                                    siblings.push((first, pending.len()));
+                                }
                             }
                         }
                     }
@@ -5191,6 +5252,56 @@ mod tests {
             error.downcast_ref::<NativeError>().unwrap().code,
             NativeErrorCode::CorruptXref
         );
+    }
+
+    #[test]
+    fn sibling_hints_are_bounded_and_share_compressed_containers() {
+        struct Hints(Vec<u8>, std::cell::RefCell<Vec<Vec<(u64, usize)>>>);
+        impl ByteSource for Hints {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                self.0.as_slice().read_at(offset, buf)
+            }
+            fn copy_range(&self, offset: u64, len: u64, out: &mut impl Write) -> io::Result<()> {
+                self.0.as_slice().copy_range(offset, len, out)
+            }
+            fn hint_ranges(&self, ranges: impl Iterator<Item = (u64, usize)>) {
+                self.1.borrow_mut().push(ranges.collect());
+            }
+        }
+        let source = Hints(object_stream_pdf(17, 2, &[], |_| None), Default::default());
+        let len = source.0.len() as u64;
+        let borrowed = &source;
+        let reader = Reader::new(&borrowed, len).unwrap();
+        let index = reader.index().unwrap();
+        let mut target = super::TargetedLoader::new(&reader, &index);
+        target.ensure_object((2, 0)).unwrap();
+        // Two rounds of children sharing the same 17 object streams.
+        let kids = (0..2)
+            .flat_map(|member| {
+                (0..17).map(move |stream| Object::Reference((member_number(stream, member), 0)))
+            })
+            .collect();
+        target
+            .document
+            .get_object_mut((2, 0))
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Kids", Object::Array(kids));
+        target.load_page_tree_all(true).unwrap();
+        let batches = source.1.borrow();
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [16, 1, 0]);
+        for &(start, size) in batches.iter().flatten() {
+            assert!(size <= 4096 && start + size as u64 <= len);
+        }
+        for stream in 0..17 {
+            for member in 0..2 {
+                assert!(target
+                    .document
+                    .objects
+                    .contains_key(&(member_number(stream, member), 0)));
+            }
+        }
     }
 
     #[test]
