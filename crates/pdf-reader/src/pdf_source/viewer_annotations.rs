@@ -6,8 +6,8 @@
 
 use super::{collect_widget_chain, inherited_value, ViewerIndexes};
 use crate::pdf_source::{
-    check_page_count_ceiling, index_has_object, written_real, ByteSource, ObjectHeaders,
-    RangeCacheSource, SourcePdf, TargetedLoader, TargetedParts,
+    check_page_count_ceiling, index_has_object, written_real, ByteSource, RangeCacheSource,
+    ReadPolicy, SourcePdf, TargetedLoader, TargetedParts,
 };
 use crate::pdf_writer::BoundedPdfWriter;
 use crate::types::format_pdf_object_ref;
@@ -389,7 +389,7 @@ pub fn read_annotations<S: ByteSource + ?Sized>(
     let Some(intent) = AnnotationIntent::parse(intent) else {
         return Ok(unsupported());
     };
-    indexes.ensure(source, len, ObjectHeaders::Viewer)?;
+    indexes.ensure(source, len, ReadPolicy::Display)?;
     let source = RangeCacheSource::new(source);
     let max_bytes = indexes.limits.max_output_json_bytes;
     let mut batch = |start_index| {
@@ -452,7 +452,7 @@ fn read_annotations_inner<S: ByteSource + ?Sized>(
     let resolved_page_id;
     let mut link_targets = Vec::new();
     let link_text_parts: Option<TargetedParts> = {
-        let (reader, index, _) = indexes.reader(source, len, ObjectHeaders::Viewer)?;
+        let (reader, index, _) = indexes.reader(source, len, ReadPolicy::Display)?;
         let mut target = TargetedLoader::new(&reader, index);
         let (sparse_page_id, ancestors) = target.load_viewer_page_branch(page_number)?;
 

@@ -1064,6 +1064,7 @@ struct AdmissionDictionary {
     size: Option<u64>,
     xref_stm: Option<u64>,
     index_total: Option<u64>,
+    seen_keys: u16,
     length: Option<u64>,
     /// Present when `length` is the object number of an indirect `/Length`.
     length_generation: Option<u64>,
@@ -1074,14 +1075,16 @@ struct AdmissionDictionary {
 }
 
 impl AdmissionDictionary {
-    /// Reads the value that follows key `name`. A `/Length` met again forgets
-    /// the one before: the last counts, as the indexed reader reads it.
+    /// Reads the value that follows key `name`. The first occurrence of every
+    /// admission key counts (after PDF name `#XX` decoding), matching the
+    /// indexed reader.
     fn expect_value_of(&mut self, name: &[u8]) {
-        self.pending_key = admission_key(name);
-        if matches!(self.pending_key, Some(AdmissionKey::Length)) {
-            self.length = None;
-            self.length_generation = None;
-        }
+        self.pending_key = admission_key(name).filter(|&key| {
+            let bit = 1_u16 << (key as u8);
+            let first = self.seen_keys & bit == 0;
+            self.seen_keys |= bit;
+            first
+        });
     }
 }
 
@@ -1268,26 +1271,36 @@ impl<'a> AdmissionLexer<'a> {
     }
 
     /// Steps over a body of `declared_length` bytes from `data`, where its
-    /// stream's data starts, to the `endstream` after it.
+    /// stream's data starts, to a token-delimited `endstream` after it.
     fn skip_stream_body(&mut self, data: usize, declared_length: usize) -> bool {
         self.cursor = data;
         let Some(stream_end) = self.cursor.checked_add(declared_length) else {
             self.cursor = self.bytes.len();
             return false;
         };
-        if stream_end > self.bytes.len() {
+        let Some(after) = self.bytes.get(stream_end..) else {
             self.cursor = self.bytes.len();
             return false;
-        }
-        self.cursor = stream_end;
-        self.skip_whitespace_and_comments();
-        let marker_end = self.cursor.saturating_add(b"endstream".len());
-        if self.bytes.get(self.cursor..marker_end) != Some(b"endstream") {
+        };
+        let Some(end) = stream_end_at(after) else {
             return false;
-        }
-        self.cursor = marker_end;
+        };
+        self.cursor = stream_end + end;
         true
     }
+}
+
+/// If `bytes` begins with optional whitespace and a token-delimited
+/// `endstream`, returns the offset immediately after `endstream`.
+fn stream_end_at(bytes: &[u8]) -> Option<usize> {
+    let i = bytes
+        .iter()
+        .take_while(|byte| is_pdf_whitespace(**byte))
+        .count();
+    let rest = bytes[i..].strip_prefix(b"endstream")?;
+    rest.first()
+        .is_none_or(|&byte| is_pdf_whitespace(byte) || is_pdf_delimiter(byte))
+        .then_some(i + b"endstream".len())
 }
 
 /// Where a stream's data starts when its `stream` keyword ends at `at`:
@@ -1502,10 +1515,7 @@ fn preflight_pdf_structure(bytes: &[u8], policy: PdfLoadPolicy) -> Result<()> {
             AdmissionToken::DictionaryStart => {
                 pending_stream = None;
                 let is_decode_parms = dictionaries.last_mut().is_some_and(|parent| {
-                    parent
-                        .pending_key
-                        .take_if(|key| *key == AdmissionKey::DecodeParms)
-                        .is_some()
+                    parent.pending_key.take() == Some(AdmissionKey::DecodeParms)
                         || parent.decode_parms_array_depth == Some(array_depth)
                 });
                 dictionaries.push(AdmissionDictionary {
@@ -2838,21 +2848,26 @@ mod tests {
     #[test]
     fn preflight_measures_an_indirect_length_without_an_index() {
         // A repair reads a file without startxref; the scan still admits
-        // every object after the body.
-        for end in ["\nendstream\nendobj", "\nendobj"] {
-            let mut bytes = b"%PDF-1.7\n1 0 obj << /Length 2 0 R >>\nstream\n<<ab".to_vec();
-            bytes.extend_from_slice(end.as_bytes());
-            bytes.extend_from_slice(b"\n2 0 obj 2 endobj\n");
-            preflight_pdf_structure(&bytes, policy(bytes.len() + 99, 1_024, 3, 2)).unwrap();
-            bytes.extend_from_slice(b"3 0 obj << /Type /ObjStm /N 999 >> endobj\n");
-            assert_too_large(
-                preflight_pdf_structure(&bytes, policy(bytes.len(), 1_024, 3, 2)).unwrap_err(),
-            );
-        }
+        // every object after a body with a real `endstream`, and refuses a
+        // body missing `endstream` so repair cannot swallow following objects.
+        let mut bytes =
+            b"%PDF-1.7\n1 0 obj << /Length 2 0 R >>\nstream\n<<ab\nendstream\nendobj\n2 0 obj 2 endobj\n"
+                .to_vec();
+        preflight_pdf_structure(&bytes, policy(bytes.len() + 99, 1_024, 3, 2)).unwrap();
+        bytes.extend_from_slice(b"3 0 obj << /Type /ObjStm /N 999 >> endobj\n");
+        assert_too_large(
+            preflight_pdf_structure(&bytes, policy(bytes.len(), 1_024, 3, 2)).unwrap_err(),
+        );
+
+        let missing =
+            b"%PDF-1.7\n1 0 obj << /Length 2 0 R >>\nstream\n<<ab\nendobj\n2 0 obj 2 endobj\n";
+        assert_corrupt_xref(
+            preflight_pdf_structure(missing, policy(missing.len(), 1_024, 3, 2)).unwrap_err(),
+        );
     }
 
     #[test]
-    fn preflight_admits_a_stream_without_its_end_word() {
+    fn preflight_and_write_open_refuse_streams_without_endstream_while_keeping_unique_endstream() {
         let pdf = |end: &str, length: &str| {
             let mut bytes = b"%PDF-1.7\n".to_vec();
             let mut objects = page_objects();
@@ -2866,31 +2881,105 @@ mod tests {
         };
         for (end, length) in [("", "13"), ("", "99999"), ("endstrem", "13"), ("", "5 0 R")] {
             let bytes = pdf(end, length);
-            preflight_pdf_structure(&bytes, policy(bytes.len(), 1_024, 10, 2)).unwrap();
-            let source =
-                crate::pdf_source::SourcePdf::open(&bytes[..], bytes.len() as u64).unwrap();
-            let len = source.stream_range((4, 0)).unwrap().2;
-            assert!((13..=22).contains(&len), "{end:?} {length}: {len}");
-        }
-        // An attached part of a PDF holds such words. The only `endstream` wins.
-        let bytes = pdf("endobj\nx\nendobj\nendstream", "99999");
-        let source = crate::pdf_source::SourcePdf::open(&bytes[..], bytes.len() as u64).unwrap();
-        assert_eq!(source.stream_range((4, 0)).unwrap().2, 29);
-        // What a repair could still find in such a body is not stepped over.
-        for space in [" ", "\n", "\r\n", "\t", "\0", "\x0c", " % a comment\n"] {
-            let bytes = pdf(&format!("8 0{space}obj << /Type /ObjStm /N 999 >>"), "13");
-            assert_too_large(
+            assert_corrupt_xref(
                 preflight_pdf_structure(&bytes, policy(bytes.len(), 1_024, 10, 2)).unwrap_err(),
             );
+            assert!(
+                crate::pdf_source::SourcePdf::open(&bytes[..], bytes.len() as u64).is_err(),
+                "Write policy must refuse missing endstream for ({end:?}, {length})"
+            );
         }
+        // Unindexed stream missing endstream with `endobject` + real `endobj` before next object must be refused.
+        let unindexed_swallow = b"%PDF-1.4\n1 0 obj\n<< /Length 49 >>\nstream\n(line1\nendobject line2) Tj\n0 0 m 9 9 l S\nendstrem\nendobj\n2 0 obj\n<< /Length 4 >>\nstream\nAAAA\nendstream\nendobj\n";
+        assert_corrupt_xref(
+            preflight_pdf_structure(
+                unindexed_swallow,
+                policy(unindexed_swallow.len(), 1_024, 10, 2),
+            )
+            .unwrap_err(),
+        );
+        // An attached part of a PDF holds `endobj` words inside the body, but the only `endstream` wins.
+        let bytes = pdf("endobj\nx\nendobj\nendstream", "99999");
+        preflight_pdf_structure(&bytes, policy(bytes.len(), 1_024, 10, 2)).unwrap();
+        let source = crate::pdf_source::SourcePdf::open(&bytes[..], bytes.len() as u64).unwrap();
+        assert_eq!(source.stream_range((4, 0)).unwrap().2, 29);
     }
 
     #[test]
-    fn preflight_takes_the_last_of_duplicate_lengths() {
-        // As the indexed reader reads the dictionary: 4, not the 999999 before.
+    fn preflight_takes_the_first_of_duplicate_lengths() {
+        // As the indexed reader reads the dictionary: 4, not the 999999 after.
         let bytes =
-            b"%PDF-1.7\n1 0 obj << /Length 999999 /Length 4 >>\nstream\nAAAA\nendstream\nendobj\n";
+            b"%PDF-1.7\n1 0 obj << /Length 4 /Length 999999 >>\nstream\nAAAA\nendstream\nendobj\n";
         preflight_pdf_structure(bytes, policy(bytes.len(), 1_024, 10, 2)).unwrap();
+    }
+
+    #[test]
+    fn preflight_uses_first_occurrence_for_all_admission_keys_and_escaped_names() {
+        let p = |len: usize| policy(len, 1_024, 10, 2);
+        // Valid first /Count with huge hex-escaped duplicate /Coun#74 must be admitted.
+        let dup_count = b"%PDF-1.7\n1 0 obj << /Type /Pages /Count 1 /Coun#74 9999999 >> endobj\n";
+        preflight_pdf_structure(dup_count, p(dup_count.len()))
+            .expect("first /Count 1 must win over duplicate /Coun#74");
+
+        // Huge first /Count with small second /Count must be refused.
+        let huge_first_count =
+            b"%PDF-1.7\n1 0 obj << /Type /Pages /Count 9999999 /Count 1 >> endobj\n";
+        assert!(
+            preflight_pdf_structure(huge_first_count, p(huge_first_count.len())).is_err(),
+            "huge first /Count must not be overwritten by second /Count"
+        );
+
+        // Valid first /Type /Pages with duplicate /Typ#65 /ObjStm and huge /N must be admitted.
+        let dup_type =
+            b"%PDF-1.7\n1 0 obj << /Type /Pages /Count 1 /Typ#65 /ObjStm /N 9999999 >> endobj\n";
+        preflight_pdf_structure(dup_type, p(dup_type.len()))
+            .expect("first /Type /Pages must win over duplicate /Typ#65 /ObjStm");
+
+        // Valid first /N with huge hex-escaped duplicate /#4E must be admitted.
+        let dup_n = b"%PDF-1.7\n1 0 obj << /Type /ObjStm /N 1 /First 4 /#4E 9999999 /Length 4 >>\nstream\nAAAA\nendstream\nendobj\n";
+        preflight_pdf_structure(dup_n, p(dup_n.len()))
+            .expect("first /N 1 must win over duplicate /#4E");
+
+        // Valid first /W, /Index, /Size, and /DecodeParms with huge duplicates (incl. escaped keys)
+        // must be admitted in both structural preflight and xref chain admission.
+        let dup_xref = b"%PDF-1.7\n1 0 obj << /Type /XRef /Size 2 /Siz#65 9999999 /W [1 1 0] /W [1 999999 0] /Index [0 2] /Index [0 9999999] /DecodeParms << /Predictor 12 /Columns 2 /Colum#6Es 9999999 >> /DecodeParms << /Predictor 12 /Columns 9999999 >> /Length 4 >>\nstream\n\x00\x00\x01\x09\nendstream\nendobj\nstartxref\n9\n%%EOF\n";
+        preflight_pdf_structure(dup_xref, p(dup_xref.len()))
+            .expect("first xref admission keys and predictor parms must win over duplicates");
+
+        // Huge first predictor /Columns with small duplicate must be refused in xref admission too.
+        let huge_first_pred = b"%PDF-1.7\n1 0 obj << /Type /XRef /Size 2 /W [1 1 0] /Index [0 2] /DecodeParms << /Predictor 12 /Columns 9999999 /Columns 2 >> /Length 4 >>\nstream\n\x00\x00\x01\x09\nendstream\nendobj\nstartxref\n9\n%%EOF\n";
+        assert!(
+            preflight_pdf_structure(huge_first_pred, p(huge_first_pred.len())).is_err(),
+            "huge first predictor /Columns must not be overwritten by second /Columns"
+        );
+
+        // Strict verification must still refuse duplicate keys.
+        let mut strict_dup = b"%PDF-1.7\n".to_vec();
+        append_revision(
+            &mut strict_dup,
+            &[
+                (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+                (
+                    2,
+                    "<< /Type /Pages /Kids [3 0 R] /Count 1 /Coun#74 1 >>".into(),
+                ),
+                (
+                    3,
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] >>".into(),
+                ),
+            ],
+            &[],
+            None,
+            4,
+        );
+        assert!(
+            crate::pdf_source::SourcePdf::open_strict_verify(
+                strict_dup.as_slice(),
+                strict_dup.len() as u64
+            )
+            .is_err(),
+            "strict verification must still reject duplicate dictionary keys"
+        );
     }
 
     #[test]

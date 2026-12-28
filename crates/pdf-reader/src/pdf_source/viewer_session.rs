@@ -14,7 +14,7 @@ use crate::decrypt::decrypt_source_to_vec;
 #[cfg(not(target_family = "wasm"))]
 use crate::pdf_source::SOURCE_PDF_OPEN_COUNT;
 use crate::pdf_source::{
-    ByteSource, ObjectHeaders, RangeCacheSource, Reader, SharedObjectStreams, XrefEntry, XrefIndex,
+    ByteSource, RangeCacheSource, ReadPolicy, Reader, SharedObjectStreams, XrefEntry, XrefIndex,
     XrefView,
 };
 use crate::types::{domain_error, Result};
@@ -469,22 +469,18 @@ impl<S: ByteSource> ViewerSourceSession<S> {
         self.was_encrypted
     }
 
-    /// Ensures the active backing is ready for reading under `headers`.
+    /// Ensures the active backing is ready for reading under `policy`.
     ///
     /// For plaintext PDFs (no `/Encrypt` or `/Encrypt null`), this builds only
     /// the sparse xref index and keeps full range-backed reading with zero
     /// full-file allocation. For encrypted PDFs under `DecryptBounded`, this
     /// decrypts the file once (verifying L-02 crypt filters and `password`)
     /// and caches the decrypted plaintext buffer + indexes on the session.
-    pub fn prepare_backing(
-        &mut self,
-        headers: ObjectHeaders,
-        password: Option<&str>,
-    ) -> Result<()> {
+    pub fn prepare_backing(&mut self, policy: ReadPolicy, password: Option<&str>) -> Result<()> {
         if self.decrypted.is_some() {
             return Ok(());
         }
-        match self.indexes.ensure(&self.source, self.len, headers) {
+        match self.indexes.ensure(&self.source, self.len, policy) {
             Ok(()) => Ok(()),
             Err(error)
                 if self.encryption_policy == ViewerEncryptionPolicy::DecryptBounded
@@ -580,7 +576,8 @@ pub struct ViewerIndexes {
     viewer: Option<XrefIndex>,
     standard: Option<XrefIndex>,
     object_streams: SharedObjectStreams,
-    page_tree: SharedPageTreeCache,
+    viewer_page_tree: SharedPageTreeCache,
+    standard_page_tree: SharedPageTreeCache,
     text_fonts: crate::viewer_text::SharedTextFontCache,
 }
 
@@ -594,15 +591,19 @@ impl ViewerIndexes {
             viewer: None,
             standard: None,
             object_streams: SharedObjectStreams::default(),
-            page_tree: SharedPageTreeCache::default(),
+            viewer_page_tree: SharedPageTreeCache::default(),
+            standard_page_tree: SharedPageTreeCache::default(),
             text_fonts: crate::viewer_text::SharedTextFontCache::default(),
             limits: crate::viewer_text::Limits::PRODUCTION,
         })
     }
 
-    /// Returns the session's shared page-tree branch cache.
-    pub(super) fn page_tree_cache(&self) -> SharedPageTreeCache {
-        self.page_tree.clone()
+    /// Returns `policy`'s session page-tree branch cache.
+    pub(super) fn page_tree_cache(&self, policy: ReadPolicy) -> SharedPageTreeCache {
+        match policy {
+            ReadPolicy::Display => self.viewer_page_tree.clone(),
+            ReadPolicy::Write => self.standard_page_tree.clone(),
+        }
     }
 
     /// Returns the session's bounded text-font cache.
@@ -623,17 +624,17 @@ impl ViewerIndexes {
         index.next_offset(offset)?.checked_sub(offset)
     }
 
-    /// Builds `headers`' index from `bytes` unless it is built.
+    /// Builds `policy`'s index from `bytes` unless it is built.
     pub fn ensure<B: ByteSource + ?Sized>(
         &mut self,
         bytes: &B,
         len: u64,
-        headers: ObjectHeaders,
+        policy: ReadPolicy,
     ) -> Result<()> {
-        self.reader(bytes, len, headers).map(drop)
+        self.reader(bytes, len, policy).map(drop)
     }
 
-    /// A reader of `bytes` through `headers`' index, with the shared object
+    /// A reader of `bytes` through `policy`'s index, with the shared object
     /// streams for its loader. Encrypted sources are refused here; callers
     /// supporting bounded decryption intercept `NativeErrorCode::Encrypted`
     /// in `ViewerSourceSession::prepare_backing`.
@@ -641,7 +642,7 @@ impl ViewerIndexes {
         &'s mut self,
         bytes: &'s B,
         len: u64,
-        headers: ObjectHeaders,
+        policy: ReadPolicy,
     ) -> Result<(Reader<'s, B>, &'s XrefIndex, SharedObjectStreams)> {
         let reader = Reader {
             bytes,
@@ -651,11 +652,11 @@ impl ViewerIndexes {
             strict: false,
             conformance: false,
             track_reals: false,
-            object_headers: headers,
+            policy,
         };
-        let slot = match headers {
-            ObjectHeaders::Viewer => &mut self.viewer,
-            ObjectHeaders::Standard => &mut self.standard,
+        let slot = match policy {
+            ReadPolicy::Display => &mut self.viewer,
+            ReadPolicy::Write => &mut self.standard,
         };
         if slot.is_none() {
             let index = reader.index()?;

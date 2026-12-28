@@ -5,7 +5,7 @@ use super::{
     layers, slice, ViewerIndexes, ViewerSourceSession,
 };
 use crate::page_geometry::{intersect_rect, read_normalized_rect};
-use crate::pdf_source::{ByteSource, ObjectHeaders, TargetedLoader};
+use crate::pdf_source::{ByteSource, ReadPolicy, TargetedLoader};
 use crate::types::{
     annotation_print_flags, domain_error, format_pdf_object_ref, parse_default_appearance_bytes,
     parse_json_sidecar_bytes, set_print_flag, Result,
@@ -55,8 +55,14 @@ pub trait SliceHooks {
 
     fn print(&self) -> bool;
 
-    fn has_edits(&self) -> bool {
+    /// Whether live edits will append or replace annotation appearances after
+    /// resource scanning (which may omit `/Resources` and inherit page XObjects).
+    fn has_added_appearances(&self) -> bool {
         false
+    }
+
+    fn prior_complete(&self) -> bool {
+        true
     }
 
     fn layer_config(&self) -> layers::LayerConfig;
@@ -105,6 +111,8 @@ pub struct ReaderSliceOptions {
     pub layer_intent: Option<layers::LayerIntent>,
     #[serde(default)]
     pub password: Option<String>,
+    #[serde(skip)]
+    pub prior_incomplete: bool,
 }
 
 pub fn flags_visible(flags: i64, print: bool) -> bool {
@@ -226,6 +234,10 @@ pub fn build_untouched_appearance<S: ByteSource + ?Sized>(
 }
 
 impl SliceHooks for ReaderSliceOptions {
+    fn prior_complete(&self) -> bool {
+        !self.prior_incomplete
+    }
+
     fn print(&self) -> bool {
         self.intent == Intent::Print
     }
@@ -350,7 +362,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
                 "Invalid viewer appearance selection",
             ));
         }
-        self.prepare_backing(ObjectHeaders::Viewer, options.password.as_deref())?;
+        self.prepare_backing(ReadPolicy::Display, options.password.as_deref())?;
         let (source, len, indexes) = self.active_backing();
         slice::read_selected_page_slice(
             &source,
@@ -361,6 +373,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
             prefix_len,
             &options,
         )
+        .map(|s| s.bytes)
     }
 
     /// Runs `slice::read_selected_page_slice` with custom EVB slice hooks
@@ -373,7 +386,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
         password: Option<&str>,
         hooks: &impl SliceHooks,
     ) -> Result<Vec<u8>> {
-        self.prepare_backing(ObjectHeaders::Viewer, password)?;
+        self.prepare_backing(ReadPolicy::Display, password)?;
         let (source, len, indexes) = self.active_backing();
         slice::read_selected_page_slice(
             &source,
@@ -384,6 +397,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
             prefix_len,
             hooks,
         )
+        .map(|s| s.bytes)
     }
 }
 
@@ -589,4 +603,5 @@ pub fn read_selected_page_slice_pub<B: ByteSource + ?Sized>(
         prefix_len,
         hooks,
     )
+    .map(|s| s.bytes)
 }

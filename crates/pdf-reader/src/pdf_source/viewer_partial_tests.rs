@@ -1,4 +1,5 @@
-use super::read_viewer_page_slice;
+use super::{read_selected_page_slice, read_viewer_page_slice};
+use crate::pdf_source::viewer::{appearances::ReaderSliceOptions, ViewerSourceSession};
 use lopdf::{Document, Object};
 use std::fmt::Write as _;
 
@@ -121,9 +122,81 @@ fn a_page_opens_without_the_parts_that_cannot_be_read() {
 }
 
 #[test]
-fn a_file_cannot_say_that_its_own_page_is_partial() {
+fn display_only_endobj_stream_recovery_marks_slice_partial() {
+    let bytes = pdf("/Contents 4 0 R", &["<< /Length 999 >>\nstream\n0 0 m"]);
+    let doc = slice(&bytes).expect("Display slice recovers sole-endobj stream");
+    let (content, partial) = shown(&doc);
+    assert!(content.starts_with(b"0 0 m"), "surviving prefix is kept");
+    assert!(
+        partial,
+        "Display-only sole-endobj stream recovery must mark /EVBPartial true"
+    );
+}
+
+#[test]
+fn foreign_partial_marker_in_complete_user_pdf_is_ignored() {
     let bytes = pdf("/Contents 4 0 R /EVBPartial true", &[DRAW]);
-    assert!(!shown(&slice(&bytes).unwrap()).1);
+    let mut session = ViewerSourceSession::request(bytes.as_slice(), bytes.len() as u64).unwrap();
+    let sliced = read_selected_page_slice(
+        &session.source,
+        session.len,
+        &mut session.indexes,
+        1,
+        1 << 20,
+        0,
+        &ReaderSliceOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        sliced.complete,
+        "foreign /EVBPartial true in a complete user PDF must produce a complete PageSlice"
+    );
+    let doc = Document::load_mem(&sliced.bytes).unwrap();
+    assert!(
+        !shown(&doc).1,
+        "foreign /EVBPartial true in a complete user PDF must not be copied into the slice"
+    );
+}
+
+#[test]
+fn incomplete_slice_stays_incomplete_when_resliced() {
+    let bytes = pdf("/Contents 4 0 R", &["<< /Length 999 >>\nstream\n0 0 m"]);
+    let mut session = ViewerSourceSession::request(bytes.as_slice(), bytes.len() as u64).unwrap();
+    let first = read_selected_page_slice(
+        &session.source,
+        session.len,
+        &mut session.indexes,
+        1,
+        1 << 20,
+        0,
+        &ReaderSliceOptions::default(),
+    )
+    .unwrap();
+    assert!(!first.complete, "first slice must be incomplete");
+    let mut reslice_session =
+        ViewerSourceSession::request(first.bytes.as_slice(), first.bytes.len() as u64).unwrap();
+    let resliced = read_selected_page_slice(
+        &reslice_session.source,
+        reslice_session.len,
+        &mut reslice_session.indexes,
+        1,
+        1 << 20,
+        0,
+        &ReaderSliceOptions {
+            prior_incomplete: !first.complete,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !resliced.complete,
+        "re-slicing an incomplete PageSlice must stay incomplete"
+    );
+    let doc = Document::load_mem(&resliced.bytes).unwrap();
+    assert!(
+        shown(&doc).1,
+        "re-sliced incomplete PageSlice must still carry /EVBPartial for the renderer"
+    );
 }
 
 #[test]
