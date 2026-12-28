@@ -601,15 +601,21 @@ fn usable_radio_state<S: ByteSource + ?Sized>(
     widget: &Dictionary,
     state: &[u8],
 ) -> Result<bool> {
-    let Ok(ap) = widget.get(b"AP") else { return Ok(false) };
+    let Ok(ap) = widget.get(b"AP") else {
+        return Ok(false);
+    };
     let Object::Dictionary(ap) = target.ensure_resolved_object(ap.clone())? else {
         return Ok(false);
     };
-    let Ok(normal) = ap.get(b"N") else { return Ok(false) };
+    let Ok(normal) = ap.get(b"N") else {
+        return Ok(false);
+    };
     let Object::Dictionary(states) = target.ensure_resolved_object(normal.clone())? else {
         return Ok(false);
     };
-    let Ok(raw) = states.get(state) else { return Ok(false) };
+    let Ok(raw) = states.get(state) else {
+        return Ok(false);
+    };
     let Object::Stream(stream) = target.ensure_resolved_object(raw.clone())? else {
         return Ok(false);
     };
@@ -637,7 +643,13 @@ fn usable_radio_state<S: ByteSource + ?Sized>(
     }
     if let Ok(matrix) = stream.dict.get(b"Matrix") {
         let numbers = (|| {
-            let values = target.document.dereference(matrix).ok()?.1.as_array().ok()?;
+            let values = target
+                .document
+                .dereference(matrix)
+                .ok()?
+                .1
+                .as_array()
+                .ok()?;
             if values.len() != 6 {
                 return None;
             }
@@ -857,8 +869,14 @@ fn inherited_checkbox_value_does_not_select_radio_siblings() {
     use super::viewer_index;
     use lopdf::Stream;
     let mut doc = Document::with_version("1.7");
-    let on = doc.add_object(Stream::new(dictionary! { "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] }, b"0 0 m 1 1 l S".to_vec()));
-    let off = doc.add_object(Stream::new(dictionary! { "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] }, Vec::new()));
+    let on = doc.add_object(Stream::new(
+        dictionary! { "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] },
+        b"0 0 m 1 1 l S".to_vec(),
+    ));
+    let off = doc.add_object(Stream::new(
+        dictionary! { "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] },
+        Vec::new(),
+    ));
     let checkbox = doc.add_object(dictionary! { "FT" => "Btn", "V" => "Yes" });
     let radio = doc.add_object(dictionary! { "FT" => "Btn", "Ff" => 1 << 15, "V" => "Yes" });
     let root = doc.add_object(dictionary! { "Type" => "Catalog" });
@@ -902,12 +920,22 @@ enum RadioSiblingDefect {
 }
 
 #[cfg(test)]
-fn radio_group_paint(equal_states: bool, override_value: bool, defect: Option<RadioSiblingDefect>) -> [bool; 2] {
+fn radio_group_paint(
+    equal_states: bool,
+    override_value: bool,
+    defect: Option<RadioSiblingDefect>,
+) -> [bool; 2] {
     use super::viewer_index;
     use lopdf::Stream;
     let mut doc = Document::with_version("1.7");
-    let on = doc.add_object(Stream::new(dictionary! { "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] }, b"0 0 m 1 1 l S".to_vec()));
-    let off = doc.add_object(Stream::new(dictionary! { "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] }, Vec::new()));
+    let on = doc.add_object(Stream::new(
+        dictionary! { "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] },
+        b"0 0 m 1 1 l S".to_vec(),
+    ));
+    let off = doc.add_object(Stream::new(
+        dictionary! { "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] },
+        Vec::new(),
+    ));
     let outer = doc.add_object(dictionary! { "FT" => "Btn", "Ff" => 1 << 15, "V" => "Yes" });
     let group = doc.add_object(dictionary! { "Parent" => outer });
     if override_value {
@@ -940,9 +968,10 @@ fn radio_group_paint(equal_states: bool, override_value: bool, defect: Option<Ra
     }
     let second = doc.add_object(second);
     let root = doc.add_object(dictionary! { "Type" => "Catalog" });
-    doc.get_dictionary_mut(group)
-        .unwrap()
-        .set("Kids", vec![Object::Reference(first), Object::Reference(second)]);
+    doc.get_dictionary_mut(group).unwrap().set(
+        "Kids",
+        vec![Object::Reference(first), Object::Reference(second)],
+    );
     doc.get_dictionary_mut(outer)
         .unwrap()
         .set("Kids", vec![Object::Reference(group)]);
@@ -960,8 +989,11 @@ fn radio_group_paint(equal_states: bool, override_value: bool, defect: Option<Ra
         let selected = paint
             .select(&mut target, &widget, &mut Dictionary::new())
             .unwrap();
-        assert!(matches!(selected, Some(id) if id == on || id == off)
-            || (matches!(defect, Some(RadioSiblingDefect::MissingAppearance)) && selected.is_none()));
+        assert!(
+            matches!(selected, Some(id) if id == on || id == off)
+                || (matches!(defect, Some(RadioSiblingDefect::MissingAppearance))
+                    && selected.is_none())
+        );
         selected == Some(on)
     })
 }
