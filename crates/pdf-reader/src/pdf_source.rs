@@ -1567,6 +1567,14 @@ fn has_indexed_pages_entry(document: &Document, index: &XrefIndex) -> bool {
         })
 }
 
+// Damaged optional content cannot establish invisibility. Keep hard limits.
+pub(crate) fn optional_layer<T: Default>(result: Result<T>) -> Result<T> {
+    result.or_else(|e| match e.downcast_ref::<NativeError>().map(|n| &n.code) {
+        Some(NativeErrorCode::TooLarge | NativeErrorCode::Timeout) => Err(e),
+        _ => Ok(T::default()),
+    })
+}
+
 pub fn propagate_native_error<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
@@ -1991,11 +1999,15 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
         else {
             return Ok(());
         };
-        let Ok(Object::Dictionary(props)) = self.ensure_resolved_object(oc_properties) else {
+        let Some(Object::Dictionary(props)) =
+            optional_layer(self.ensure_resolved_object(oc_properties).map(Some))?
+        else {
             return Ok(());
         };
         if let Ok(default_cfg) = props.get(b"D").cloned() {
-            if let Ok(Object::Dictionary(cfg)) = self.ensure_resolved_object(default_cfg) {
+            if let Some(Object::Dictionary(cfg)) =
+                optional_layer(self.ensure_resolved_object(default_cfg).map(Some))?
+            {
                 self.load_dict_keys_shallow(&cfg, &[b"BaseState", b"ON", b"OFF"])?;
             }
         }

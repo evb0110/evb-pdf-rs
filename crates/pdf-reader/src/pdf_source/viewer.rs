@@ -10,8 +10,8 @@
 //! unread byte-range skeletons).
 
 use super::{
-    check_page_count_ceiling, corrupt, propagate_native_error, ByteSource, ReadPolicy, Reader,
-    SourcePdf, TargetedLoader, TargetedParts, XrefIndex,
+    check_page_count_ceiling, corrupt, optional_layer, propagate_native_error, ByteSource,
+    ReadPolicy, Reader, SourcePdf, TargetedLoader, TargetedParts, XrefIndex,
 };
 use crate::types::{
     domain_error, page_tree_child_id, page_tree_damaged, page_tree_node_kind,
@@ -385,7 +385,14 @@ fn read_page<B: ByteSource + ?Sized>(
                 }
             }
             if visible || matches!(purpose, PageRead::Paint) {
-                target.load_oc_properties()?;
+                let load_layer = |result| {
+                    if visible {
+                        optional_layer(result)
+                    } else {
+                        result
+                    }
+                };
+                load_layer(target.load_oc_properties())?;
                 if let Ok(groups) = target
                     .document
                     .catalog()
@@ -394,7 +401,7 @@ fn read_page<B: ByteSource + ?Sized>(
                     .and_then(|props| props.get(b"OCGs"))
                     .cloned()
                 {
-                    target.load_value_shallow_refs(&groups)?;
+                    load_layer(target.load_value_shallow_refs(&groups))?;
                 }
             }
             match purpose {
@@ -1808,14 +1815,15 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                         if let Some(Object::Dictionary(prop_dict)) =
                             self.try_resolve_object(entry)?
                         {
-                            propagate_native_error(self.load_dict_keys_shallow(
-                                &prop_dict,
-                                if visible {
-                                    &[b"MCID", b"ActualText", b"Type", b"P", b"OCGs"]
-                                } else {
-                                    &[b"MCID", b"ActualText"]
-                                },
-                            ))?;
+                            propagate_native_error(
+                                self.load_dict_keys_shallow(&prop_dict, &[b"MCID", b"ActualText"]),
+                            )?;
+                            if visible {
+                                optional_layer(self.load_dict_keys_shallow(
+                                    &prop_dict,
+                                    &[b"Type", b"P", b"OCGs"],
+                                ))?;
+                            }
                         }
                     }
                 }
@@ -1846,7 +1854,7 @@ impl<'r, 'a, S: ByteSource + ?Sized> TargetedLoader<'r, 'a, S> {
                         }
                         if visible {
                             if let Ok(oc) = stream.dict.get(b"OC") {
-                                self.load_oc_entry(oc.clone())?;
+                                optional_layer(self.load_oc_entry(oc.clone()))?;
                             }
                         }
                         propagate_native_error(self.load_dict_keys_shallow(

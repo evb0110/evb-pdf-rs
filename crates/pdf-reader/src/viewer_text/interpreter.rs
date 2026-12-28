@@ -21,7 +21,7 @@ use super::{
     PdfTextStyle, TextOptions,
 };
 use crate::pdf_source::viewer::layers::ResolvedLayers;
-use crate::pdf_source::{ByteSource, SourcePdf};
+use crate::pdf_source::{optional_layer, ByteSource, SourcePdf};
 
 const TRACKING_SPACE_FACTOR: f64 = 0.102;
 const NOT_A_SPACE_FACTOR: f64 = 0.03;
@@ -413,8 +413,9 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         if self.options.text_box == super::TextBox::Visible {
             let doc = &self.pdf.document;
             if let Ok(root) = doc.trailer.get(b"Root").and_then(Object::as_reference) {
-                self.layers = ResolvedLayers::from_document(doc, root, Default::default())
-                    .map_err(|_| Decline::UnsupportedMarkedContent)?;
+                self.layers =
+                    optional_layer(ResolvedLayers::from_document(doc, root, Default::default()))
+                        .map_err(|_| Decline::BudgetExceeded)?;
             }
         }
         let initial_state = TextState::new(Matrix2D::IDENTITY);
@@ -971,7 +972,13 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
                         let needs_mcid = self.options.include_marked_content;
                         let needs_actual_text = self.options.apply_actual_text && !has_active_at;
                         let props_dict = if needs_mcid || needs_actual_text {
-                            resolve_marked_content_props(document, resources, props_arg)?
+                            let props =
+                                resolve_marked_content_props(document, resources, props_arg);
+                            if tag == b"OC" && self.options.text_box == super::TextBox::Visible {
+                                props.unwrap_or_default()
+                            } else {
+                                props?
+                            }
                         } else {
                             None
                         };

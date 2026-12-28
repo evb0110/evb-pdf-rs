@@ -7562,3 +7562,53 @@ fn visible_page_path_bounds_keep_uncertain_glyphs_and_follow_the_transform() {
     let (pdf, _) = single_page_helv_pdf(b"q 1 0 0 1 100 0 cm 0 0 m 100 0 l 0 100 l h W n BT /F1 10 Tf 80 80 Td (X) Tj 0 25 Td (Y) Tj 0 50 Td (Z) Tj ET Q");
     assert_eq!(visible_page_text(&pdf, false), "XY");
 }
+
+#[test]
+fn visible_page_broken_layer_settings_keep_readable_words() {
+    let (bytes, _) = single_page_helv_pdf(b"BT /F1 10 Tf 10 50 Td (readable) Tj ET");
+    let missing = Object::Reference((999, 0));
+    for settings in [
+        Object::Integer(42),
+        missing.clone(),
+        dictionary! {"D"=>dictionary!{}, "OCGs"=>vec![missing.clone()]}.into(),
+        dictionary! {"D"=>dictionary!{"OFF"=>vec![missing.clone()]}}.into(),
+    ] {
+        let mut doc = Document::load_mem(&bytes).unwrap();
+        doc.catalog_mut().unwrap().set("OCProperties", settings);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+        for metrics in [false, true] {
+            assert_eq!(visible_page_text(&pdf, metrics), "readable");
+        }
+    }
+}
+
+#[test]
+fn visible_page_broken_membership_keeps_marked_text_and_forms() {
+    let (bytes, page) = single_page_helv_pdf(
+        b"/OC /Damaged BDC BT /F1 10 Tf 10 100 Td (marked) Tj ET EMC /Field Do /OC /Missing BDC BT /F1 10 Tf 10 300 Td (end) Tj ET EMC",
+    );
+    let mut doc = Document::load_mem(&bytes).unwrap();
+    let bad =
+        doc.add_object(dictionary! {"Type"=>"OCMD", "OCGs"=>vec![Object::Reference((999,0))]});
+    let form = doc.add_object(Stream::new(
+        dictionary! {"Type"=>"XObject","Subtype"=>"Form","OC"=>bad,
+        "BBox"=>vec![0.into(),0.into(),500.into(),500.into()]},
+        b"BT /F1 10 Tf 10 200 Td (form) Tj ET".to_vec(),
+    ));
+    let resources = doc
+        .get_dictionary_mut(page)
+        .unwrap()
+        .get_mut(b"Resources")
+        .unwrap()
+        .as_dict_mut()
+        .unwrap();
+    resources.set(
+        "Properties",
+        dictionary! {"Damaged"=>bad,"Missing"=>Object::Reference((998,0))},
+    );
+    resources.set("XObject", dictionary! {"Field"=>form});
+    let mut pdf = Vec::new();
+    doc.save_to(&mut pdf).unwrap();
+    assert_eq!(visible_page_text(&pdf, true), "markedformend");
+}
