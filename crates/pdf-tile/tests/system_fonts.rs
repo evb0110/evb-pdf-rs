@@ -460,5 +460,11 @@ fn contradictory_unicode_does_not_certify_or_erase_a_painted_character() {
         let drawn = draw(page(&font, &[&map], "BT /F 50 Tf 20 60 Td <93FA> Tj ET"));
         assert!(drawn.lacks_text && drawn.ink.is_some(), "{value}");
     }
-    assert!(asked("ConflictTest").is_empty());
+    assert_eq!(
+        asked("ConflictTest")
+            .iter()
+            .map(|q| q.character)
+            .collect::<String>(),
+        "日日"
+    );
 }

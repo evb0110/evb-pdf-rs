@@ -414,7 +414,10 @@ impl SystemText {
             };
             if conflict {
                 (self.warning_sink)(InterpreterWarning::TextNotDrawn);
-                return;
+                if !matches!(paint, Some(BfString::Char(c)) if !is_blank(c)) {
+                    return;
+                }
+                text = paint;
             }
         } else {
             text = match named {
