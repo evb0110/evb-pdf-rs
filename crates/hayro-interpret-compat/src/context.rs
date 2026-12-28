@@ -82,8 +82,7 @@ impl FontCodeTable {
             && !info.settled
             && let Some(system) = &self.system
         {
-            info.settled = true;
-            system.settle(font, code, info);
+            info.settled = system.settle(font, code, info);
         }
         info
     }

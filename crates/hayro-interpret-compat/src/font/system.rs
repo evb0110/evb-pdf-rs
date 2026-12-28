@@ -22,6 +22,7 @@ use skrifa::{DrawMemory, PathSink, ScalerFont, Tag};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 const SERIF: u32 = 1 << 1;
 const FIXED_PITCH: u32 = 1 << 0;
@@ -33,8 +34,9 @@ const FORCE_BOLD: u32 = 1 << 18;
 const FREE_IN_WIN_ANSI: [u32; 6] = [0x7F, 0x81, 0x8D, 0x8F, 0x90, 0x9D];
 
 /// Finds an installed font for a character of a font that the PDF does not carry.
+/// Return Pending for a temporary miss so the next occurrence can retry.
 /// It must not panic: it is called while the page's fonts are locked.
-pub type SystemFontFn = Arc<dyn Fn(&SystemFontQuery) -> Option<SystemGlyph> + Send + Sync>;
+pub type SystemFontFn = Arc<dyn Fn(&SystemFontQuery) -> Poll<Option<SystemGlyph>> + Send + Sync>;
 
 /// One of Adobe's East Asian character collections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -403,35 +405,44 @@ impl SystemText {
 
     /// Replace the shape that the built-in font gives to a code, unless it is
     /// known to be the right one.
-    pub(crate) fn settle(&self, font: &Font<'_>, code: CharCode, info: &mut CachedCodeInfo) {
+    pub(crate) fn settle(
+        &self,
+        font: &Font<'_>,
+        code: CharCode,
+        info: &mut CachedCodeInfo,
+    ) -> bool {
         let Some((glyph, key)) = &mut info.outline else {
-            return;
+            return true;
         };
         // A simple font finds its built-in glyph by name, so any that it finds is right.
         let built_in = !self.composite && info.glyph_id != GlyphId::NOTDEF;
         let mut text = glyph.as_unicode();
         let named = self.named.get(&code.value).map(Vec::as_slice);
-        let unused = named == Some(b".notdef");
+        // ToUnicode describes copying, not the shape of an explicitly undefined code.
+        if named == Some(b".notdef") {
+            return true;
+        }
         if self.declared {
             let paint = self.paint.as_ref().and_then(|(map, ucs)| {
                 ucs.lookup_bf_string(map.lookup_cid_code(code.value, code.len)?)
             });
-            let conflict = match named {
-                Some(name) if !unused => evb_pdf_reader::viewer_text::resolve_glyph_name(name)
-                    .is_some_and(|known| match &text {
-                        Some(BfString::Char(c)) => !known.chars().eq([*c]),
-                        Some(BfString::String(s)) => known != *s,
-                        None => false,
-                    }),
-                None if self.ascii && (32..127).contains(&code.value) => {
-                    text != char::from_u32(code.value).map(BfString::Char)
-                }
-                _ => paint.is_some() && paint != text,
-            };
+            let conflict =
+                match named {
+                    Some(name) => evb_pdf_reader::viewer_text::resolve_glyph_name(name)
+                        .is_some_and(|known| match &text {
+                            Some(BfString::Char(c)) => !known.chars().eq([*c]),
+                            Some(BfString::String(s)) => known != *s,
+                            None => false,
+                        }),
+                    None if self.ascii && (32..127).contains(&code.value) => {
+                        text != char::from_u32(code.value).map(BfString::Char)
+                    }
+                    _ => paint.is_some() && paint != text,
+                };
             if conflict {
                 (self.warning_sink)(InterpreterWarning::TextNotDrawn);
                 if !matches!(paint, Some(BfString::Char(c)) if !is_blank(c)) {
-                    return;
+                    return true;
                 }
                 text = paint;
             }
@@ -443,7 +454,7 @@ impl SystemText {
             };
         }
         if !self.composite && (code.value < 0x20 || (built_in && self.signs.is_none())) {
-            return;
+            return true;
         }
         if let Some(signs) = &self.signs {
             // Letters of the stand-in say nothing about the sign, and neither does
@@ -461,13 +472,13 @@ impl SystemText {
         }
         // Nothing is lost where there never was a glyph. Symbol and
         // ZapfDingbats have all their glyphs built in.
-        if text.is_none() && (self.complete || unused) {
-            return;
+        if text.is_none() && self.complete {
+            return true;
         }
         let text = text.and_then(single_character);
         if text.is_some_and(|text| is_blank(text.character)) {
             glyph.lend(SystemShape::NOTHING, key);
-            return;
+            return true;
         }
         // A collection identifies the region of shared characters. It does
         // not make an already readable Latin outline a candidate for replacement.
@@ -475,18 +486,21 @@ impl SystemText {
             && !self.pictures
             && text.is_some_and(|text| text.selector.is_none() && is_built_in(text.character))
         {
-            return;
+            return true;
         }
         use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
         if text.is_some_and(|t| t.character.general_category_group() == GeneralCategoryGroup::Mark)
         {
             (self.warning_sink)(InterpreterWarning::TextNotDrawn);
-            return;
+            return true;
         }
         let shape = text
             .filter(|text| !needs_shaping(text.character))
-            .and_then(|text| self.shape(text, !font.is_horizontal()));
-        if let Some((shape, advance)) = shape {
+            .map_or(Poll::Ready(None), |text| {
+                self.shape(text, !font.is_horizontal())
+            });
+        let settled = shape.is_ready();
+        if let Poll::Ready(Some((shape, advance))) = shape {
             glyph.lend(shape, key);
             // Glyphs may not run into their neighbours, but a narrow one is not widened.
             let space = info.advance.x;
@@ -503,27 +517,30 @@ impl SystemText {
             }
             (self.warning_sink)(InterpreterWarning::TextNotDrawn);
         }
+        settled
     }
 
-    fn shape(&self, mut text: Text, vertical: bool) -> Option<(SystemShape, f64)> {
+    fn shape(&self, mut text: Text, vertical: bool) -> Poll<Option<(SystemShape, f64)>> {
         // A soft hyphen that a PDF paints is a hyphen. Printer drivers name it so,
         // because fonts have one glyph for both.
         if text.character == '\u{AD}' {
             text.character = '-';
         }
-        let lent = (self.fonts)(&SystemFontQuery {
+        let lent = std::task::ready!((self.fonts)(&SystemFontQuery {
             character: text.character,
             selector: text.selector,
             vertical,
             ..self.query.clone()
-        })?;
-        (self.warning_sink)(if lent.uncertain {
-            InterpreterWarning::TextNotDrawn
-        } else {
-            InterpreterWarning::SystemFontUsed
-        });
-        let advance = lent.font.advance(lent.glyph);
-        Some((SystemShape(Some(lent)), advance))
+        }));
+        Poll::Ready(lent.map(|lent| {
+            (self.warning_sink)(if lent.uncertain {
+                InterpreterWarning::TextNotDrawn
+            } else {
+                InterpreterWarning::SystemFontUsed
+            });
+            let advance = lent.font.advance(lent.glyph);
+            (SystemShape(Some(lent)), advance)
+        }))
     }
 }
 
@@ -773,7 +790,7 @@ mod tests {
         data.extend(b"trailer\n<</Root 1 0 R>>\n%%EOF\n");
         let pdf = Pdf::new(data).unwrap();
         let settings = InterpreterSettings {
-            system_fonts: Some(Arc::new(|_| None)),
+            system_fonts: Some(Arc::new(|_| Poll::Ready(None))),
             ..InterpreterSettings::default()
         };
         let mut maps = rustc_hash::FxHashMap::default();

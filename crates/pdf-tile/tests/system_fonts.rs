@@ -22,11 +22,15 @@ fn lend_boxes() {
         let boxes = SystemFont::new(Arc::new(data), "TestBoxes", 400.0).unwrap();
         assert!(SystemFont::new(Arc::new(data), "Other", 400.0).is_none());
         set_system_fonts(Arc::new(move |query| {
+            if query.name == b"PendingTest" && asked("PendingTest").is_empty() {
+                ASKED.lock().unwrap().push(query.clone());
+                return std::task::Poll::Pending;
+            }
             ASKED.lock().unwrap().push(query.clone());
-            boxes.resolve(query).map(|mut glyph| {
+            std::task::Poll::Ready(boxes.resolve(query).map(|mut glyph| {
                 glyph.uncertain = query.name == b"OtherRegion";
                 glyph
-            })
+            }))
         }));
     });
 }
@@ -108,6 +112,15 @@ fn draw(pdf: Vec<u8>) -> Drawn {
         substituted: page.uses_system_fonts(),
         pixels,
     }
+}
+
+#[test]
+fn a_temporary_miss_does_not_settle_the_code() {
+    let font = collection_font("PendingTest", "90ms-RKSJ-H", "");
+    let drawn = draw(page(&font, &[], "BT /F 50 Tf 20 60 Td <93FA93FA> Tj ET"));
+    assert!(drawn.lacks_text);
+    assert_eq!(asked("PendingTest").len(), 2);
+    assert_eq!(drawn.ink.unwrap()[2], 115);
 }
 
 #[test]
@@ -211,6 +224,16 @@ fn a_code_without_a_glyph_is_no_lost_text() {
                   /Encoding<</Differences[32/.notdef 128/.notdef/uni042F]>>>>";
     assert!(!lacks(unused, "412041") && !lacks(unused, "80"));
     assert!(lacks(unused, "81"));
+    let undefined =
+        "<</Type/Font/Subtype/Type1/BaseFont/UndefinedTest/Encoding<</Differences[65/.notdef]>>>>";
+    let content = "BT /F 50 Tf 20 60 Td (A) Tj ET";
+    let plain = draw(page(undefined, &[], content));
+    let mapped = undefined.replace("/Encoding", "/ToUnicode 5 0 R/Encoding");
+    let map = "begincmap 1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <0411> endbfchar endcmap";
+    let map = format!("<</Length {}>>stream\n{map}\nendstream", map.len());
+    let drawn = draw(page(&mapped, &[&map], content));
+    assert_eq!(plain.ink, drawn.ink);
+    assert!(!drawn.lacks_text && asked("UndefinedTest").is_empty());
     assert!(!lacks("<</Type/Font/Subtype/Type1/BaseFont/Symbol>>", "80"));
     // The codes of a TrueType Symbol are not all known.
     let symbol = "<</Type/Font/Subtype/TrueType/BaseFont/Symbol>>";
