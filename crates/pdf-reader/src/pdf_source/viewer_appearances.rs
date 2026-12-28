@@ -406,6 +406,7 @@ impl<S: ByteSource> ViewerSourceSession<S> {
 pub struct WidgetPaint {
     defaults: Option<Dictionary>,
     work: annotations::WorkBudget,
+    stream_bytes: usize,
 }
 
 impl Default for WidgetPaint {
@@ -419,6 +420,7 @@ impl WidgetPaint {
         Self {
             defaults: None,
             work: annotations::WorkBudget::for_page(),
+            stream_bytes: 1024 * 1024,
         }
     }
 
@@ -493,10 +495,57 @@ impl WidgetPaint {
             if !annotations::project_choice(target, &chain, &mut self.work, appearance)? {
                 return fallback(target);
             }
-        } else if let Some(value @ (Object::Integer(_) | Object::String(..) | Object::Name(_))) =
-            inherited_value(target, &chain, b"V")?
-        {
-            appearance.set("V", value);
+        } else {
+            match inherited_value(target, &chain, b"V")? {
+                Some(value @ (Object::Integer(_) | Object::String(..) | Object::Name(_))) => {
+                    appearance.set("V", value);
+                }
+                Some(Object::Stream(stream)) if kind == b"Tx" => {
+                    // A sparse stream is a dictionary with an unread body. Read
+                    // just that range, never attach the source object to the slice.
+                    let id = chain.iter().find_map(|field| {
+                        let (id, value) =
+                            target.document.dereference(field.get(b"V").ok()?).ok()?;
+                        value.as_stream().ok()?;
+                        id
+                    });
+                    let Some(id) = id else { return Ok(None) };
+                    target.load_dict_keys_shallow(&stream.dict, &[b"Filter", b"DecodeParms"])?;
+                    let Some(bytes) = slice::decoded_stream(
+                        &target.loader.reader.bytes,
+                        &target.document,
+                        &target.loader.streams,
+                        id,
+                        self.stream_bytes,
+                    ) else {
+                        self.stream_bytes = 0;
+                        return Ok(None);
+                    };
+                    // Repeated references consume the page budget again,
+                    // even for encodings that decode to very little text.
+                    let encoded = target
+                        .stream_range(id)
+                        .map_or(stream.content.len(), |(_, len)| len as usize);
+                    self.stream_bytes = self.stream_bytes.saturating_sub(encoded.max(bytes.len()));
+                    let mut value = Object::string_literal(bytes);
+                    if appearance.get(b"Ff").and_then(Object::as_i64).unwrap_or(0) & (1 << 13) != 0
+                    {
+                        let Some(text) = crate::types::pdf_string_to_text(&value) else {
+                            return Ok(None);
+                        };
+                        value = Object::string_literal(
+                            text.chars()
+                                .map(|c| match c {
+                                    '\r' | '\n' => c,
+                                    _ => '*',
+                                })
+                                .collect::<String>(),
+                        );
+                    }
+                    appearance.set("V", value);
+                }
+                _ => {}
+            }
         }
         if kind != b"Btn" {
             let font = appearance
@@ -604,4 +653,60 @@ pub fn read_selected_page_slice_pub<B: ByteSource + ?Sized>(
         hooks,
     )
     .map(|s| s.bytes)
+}
+
+#[cfg(test)]
+mod stream_field_tests {
+    use super::*;
+    use crate::pdf_source::viewer::viewer_index;
+    use lopdf::Stream;
+
+    fn project(bytes: Vec<u8>, compress: bool, password: bool) -> Dictionary {
+        let mut doc = Document::with_version("1.7");
+        let mut stream = Stream::new(Dictionary::new(), bytes);
+        if compress {
+            stream.compress().unwrap();
+            assert!(stream.dict.has(b"Filter"));
+        }
+        let value = doc.add_object(stream);
+        let field = doc.add_object(dictionary! {
+            "FT" => "Tx", "V" => value, "Ff" => if password { 0x3000 } else { 0x1000 },
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog", "AcroForm" => dictionary! { "Fields" => vec![Object::Reference(field)] },
+        });
+        doc.trailer.set("Root", root);
+        let mut data = Vec::new();
+        doc.save_to(&mut data).unwrap();
+        let (reader, index) =
+            viewer_index(data.as_slice(), data.len() as u64, ReadPolicy::Display).unwrap();
+        let mut target = TargetedLoader::new(&reader, &index);
+        target.ensure_object(root).unwrap();
+        let widget = dictionary! { "Parent" => field, "Subtype" => "Widget" };
+        let mut paint = Dictionary::new();
+        WidgetPaint::new()
+            .select(&mut target, &widget, &mut paint)
+            .unwrap();
+        paint
+    }
+
+    #[test]
+    fn stream_field_projects_multiline_text_and_masks_passwords() {
+        let text = "First\nSecond\n".repeat(40);
+        for compressed in [false, true] {
+            let paint = project(text.as_bytes().to_vec(), compressed, false);
+            assert_eq!(paint.get(b"V").unwrap().as_str().unwrap(), text.as_bytes());
+            let masked = project(text.as_bytes().to_vec(), compressed, true);
+            assert_eq!(
+                masked.get(b"V").unwrap().as_str().unwrap(),
+                "*****\n******\n".repeat(40).as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn stream_field_refuses_oversized_decoded_answers() {
+        let paint = project(vec![b'x'; (1 << 20) + 1], true, false);
+        assert!(!paint.has(b"V") && !paint.has(b"FT"));
+    }
 }
