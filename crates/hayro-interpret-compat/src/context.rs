@@ -117,6 +117,8 @@ impl FontCodeTable {
 // their object identifier), so a cache shared across documents can mix up their objects.
 #[derive(Clone)]
 pub struct InterpreterCache<'a> {
+    #[cfg(not(target_family = "wasm"))]
+    paint_maps: Arc<Mutex<FxHashMap<Vec<u8>, Arc<hayro_cmap::CMap>>>>,
     pub(crate) font_cache: FontCache<'a>,
     pub(crate) object_cache: Cache,
     pub(crate) font_code_cache: Arc<Mutex<FxHashMap<u128, Arc<Mutex<FontCodeTable>>>>>,
@@ -133,6 +135,8 @@ impl<'a> InterpreterCache<'a> {
     /// Create a new interpreter cache.
     pub fn new() -> Self {
         Self {
+            #[cfg(not(target_family = "wasm"))]
+            paint_maps: Arc::default(),
             font_cache: FontCache::new(),
             object_cache: Cache::new(),
             font_code_cache: Arc::new(Mutex::new(FxHashMap::default())),
@@ -153,7 +157,11 @@ impl<'a> InterpreterCache<'a> {
             .or_insert_with(|| {
                 Arc::new(Mutex::new(FontCodeTable {
                     #[cfg(not(target_family = "wasm"))]
-                    system: crate::font::SystemText::new(font_dict, settings),
+                    system: crate::font::SystemText::new(
+                        font_dict,
+                        settings,
+                        &mut self.paint_maps.lock().unwrap(),
+                    ),
                     ..FontCodeTable::new()
                 }))
             })

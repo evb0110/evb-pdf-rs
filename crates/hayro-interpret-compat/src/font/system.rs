@@ -287,7 +287,7 @@ pub(crate) struct SystemText {
     /// Glyph names assigned by Differences.
     named: std::collections::HashMap<u32, Vec<u8>>,
     declared: bool,
-    paint: Option<(CMap, CMap)>,
+    paint: Option<(Arc<CMap>, Arc<CMap>)>,
     ascii: bool,
     /// Whether the free codes of `WinAnsiEncoding` show a bullet.
     free_codes_are_bullets: bool,
@@ -303,7 +303,11 @@ impl std::fmt::Debug for SystemText {
 
 impl SystemText {
     /// None if the PDF carries the font, or the host lends no fonts.
-    pub(crate) fn new(dict: &Dict<'_>, settings: &InterpreterSettings) -> Option<Self> {
+    pub(crate) fn new(
+        dict: &Dict<'_>,
+        settings: &InterpreterSettings,
+        maps: &mut rustc_hash::FxHashMap<Vec<u8>, Arc<CMap>>,
+    ) -> Option<Self> {
         let fonts = settings.system_fonts.clone()?;
         let subtype = dict.get::<Name<'_>>(SUBTYPE)?;
         if subtype.deref() == TYPE3 {
@@ -342,18 +346,27 @@ impl SystemText {
         let declared = dict.contains_key(TO_UNICODE);
         let family = collection(&font);
         let resolve = &settings.cmap_resolver;
-        let parse = |data: &[u8]| CMap::parse(data, |n| resolve(n));
+        let parse = |data: &[u8]| CMap::parse(data, |n| resolve(n)).map(Arc::new);
+        let mut stock = |name: CMapName<'_>| {
+            if let Some(known) = maps.get(name.to_bytes()) {
+                return Some(known.clone());
+            }
+            let map = match name {
+                CMapName::IdentityH | CMapName::IdentityV => Arc::new(CMap::identity_h()),
+                CMapName::Custom(_) => return parse(resolve(name)?),
+                _ => parse(resolve(name)?)?,
+            };
+            maps.insert(name.to_bytes().to_vec(), map.clone());
+            Some(map)
+        };
         let paint = || {
             let ucs = family.as_ref()?.ucs2_cmap()?;
             let encoding = match dict.get::<Object<'_>>(ENCODING)? {
-                Object::Name(name) => match CMapName::from_bytes(&name) {
-                    CMapName::IdentityH | CMapName::IdentityV => CMap::identity_h(),
-                    name => parse(resolve(name)?)?,
-                },
+                Object::Name(name) => stock(CMapName::from_bytes(&name))?,
                 Object::Stream(stream) => parse(&stream.decoded_data().ok()?)?,
                 _ => return None,
             };
-            Some((encoding, parse(resolve(ucs)?)?))
+            Some((encoding, stock(ucs)?))
         };
         let paint = (declared && composite).then(paint).flatten();
         Some(Self {
@@ -404,9 +417,12 @@ impl SystemText {
                 ucs.lookup_bf_string(map.lookup_cid_code(code.value, code.len)?)
             });
             let conflict = match named {
-                Some(name) if !unused => {
-                    !matches!(&text, Some(BfString::Char(c)) if name == c.encode_utf8(&mut [0;4]).as_bytes())
-                }
+                Some(name) if !unused => evb_pdf_reader::viewer_text::resolve_glyph_name(name)
+                    .is_some_and(|known| match &text {
+                        Some(BfString::Char(c)) => !known.chars().eq([*c]),
+                        Some(BfString::String(s)) => known != *s,
+                        None => false,
+                    }),
                 None if self.ascii && (32..127).contains(&code.value) => {
                     text != char::from_u32(code.value).map(BfString::Char)
                 }
@@ -740,5 +756,44 @@ impl PathSink for OutlinePath {
         if !self.0.elements().is_empty() {
             self.0.close_path();
         }
+    }
+}
+
+#[cfg(all(test, feature = "embed-cmaps"))]
+mod tests {
+    use super::*;
+    use hayro_syntax::{Pdf, object::ObjectIdentifier};
+
+    #[test]
+    fn two_font_dictionaries_share_the_registered_maps() {
+        let mut data = b"%PDF-1.7\n1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\n".to_vec();
+        for i in [3, 4] {
+            data.extend(format!("{i} 0 obj\n<</Subtype/Type0/BaseFont/Label{i}/Encoding/90ms-RKSJ-H/ToUnicode 5 0 R/DescendantFonts[<</CIDSystemInfo<</Registry(Adobe)/Ordering(Japan1)>>>>]>>\nendobj\n").bytes());
+        }
+        data.extend(b"trailer\n<</Root 1 0 R>>\n%%EOF\n");
+        let pdf = Pdf::new(data).unwrap();
+        let settings = InterpreterSettings {
+            system_fonts: Some(Arc::new(|_| None)),
+            ..InterpreterSettings::default()
+        };
+        let mut maps = rustc_hash::FxHashMap::default();
+        let mut pair = |i| {
+            let dict = pdf
+                .xref()
+                .get::<Dict<'_>>(ObjectIdentifier::new(i, 0))
+                .unwrap();
+            SystemText::new(&dict, &settings, &mut maps)
+                .unwrap()
+                .paint
+                .unwrap()
+        };
+        let (encoding, ucs) = pair(3);
+        let (second, other) = pair(4);
+        assert!(Arc::ptr_eq(&encoding, &second));
+        assert!(Arc::ptr_eq(&ucs, &other));
+        assert_eq!(
+            ucs.lookup_bf_string(encoding.lookup_cid_code(0x93FA, 2).unwrap()),
+            Some(BfString::Char('日'))
+        );
     }
 }

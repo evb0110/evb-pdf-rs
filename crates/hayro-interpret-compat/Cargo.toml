@@ -85,6 +85,9 @@ version = "1"
 [dependencies.smallvec]
 version = "1"
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies.evb-pdf-reader]
+path = "../pdf-reader"
+
 # The version that hayro-font uses. The web modules have no system fonts.
 [target.'cfg(not(target_family = "wasm"))'.dependencies.skrifa]
 version = "0.50"

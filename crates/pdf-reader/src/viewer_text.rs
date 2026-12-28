@@ -10,6 +10,7 @@ mod builtin_encoding;
 mod cjk_cmap;
 mod cmap;
 mod fonts;
+pub use fonts::resolve_glyph_name;
 mod interpreter;
 mod intersector;
 #[cfg(test)]

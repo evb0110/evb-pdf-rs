@@ -464,6 +464,7 @@ name = "hayro-interpret"
 version = "0.10.0"
 dependencies = [
  "bitflags",
+ "evb-pdf-reader",
  "hayro-ccitt",
  "hayro-cmap",
  "hayro-font",

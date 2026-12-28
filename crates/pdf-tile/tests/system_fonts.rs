@@ -468,3 +468,28 @@ fn contradictory_unicode_does_not_certify_or_erase_a_painted_character() {
         "日日"
     );
 }
+
+#[test]
+fn matching_and_unknown_glyph_names_do_not_contradict_unicode() {
+    for (font_name, name, value, expected) in [
+        ("MappedHan", "uni4E00", "4E00", Some('一')),
+        ("MappedAccent", "eacute", "00E9", None),
+        ("UnknownName", "notInAdobeList", "0411", Some('Б')),
+        ("ConflictName", "uni4E00", "0411", None),
+    ] {
+        let font = format!("<</Type/Font/Subtype/Type1/BaseFont/{font_name}/ToUnicode 5 0 R/Encoding<</Differences[65/{name}]>>/FirstChar 65/LastChar 65/Widths[700]>>");
+        let map = format!("begincmap 1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <{value}> endbfchar endcmap");
+        let map = format!("<</Length {}>>stream\n{map}\nendstream", map.len());
+        let drawn = draw(page(&font, &[&map], "BT /F 50 Tf 20 60 Td (A) Tj ET"));
+        assert_eq!(
+            asked(font_name).first().map(|q| q.character),
+            expected,
+            "{name}"
+        );
+        assert_eq!(
+            drawn.lacks_text,
+            matches!(font_name, "ConflictName" | "MappedHan"),
+            "{name}"
+        );
+    }
+}

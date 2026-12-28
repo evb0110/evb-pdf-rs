@@ -144,7 +144,7 @@ fn build_base_table(encoding_name: &[u8]) -> [Option<char>; 256] {
 
 /// Resolves an Adobe Glyph List (AGL / AGLFN) glyph name used in `/Differences`,
 /// combining PDF.js symbol/math overrides with `lopdf`'s built-in 4,495-entry AGL table.
-pub(super) fn resolve_glyph_name(raw_name: &[u8]) -> Option<String> {
+pub fn resolve_glyph_name(raw_name: &[u8]) -> Option<String> {
     let name = std::str::from_utf8(raw_name).ok()?;
     if name.is_empty() || name.starts_with('.') {
         return None;
