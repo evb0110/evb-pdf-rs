@@ -135,6 +135,7 @@ impl SystemFont {
         }
         Some(SystemGlyph {
             uncertain: false,
+            provisional: None,
             font: self.clone(),
             glyph,
             found: Arc::new(Mutex::new(Some(self.outline(glyph)?))),
@@ -242,11 +243,22 @@ pub(super) struct SystemShape(Option<SystemGlyph>);
 pub struct SystemGlyph {
     /// The installed form belongs to another region.
     pub uncertain: bool,
+    /// Font arrival counter and its value before resolving a temporary substitute.
+    pub provisional: Option<(Arc<AtomicU64>, u64)>,
     font: SystemFont,
     glyph: skrifa::GlyphId,
     /// The outline from the search, for the first who draws it. The renderer keeps
     /// it from then on, once for all fonts of a page.
     found: Arc<Mutex<Option<BezPath>>>,
+}
+
+impl super::OutlineGlyph {
+    pub(crate) fn needs_refresh(&self) -> bool {
+        self.lent
+            .as_ref()
+            .and_then(|shape| shape.0.as_ref()?.provisional.as_ref())
+            .is_some_and(|(clock, seen)| clock.load(Ordering::Acquire) != *seen)
+    }
 }
 
 impl SystemShape {

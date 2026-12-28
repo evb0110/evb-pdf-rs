@@ -21,12 +21,26 @@ fn lend_boxes() {
         let data: &'static [u8] = include_bytes!("fixtures/boxes.ttf");
         let boxes = SystemFont::new(Arc::new(data), "TestBoxes", 400.0).unwrap();
         assert!(SystemFont::new(Arc::new(data), "Other", 400.0).is_none());
+        let arrivals = Arc::new(std::sync::atomic::AtomicU64::new(0));
         set_system_fonts(Arc::new(move |query| {
             if query.name == b"PendingTest" && asked("PendingTest").is_empty() {
                 ASKED.lock().unwrap().push(query.clone());
                 return std::task::Poll::Pending;
             }
             ASKED.lock().unwrap().push(query.clone());
+            if query.name == b"ProvisionalTest" {
+                use std::sync::atomic::Ordering::Relaxed;
+                if query.character == '本' {
+                    arrivals.fetch_add(1, Relaxed);
+                } else if arrivals.load(Relaxed) == 0 {
+                    let mut fallback = query.clone();
+                    fallback.character = 'Б';
+                    let mut glyph = boxes.resolve(&fallback).unwrap();
+                    glyph.uncertain = true;
+                    glyph.provisional = Some((arrivals.clone(), 0));
+                    return std::task::Poll::Ready(Some(glyph));
+                }
+            }
             std::task::Poll::Ready(boxes.resolve(query).map(|mut glyph| {
                 glyph.uncertain = query.name == b"OtherRegion";
                 glyph
@@ -112,6 +126,23 @@ fn draw(pdf: Vec<u8>) -> Drawn {
         substituted: page.uses_system_fonts(),
         pixels,
     }
+}
+
+#[test]
+fn a_provisional_form_refreshes_only_after_a_font_arrives() {
+    let font = collection_font("ProvisionalTest", "90ms-RKSJ-H", "");
+    // Two narrow fallbacks, then 本 signals arrival. The final two 日 use the wide face.
+    let drawn = draw(page(
+        &font,
+        &[],
+        "BT /F 30 Tf 10 60 Td <93FA93FA967B93FA93FA> Tj ET",
+    ));
+    assert_eq!(drawn.ink.unwrap()[2], 157);
+    let requests: String = asked("ProvisionalTest")
+        .iter()
+        .map(|q| q.character)
+        .collect();
+    assert_eq!(requests, "日本日");
 }
 
 #[test]
