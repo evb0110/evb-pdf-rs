@@ -134,6 +134,7 @@ impl SystemFont {
         }
         Some(SystemGlyph {
             uncertain: false,
+            pending: false,
             font: self.clone(),
             glyph,
             found: Arc::new(Mutex::new(Some(self.outline(glyph)?))),
@@ -241,6 +242,8 @@ pub(super) struct SystemShape(Option<SystemGlyph>);
 pub struct SystemGlyph {
     /// The installed form belongs to another region.
     pub uncertain: bool,
+    /// More installed font directories may still supply a preferred shape.
+    pub pending: bool,
     font: SystemFont,
     glyph: skrifa::GlyphId,
     /// The outline from the search, for the first who draws it. The renderer keeps
@@ -493,12 +496,10 @@ impl SystemText {
             .map_or(Poll::Ready(None), |text| {
                 self.shape(text, !font.is_horizontal())
             });
-        let Poll::Ready(shape) = result else {
-            (self.warning_sink)(InterpreterWarning::FontsPending);
-            return;
-        };
-        if let Some(lent) = shape {
-            (self.warning_sink)(if lent.uncertain {
+        if let Poll::Ready(Some(lent)) = result {
+            (self.warning_sink)(if lent.pending {
+                InterpreterWarning::FontsPending
+            } else if lent.uncertain {
                 InterpreterWarning::TextNotDrawn
             } else {
                 InterpreterWarning::SystemFontUsed
@@ -518,7 +519,11 @@ impl SystemText {
             if !self.composite || glyph.outline().is_empty() {
                 glyph.lend(SystemShape::NOTHING, key);
             }
-            (self.warning_sink)(InterpreterWarning::TextNotDrawn);
+            (self.warning_sink)(if result.is_pending() {
+                InterpreterWarning::FontsPending
+            } else {
+                InterpreterWarning::TextNotDrawn
+            });
         }
     }
 

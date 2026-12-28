@@ -25,6 +25,7 @@ fn lend_boxes() {
         set_system_fonts(Arc::new(move |query| {
             ASKED.lock().unwrap().push(query.clone());
             if query.name == b"PendingTest"
+                || query.name == b"ABCDEF+Wingdings,Pending"
                 || (query.name == b"TileTest" && !READY.load(std::sync::atomic::Ordering::Acquire))
             {
                 return Poll::Pending;
@@ -331,6 +332,8 @@ fn a_font_of_signs_never_shows_the_letters_of_its_codes() {
             assert!(!drawn.lacks_text);
         }
     }
+    let pending = code("ABCDEF+Wingdings,Pending", windows, 0x41);
+    assert!(pending.ink.is_none() && pending.lacks_text);
     let blank = code("Wingdings", "", 0x20);
     assert!(blank.ink.is_none() && !blank.lacks_text);
     for (name, more, unknown) in [
