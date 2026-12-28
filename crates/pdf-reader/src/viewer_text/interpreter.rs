@@ -1556,7 +1556,11 @@ impl<'a, 'b, S: ByteSource> TextExtractor<'a, 'b, S> {
         // Both are constant across a text-showing operation. Ordinary runs
         // need no per-glyph transform for visibility.
         let hidden_layer = state.hidden_at.is_some();
-        let clip = state.clip.zip(font.ink_bounds);
+        // A stroke can extend arbitrarily far beyond the fill bounds.
+        let clip = match state.rendering_mode {
+            1 | 2 | 5 | 6 => None,
+            _ => state.clip.zip(font.ink_bounds),
+        };
         let res = font.for_each_decoded_glyph(
             raw_bytes,
             &mut glyphs_left,

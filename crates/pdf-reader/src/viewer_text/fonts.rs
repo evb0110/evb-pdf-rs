@@ -577,6 +577,9 @@ enum FontUnicode {
     },
 }
 
+// A wrong descriptor can still miss ink extending over one em beyond the em square.
+const MIN_INK_BOUNDS: [f64; 4] = [-1., -1., 2., 2.];
+
 const STANDARD_FONT_MATRIX_SCALE: f64 = 0.001;
 
 struct Type3FontMetrics {
@@ -1329,7 +1332,7 @@ fn resolve_font_uncached<S: ByteSource>(
                         .is_some_and(|name| name.as_bytes() == base_font)
                 {
                     // Padded union of the standard 14 AFM boxes, in em units.
-                    Some([-0.6, -0.6, 1.8, 1.5])
+                    Some(MIN_INK_BOUNDS)
                 } else {
                     ink_bounds(document, descriptor)
                 },
@@ -1532,10 +1535,10 @@ fn resolve_type3_font<S: ByteSource>(
 fn ink_bounds(document: &Document, descriptor: Option<&Dictionary>) -> Option<[f64; 4]> {
     let [l, b, r, t] = parse_rect_array(document, descriptor?.get(b"FontBBox").ok()?).ok()?;
     (l < r && b < t).then_some([
-        l / 1000. - 0.25,
-        b / 1000. - 0.25,
-        r / 1000. + 0.25,
-        t / 1000. + 0.25,
+        (l / 1000. - 0.25).min(MIN_INK_BOUNDS[0]),
+        (b / 1000. - 0.25).min(MIN_INK_BOUNDS[1]),
+        (r / 1000. + 0.25).max(MIN_INK_BOUNDS[2]),
+        (t / 1000. + 0.25).max(MIN_INK_BOUNDS[3]),
     ])
 }
 

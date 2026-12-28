@@ -7651,3 +7651,32 @@ fn visible_page_intersects_transformed_form_box_with_parent_clip() {
     doc.save_to(&mut pdf).unwrap();
     assert_eq!(visible_page_text(&pdf, false), "in");
 }
+
+#[test]
+fn visible_page_tiny_descriptor_cannot_hide_a_wide_letter() {
+    let mut doc = Document::with_version("1.7");
+    let descriptor = doc.add_object(dictionary! {
+        "Type"=>"FontDescriptor", "FontName"=>"ArialMT", "Flags"=>32,
+        "FontBBox"=>vec![0.into(),0.into(),1.into(),1.into()],
+    });
+    let font = doc.add_object(dictionary! {
+        "Type"=>"Font", "Subtype"=>"TrueType", "BaseFont"=>"ArialMT",
+        "Encoding"=>"WinAnsiEncoding", "FontDescriptor"=>descriptor,
+        "FirstChar"=>87, "LastChar"=>87, "Widths"=>vec![Object::Integer(944)],
+    });
+    let (pdf, _) = build_single_page_with_font(
+        font,
+        b"25 50 3 8 re W n BT /F1 10 Tf 20 50 Td (W) Tj ET",
+        &mut doc,
+    );
+    assert_eq!(visible_page_text(&pdf, true), "W");
+}
+
+#[test]
+fn visible_page_stroke_can_reach_beyond_the_font_box() {
+    for mode in [1, 2, 5, 6] {
+        let content = format!("42 50 2 8 re W n 40 w BT /F1 10 Tf {mode} Tr 20 50 Td (W) Tj ET");
+        let (pdf, _) = single_page_helv_pdf(content.as_bytes());
+        assert_eq!(visible_page_text(&pdf, false), "W", "Tr {mode}");
+    }
+}
