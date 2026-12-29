@@ -20,7 +20,11 @@ pub(crate) struct DestinationLookup<'a> {
     names: Option<HashMap<String, &'a Object>>,
     /// The page tree, once a destination gives a page by its number.
     pages: Option<PageTreeResolver>,
+    /// Where the upright top left and bottom left corners of a page lie.
+    left_edges: HashMap<ObjectId, Option<LeftEdge>>,
 }
+
+type LeftEdge = ((f64, f64), (f64, f64));
 
 type BookmarkPageTarget = (ObjectId, Option<f64>, Option<BookmarkOriginalDestination>);
 
@@ -157,9 +161,7 @@ pub(crate) fn destination_page_target<'a>(
         }
         _ => return None,
     };
-    let ratio = destination_page_y_ratio(document, page_id, array)
-        .ok()
-        .flatten();
+    let ratio = destination_page_y_ratio(document, lookup, page_id, array);
     // An unsupported kind, a wrong coordinate count or a non-finite
     // coordinate omits only the original destination, not the bookmark.
     let original_destination = array
@@ -193,12 +195,13 @@ pub(crate) fn destination_page_target<'a>(
 
 fn destination_page_y_ratio(
     document: &impl PdfObjectSource,
+    lookup: &mut DestinationLookup<'_>,
     page_id: ObjectId,
     destination: &[Object],
-) -> Result<Option<f64>> {
+) -> Option<f64> {
     let kind = destination.get(1).and_then(|value| value.as_name().ok());
     if matches!(kind, Some(b"Fit" | b"FitB")) {
-        return Ok(Some(0.0));
+        return Some(0.0);
     }
     let number = |index: usize| {
         destination
@@ -211,12 +214,14 @@ fn destination_page_y_ratio(
         Some(b"FitH" | b"FitBH") => (None, number(2)),
         Some(b"FitV" | b"FitBV") => (number(2), None),
         Some(b"FitR") => (number(2), number(5)),
-        _ => return Ok(None),
+        _ => return None,
     };
-    let view = resolve_page_view(document, page_id)?;
-    let rotation = resolve_page_rotation(document, page_id)?;
-    let origin = pdf_point_from_marker_point(0.0, 0.0, view, rotation);
-    let bottom = pdf_point_from_marker_point(0.0, 1.0, view, rotation);
+    let (origin, bottom) = (*lookup.left_edges.entry(page_id).or_insert_with(|| {
+        let view = resolve_page_view(document, page_id).ok()?;
+        let rotation = resolve_page_rotation(document, page_id).ok()?;
+        let point = |y| pdf_point_from_marker_point(0.0, y, view, rotation);
+        Some((point(0.0), point(1.0)))
+    }))?;
     let project = |x: Option<f64>, y: Option<f64>| {
         if bottom.0 != origin.0 {
             x.map(|x| (x - origin.0) / (bottom.0 - origin.0))
@@ -230,9 +235,9 @@ fn destination_page_y_ratio(
             .zip(project(number(4), number(3)))
             .map(|(a, b)| a.min(b));
     }
-    Ok(ratio
+    ratio
         .filter(|value| value.is_finite())
-        .map(|value| value.clamp(0.0, 1.0)))
+        .map(|value| value.clamp(0.0, 1.0))
 }
 
 pub fn collect_catalog_page_indices(
