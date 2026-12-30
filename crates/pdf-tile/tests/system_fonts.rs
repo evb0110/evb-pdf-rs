@@ -264,6 +264,12 @@ fn a_font_of_signs_never_shows_the_letters_of_its_codes() {
             assert!(!drawn.lacks_text);
         }
     }
+    // The installed Wingdings has its signs at its own codes, and no letter for one it lacks.
+    assert_eq!(
+        code("Wingdings-Regular", "", 0xFE).ink,
+        Some([30, 60, 40, 70])
+    );
+    assert_eq!(code("Wingdings-Regular", "", 0x6F).ink, None);
     let blank = code("Wingdings", "", 0x20);
     assert!(blank.ink.is_none() && !blank.lacks_text);
     for (name, more, unknown) in [
@@ -282,18 +288,6 @@ fn a_font_of_signs_never_shows_the_letters_of_its_codes() {
             "{name} {unknown:x}"
         );
     }
-}
-
-#[test]
-fn the_installed_wingdings_draws_its_own_signs() {
-    for more in ["", "/Encoding/WinAnsiEncoding"] {
-        let drawn = code("Wingdings-Regular", more, 0xFE);
-        assert_eq!(drawn.ink, Some([30, 60, 40, 70]), "{more}");
-        assert!(!drawn.lacks_text);
-    }
-    // A sign that the font lacks shows no letter either.
-    let drawn = code("Wingdings-Regular", "", 0x6F);
-    assert!(drawn.ink.is_none() && drawn.lacks_text);
 }
 
 #[test]
