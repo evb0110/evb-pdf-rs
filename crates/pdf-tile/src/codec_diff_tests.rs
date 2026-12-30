@@ -181,7 +181,7 @@ fn compare_results(
 /// Returns `true` if both paths returned `Some`, `false` if both returned `None`.
 fn assert_stream_parity(label: &str, stream: &Stream<'_>, params: &ImageDecodeParams) -> bool {
     let old = stream.decoded_image(params).ok();
-    let new = decode(stream, params, &Stop::default());
+    let new = decode(stream, params, &Stop::default(), 1);
     compare_results(label, old, new)
 }
 
@@ -1182,6 +1182,65 @@ fn mutate_bytes(rng: &mut Rng, src: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Several cores give the picture that one core gives, also a damaged one.
+#[test]
+fn diff_jpeg_on_several_cores() {
+    let mut rng = Rng(0x5EED_C0DE_2026_1231);
+    let pictures: [(&str, &[u8], u8); 6] = [
+        (
+            "444",
+            include_bytes!("../tests/fixtures/codecs/rows-444.jpg"),
+            3,
+        ),
+        (
+            "420",
+            include_bytes!("../tests/fixtures/codecs/rows-420.jpg"),
+            3,
+        ),
+        (
+            "420 restart",
+            include_bytes!("../tests/fixtures/codecs/rows-420-restart.jpg"),
+            3,
+        ),
+        (
+            "422 restart",
+            include_bytes!("../tests/fixtures/codecs/rows-422-restart.jpg"),
+            3,
+        ),
+        (
+            "gray",
+            include_bytes!("../tests/fixtures/codecs/rows-gray.jpg"),
+            1,
+        ),
+        (
+            "cmyk",
+            include_bytes!("../tests/fixtures/codecs/rows-cmyk.jpg"),
+            4,
+        ),
+    ];
+    for (name, picture, components) in pictures {
+        for case in 0..400 {
+            let body = if case == 0 {
+                picture.to_vec()
+            } else {
+                mutate_bytes(&mut rng, picture)
+            };
+            let objects = [make_stream_obj("/Filter /DCTDecode", &body)];
+            let (pdf, id) = stream_from_objects(&objects, 0);
+            let stream = pdf.xref().get::<Stream<'_>>(id).expect("stream");
+            let params = ImageDecodeParams {
+                num_components: Some(components),
+                width: 637,
+                height: 475,
+                ..ImageDecodeParams::default()
+            };
+            let on = |cores| decode(&stream, &params, &Stop::default(), cores);
+            let drawn = compare_results(&format!("{name} {case}"), on(1), on(5));
+            assert!(drawn || case > 0, "{name}");
+        }
+    }
 }
 
 fn jpx_dims_bounded(data: &[u8]) -> bool {
