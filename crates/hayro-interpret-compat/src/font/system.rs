@@ -76,6 +76,8 @@ pub struct SystemFont(Arc<Inner>);
 struct Inner {
     id: u64,
     font: skrifa::Font,
+    /// Whether the font is Wingdings, which has its signs at its own codes.
+    wingdings: bool,
 }
 
 impl SystemFont {
@@ -91,7 +93,13 @@ impl SystemFont {
             .map_while(|index| skrifa::Font::new(data.clone(), index))
             .find(|font| face.is_empty() || postscript_name(font).starts_with(face))?;
         let charmap = font.charmap();
-        if !charmap.has_unicode() || charmap.unicode_is_symbol() || charmap.unicode_is_mac_roman() {
+        let wingdings = charmap.unicode_is_symbol()
+            && matches!(&*postscript_name(&font), "Wingdings" | "Wingdings-Regular");
+        if !wingdings
+            && (!charmap.has_unicode()
+                || charmap.unicode_is_symbol()
+                || charmap.unicode_is_mac_roman())
+        {
             return None;
         }
         if font.axes().get_by_tag(Tag::new(b"wght")).is_some() {
@@ -101,12 +109,27 @@ impl SystemFont {
                 .build();
         }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        Some(Self(Arc::new(Inner { id, font })))
+        Some(Self(Arc::new(Inner {
+            id,
+            font,
+            wingdings,
+        })))
     }
 
     /// Whether the font has a glyph for a character.
     pub fn has(&self, character: char) -> bool {
-        self.0.font.charmap().map_unicode(character).is_some()
+        self.map(character).is_some()
+    }
+
+    fn map(&self, character: char) -> Option<skrifa::GlyphId> {
+        let code = if self.0.wingdings {
+            let sign = u32::from(character);
+            // Windows has the codes of a symbol font from U+F000 on.
+            0xF021 + u32::try_from(WINGDINGS.iter().position(|known| *known == sign)?).ok()?
+        } else {
+            u32::from(character)
+        };
+        self.0.font.charmap().map_unicode(code)
     }
 
     /// The glyph for a character. `vertical` has the language of vertical text.
@@ -115,7 +138,7 @@ impl SystemFont {
         let glyph = text
             .selector
             .and_then(|selector| charmap.map_unicode_variant(text.character, selector))
-            .or_else(|| charmap.map_unicode(text.character))?;
+            .or_else(|| self.map(text.character))?;
         let Some(language) = vertical else {
             return Some(glyph);
         };

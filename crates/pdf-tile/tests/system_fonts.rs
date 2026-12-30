@@ -5,6 +5,8 @@
 //! 600..800, U+0411 at 100..500 by 0..700, `A` at 200..300 by 0..700, and the hyphen at
 //! 100..300 by 300..400, the bullet at 100..300 by 200..400, and U+25AA at 100..300
 //! by 100..300. It has U+30FC without a shape for vertical text, and no soft hyphen.
+//! `fixtures/signs.ttf` is named Wingdings and has only the checked box, U+F0FE in a
+//! symbol table, at 200..400 by 0..200.
 
 use evb_pdf_tile::{
     set_system_fonts, CjkCollection, SinglePageSlice, SystemFont, SystemFontQuery, TileBackground,
@@ -21,9 +23,16 @@ fn lend_boxes() {
         let data: &'static [u8] = include_bytes!("fixtures/boxes.ttf");
         let boxes = SystemFont::new(Arc::new(data), "TestBoxes", 400.0).unwrap();
         assert!(SystemFont::new(Arc::new(data), "Other", 400.0).is_none());
+        let data: &'static [u8] = include_bytes!("fixtures/signs.ttf");
+        let signs = SystemFont::new(Arc::new(data), "", 400.0).unwrap();
         set_system_fonts(Arc::new(move |query| {
             ASKED.lock().unwrap().push(query.clone());
-            boxes.has(query.character).then(|| boxes.clone())
+            let font = if query.name == b"Wingdings-Regular" {
+                &signs
+            } else {
+                &boxes
+            };
+            font.has(query.character).then(|| font.clone())
         }));
     });
 }
@@ -248,7 +257,7 @@ fn a_free_code_of_windows_text_is_a_bullet() {
 #[test]
 fn a_font_of_signs_never_shows_the_letters_of_its_codes() {
     let windows = "/Encoding/WinAnsiEncoding";
-    for name in ["Wingdings", "Wingdings-Regular", "ABCDEF+Wingdings,Bold"] {
+    for name in ["Wingdings", "ABCDEF+Wingdings,Bold"] {
         for more in ["", windows, "/Encoding/MacRomanEncoding"] {
             let drawn = code(name, more, 0xA7);
             assert_eq!(drawn.ink, SQUARE, "{name} {more}");
@@ -273,6 +282,18 @@ fn a_font_of_signs_never_shows_the_letters_of_its_codes() {
             "{name} {unknown:x}"
         );
     }
+}
+
+#[test]
+fn the_installed_wingdings_draws_its_own_signs() {
+    for more in ["", "/Encoding/WinAnsiEncoding"] {
+        let drawn = code("Wingdings-Regular", more, 0xFE);
+        assert_eq!(drawn.ink, Some([30, 60, 40, 70]), "{more}");
+        assert!(!drawn.lacks_text);
+    }
+    // A sign that the font lacks shows no letter either.
+    let drawn = code("Wingdings-Regular", "", 0x6F);
+    assert!(drawn.ink.is_none() && drawn.lacks_text);
 }
 
 #[test]
