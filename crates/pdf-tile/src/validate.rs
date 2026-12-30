@@ -267,11 +267,8 @@ pub(crate) fn validate_page_resources(
     let measured = match measure_page_contents(&streams, MAX_CONTENT_STREAM_BYTES, &mut budget) {
         Err(error) if error.code == NativeErrorCode::TooLarge => {
             large_page_turn = budget.bands.budget.large_page_turn();
-            match crate::drawing::Drawing::compile(
-                page.resources(),
-                &streams,
-                &budget.bands.budget.stop,
-            ) {
+            match crate::drawing::Drawing::compile(page.resources(), &streams, &budget.bands.budget)
+            {
                 Some(drawing) => Ok((drawing.program.len(), Some(drawing))),
                 None if budget.content_limit > MAX_CONTENT_STREAM_BYTES => {
                     let limit = budget.content_limit;

@@ -148,7 +148,7 @@ impl Drawing {
     pub(crate) fn compile(
         res: &Resources<'_>,
         streams: &[Stream<'_>],
-        stop: &Stop,
+        budget: &crate::ImageBudget,
     ) -> Option<Self> {
         if res.color_spaces.contains_key(b"DefaultRGB")
             || res.color_spaces.contains_key(b"DefaultGray")
@@ -186,11 +186,11 @@ impl Drawing {
             .collect::<Vec<_>>();
         // One thread inflates and one applies. Neither ever waits for more
         // than four parsers. The browser build has no threads.
-        let parsers = match crate::cores() {
+        let parsers = match budget.cores() {
             cores @ 3.. => (cores - 2).min(4),
             _ => 0,
         };
-        read(&fill_only_states, &inputs, parsers, stop)
+        read(&fill_only_states, &inputs, parsers, &budget.stop)
     }
 }
 
