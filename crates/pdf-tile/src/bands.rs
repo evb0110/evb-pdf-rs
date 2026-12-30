@@ -43,7 +43,7 @@ pub struct ImageBudget {
     pub(crate) cache_bytes: Option<usize>,
     pub(crate) content_bytes: usize,
     job: bool,
-    /// Threads the caller lets the page use. Without it, one for each core.
+    /// Threads the caller lets a picture use. Without it, one for each core.
     cores: Option<usize>,
     /// Whether a picture of the job may lack detail.
     #[cfg(not(target_family = "wasm"))]
@@ -102,8 +102,11 @@ impl ImageBudget {
         self
     }
 
-    /// Let the page use up to `cores` threads, for a host that has something
+    /// Let one picture use up to `cores` threads, for a host that has something
     /// else to keep going, such as a window. By default it uses every core.
+    /// Strips of a page of drawings keep their own number, four at most, or
+    /// eight for a compiled one: a dense plan on four cores took a fifth longer
+    /// with two.
     #[must_use]
     pub fn with_cores(mut self, cores: usize) -> Self {
         self.cores = Some(cores.max(1));
@@ -132,18 +135,13 @@ impl ImageBudget {
         !cfg!(target_family = "wasm") && self.job
     }
 
-    /// Threads for a page.
-    pub(crate) fn cores(&self) -> usize {
-        let cores = crate::cores();
-        self.cores.map_or(cores, |most| most.min(cores))
-    }
-
     /// Threads for one picture. A job draws a page on each core already.
     pub(crate) fn picture_cores(&self) -> usize {
-        if self.is_job() {
-            1
-        } else {
-            self.cores()
+        let cores = crate::cores();
+        match self.cores {
+            _ if self.is_job() => 1,
+            Some(most) => most.min(cores),
+            None => cores,
         }
     }
 
