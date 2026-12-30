@@ -33,7 +33,9 @@ This crate has two default features:
 mod cache;
 mod canvas;
 mod context;
+
 mod convert;
+mod cores;
 mod device;
 mod function;
 mod function_shading;
@@ -55,6 +57,7 @@ pub mod util;
 
 pub use cache::CacheKey;
 pub use context::*;
+pub use cores::fill_rows;
 pub use device::*;
 pub use function::{Function, TransferFunction};
 pub use hayro_cmap;

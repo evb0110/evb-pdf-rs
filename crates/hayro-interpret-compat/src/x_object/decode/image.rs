@@ -3,6 +3,7 @@ use super::{
     DecodeContext, PART_PIXELS, decode_context, decode_u8_samples, fix_image_length, unpack_samples,
 };
 use crate::color::{ColorComponents, ToLuma, ToRgb};
+use crate::fill_rows;
 use crate::interpret::state::ActiveTransferFunction;
 use crate::x_object::image::ImageXObject;
 use crate::{ImageData, LumaData, RgbData, Stop};
@@ -186,27 +187,30 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         let (space, stop) = (&self.ctx.color_space, &self.obj.stop);
         if !space.is_identity_rgb() {
             let part = PART_PIXELS * space.num_components() as usize;
-            let mut in_place = true;
-            for (i, chunk) in decoded.chunks_mut(part).enumerate() {
-                if stop.wanted() {
-                    return None;
-                }
-                if space.convert_in_place(chunk).is_none() {
-                    if i > 0 {
-                        return None;
+            // The first part tells whether the colors have an in-place form.
+            let probe = part.min(decoded.len());
+            let (first, rest) = decoded.split_at_mut(probe);
+            if space.convert_in_place(first).is_some() {
+                fill_rows(rest, part, self.obj.cores, |_, parts| {
+                    for part in parts.chunks_mut(part) {
+                        (!stop.wanted()).then(|| space.convert_in_place(part))??;
                     }
-                    in_place = false;
-                    break;
-                }
-            }
-            if !in_place {
+                    Some(())
+                })?;
+            } else {
                 let mut output = vec![0; self.ctx.width as usize * self.ctx.height as usize * 3];
-                for (src, dst) in decoded.chunks(part).zip(output.chunks_mut(PART_PIXELS * 3)) {
-                    if stop.wanted() {
-                        return None;
-                    }
-                    space.convert(src, dst)?;
-                }
+                fill_rows(
+                    &mut output,
+                    PART_PIXELS * 3,
+                    self.obj.cores,
+                    |parts, out| {
+                        let from = decoded.chunks(part).skip(parts.start);
+                        for (src, dst) in from.zip(out.chunks_mut(PART_PIXELS * 3)) {
+                            (!stop.wanted()).then(|| space.convert(src, dst))??;
+                        }
+                        Some(())
+                    },
+                )?;
                 decoded = output;
             }
         }

@@ -43,6 +43,8 @@ pub struct ImageBudget {
     pub(crate) cache_bytes: Option<usize>,
     pub(crate) content_bytes: usize,
     job: bool,
+    /// Threads the caller lets the page use. Without it, one for each core.
+    cores: Option<usize>,
     /// Whether a picture of the job may lack detail.
     #[cfg(not(target_family = "wasm"))]
     less_detail: Arc<AtomicBool>,
@@ -59,6 +61,7 @@ impl ImageBudget {
             cache_bytes: None,
             content_bytes: 0,
             job: false,
+            cores: None,
             #[cfg(not(target_family = "wasm"))]
             less_detail: Arc::default(),
             stop: Stop::new(cancelled),
@@ -99,6 +102,14 @@ impl ImageBudget {
         self
     }
 
+    /// Let the page use up to `cores` threads, for a host that has something
+    /// else to keep going, such as a window. By default it uses every core.
+    #[must_use]
+    pub fn with_cores(mut self, cores: usize) -> Self {
+        self.cores = Some(cores.max(1));
+        self
+    }
+
     /// The limits for a job that opens a page, draws it once and drops it.
     /// Jobs do this on many threads. A page beyond the default limits can take
     /// a gigabyte to draw, so opening one waits until no other thread has one
@@ -119,6 +130,21 @@ impl ImageBudget {
     /// they lack. The web modules have no jobs, and no bytes to spare for them.
     pub(crate) const fn is_job(&self) -> bool {
         !cfg!(target_family = "wasm") && self.job
+    }
+
+    /// Threads for a page.
+    pub(crate) fn cores(&self) -> usize {
+        let cores = crate::cores();
+        self.cores.map_or(cores, |most| most.min(cores))
+    }
+
+    /// Threads for one picture. A job draws a page on each core already.
+    pub(crate) fn picture_cores(&self) -> usize {
+        if self.is_job() {
+            1
+        } else {
+            self.cores()
+        }
     }
 
     /// Marks a picture of the job that may lack detail.
@@ -462,6 +488,8 @@ impl Bands {
             partial: RefCell::new(partial),
             ..Self::new(ImageBudget {
                 job,
+                // It is one of the page's threads itself.
+                cores: Some(1),
                 stop,
                 ..ImageBudget::default()
             })

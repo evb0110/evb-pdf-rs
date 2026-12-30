@@ -5,8 +5,8 @@
 //! seams are the same as for tiles drawn one by one.
 
 use super::{
-    cores, validate, CachedPdf, NativeError, Pdf, RenderCache, RenderScratch, Rendered,
-    SinglePageSlice, TileBackground, MAX_CACHED_LINEAR_TRANSFORMS, MAX_TILE_PIXELS,
+    validate, CachedPdf, NativeError, Pdf, RenderCache, RenderScratch, Rendered, SinglePageSlice,
+    TileBackground, MAX_CACHED_LINEAR_TRANSFORMS, MAX_TILE_PIXELS,
 };
 use hayro_interpret::hayro_syntax::object::ObjectIdentifier;
 use hayro_interpret::Stop;
@@ -51,7 +51,7 @@ pub(super) struct Cost {
 }
 
 impl Cost {
-    fn threads(self, pixels: usize) -> usize {
+    fn threads(self, pixels: usize, cores: usize) -> usize {
         if !self.shares {
             return 1;
         }
@@ -65,7 +65,7 @@ impl Cost {
             .saturating_add(self.instructions.saturating_mul(PATH_GROWTH));
         (self.drawing.saturating_add(pixels) / MIN_THREAD_WORK.max(self.prepare / PREPARE_SPEED))
             .min(MAX_THREAD_BYTES / held.max(1))
-            .min(cores())
+            .min(cores)
             .clamp(1, most)
     }
 }
@@ -154,7 +154,7 @@ impl SinglePageSlice {
         }
         let pixels = u64::from(view.width) * u64::from(view.height);
         let alone = (view.x, view.y, view.width, view.height) == (0, 0, width, height);
-        if pixels <= MAX_VIEW_PIXELS && !(alone && self.cost.threads(pixels as usize) == 1) {
+        if pixels <= MAX_VIEW_PIXELS && !(alone && self.threads(pixels as usize) == 1) {
             if !alone {
                 self.view = None;
             }
@@ -221,6 +221,11 @@ impl SinglePageSlice {
         self.view = None;
     }
 
+    fn threads(&self, pixels: usize) -> usize {
+        let cores = (self.pdf).with_dependent(|_, cache| cache.bands.budget.cores());
+        self.cost.threads(pixels, cores)
+    }
+
     fn render_strips(
         &mut self,
         width: u32,
@@ -231,7 +236,7 @@ impl SinglePageSlice {
         if validate::validate_dimensions(width, 1).is_err() {
             return Ok(None);
         }
-        let threads = self.cost.threads(width as usize * height as usize);
+        let threads = self.threads(width as usize * height as usize);
         let rows = height
             .div_ceil(threads as u32)
             .max(MIN_STRIP_ROWS)
@@ -369,11 +374,11 @@ mod tests {
             ..Cost::default()
         };
         let pixels = 4000 * 2000;
-        let most = cores().min(MAX_THREADS);
-        assert_eq!(page(1 << 20, 0).threads(pixels), most);
+        let most = MAX_THREADS;
+        assert_eq!(page(1 << 20, 0).threads(pixels, 8), most);
         // One path of six million segments takes 350 MiB on each thread.
-        assert_eq!(page(35 << 20, 0).threads(pixels), 1);
-        assert_eq!(page(15 << 20, 0).threads(pixels), most.min(3));
-        assert_eq!(page(usize::MAX, usize::MAX).threads(pixels), 1);
+        assert_eq!(page(35 << 20, 0).threads(pixels, 8), 1);
+        assert_eq!(page(15 << 20, 0).threads(pixels, 8), 3);
+        assert_eq!(page(usize::MAX, usize::MAX).threads(pixels, 8), 1);
     }
 }

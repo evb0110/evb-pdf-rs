@@ -602,6 +602,7 @@ impl Renderer<'_> {
                             ImageData::Luma(luma) => {
                                 if let Some(cropped) = resample_luma_hermite_region(
                                     self.global.level,
+                                    self.global.cores(),
                                     &self.global.hermite_cache,
                                     &luma.data,
                                     luma.width,
@@ -624,6 +625,7 @@ impl Renderer<'_> {
                             ImageData::Rgb(rgb) => {
                                 if let Some(cropped) = resample_rgb_hermite_region(
                                     self.global.level,
+                                    self.global.cores(),
                                     &self.global.hermite_cache,
                                     &rgb.data,
                                     rgb.width,
@@ -1695,6 +1697,7 @@ pub(super) fn resize_planes_with(
             let resized = if prefer_streaming_luma {
                 resample_luma_hermite_region(
                     global.level,
+                    global.cores(),
                     &global.hermite_cache,
                     &alpha.data,
                     img_width,
@@ -1713,6 +1716,7 @@ pub(super) fn resize_planes_with(
             let resized = if prefer_streaming_luma {
                 resample_luma_hermite_region(
                     global.level,
+                    global.cores(),
                     &global.hermite_cache,
                     &luma.data,
                     img_width,

@@ -482,8 +482,13 @@ impl SinglePageSlice {
             self.cached_linear_transforms.push(linear_key);
         }
 
-        let (warning_sink, stop) = self.pdf.with_dependent(|_, cache| {
-            (cache.bands.warning_sink(), cache.bands.budget.stop.clone())
+        let (warning_sink, stop, cores) = self.pdf.with_dependent(|_, cache| {
+            let budget = &cache.bands.budget;
+            (
+                cache.bands.warning_sink(),
+                budget.stop.clone(),
+                budget.picture_cores(),
+            )
         });
         let interp_settings = InterpreterSettings {
             render_content: RenderContent::PAGE,
@@ -491,6 +496,7 @@ impl SinglePageSlice {
             #[cfg(not(target_family = "wasm"))]
             system_fonts: SYSTEM_FONTS.get().cloned(),
             stop,
+            cores,
             ..InterpreterSettings::default()
         };
         let render_settings = HayroRenderSettings {

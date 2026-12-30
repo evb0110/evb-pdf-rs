@@ -24,6 +24,8 @@ pub(crate) struct ImageXObject<'a> {
     pub(crate) warning_sink: WarningSinkFn,
     /// EVB: ends the decoding early.
     pub(crate) stop: Stop,
+    /// EVB: threads that may convert its colors.
+    pub(crate) cores: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,6 +139,7 @@ impl<'a> ImageXObject<'a> {
             stream: stream.clone(),
             kind,
             stop: stop.clone(),
+            cores: 1,
         })
     }
 
@@ -189,6 +192,7 @@ impl<'a> ImageXObject<'a> {
 
         let image_xobject = Self {
             stop: context.settings.stop.clone(),
+            cores: context.settings.cores,
             ..self.clone()
         };
         let image = if self.kind.is_mask() {
