@@ -54,6 +54,8 @@ pub struct InterpreterSettings {
     pub render_content: RenderContent,
     /// Ends the interpretation early. The device then has only a part of the page.
     pub stop: crate::Stop,
+    /// Threads that may work on one picture.
+    pub cores: usize,
 }
 
 impl Default for InterpreterSettings {
@@ -75,6 +77,7 @@ impl Default for InterpreterSettings {
             warning_sink: Arc::new(|_| {}),
             render_content: RenderContent::all(),
             stop: crate::Stop::default(),
+            cores: 1,
         }
     }
 }

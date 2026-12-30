@@ -38,7 +38,7 @@ use hayro_interpret::hayro_syntax::object::dict::keys::{
 };
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Object, Stream};
 use hayro_interpret::hayro_syntax::Filter;
-use hayro_interpret::{ImageData, LumaData, RgbData, Stop};
+use hayro_interpret::{fill_rows, ImageData, LumaData, RgbData, Stop};
 use zlib_rs::{Inflate, InflateFlush, Status};
 
 const PRECISION: i32 = 15;
@@ -2811,6 +2811,7 @@ pub(crate) fn try_decode_flate_u8_raster(
 /// horizontal), touching only the source columns and rows that contribute to the crop.
 pub(crate) fn resample_luma_hermite_region(
     level: Level,
+    cores: usize,
     weights_cache: &RefCell<HermiteWeightsCache>,
     src: &[u8],
     src_w: u32,
@@ -2834,8 +2835,6 @@ pub(crate) fn resample_luma_hermite_region(
     if x0 >= x1 || y0 >= y1 || x1 > dw || y1 > dh || src.len() < sw.checked_mul(sh)? {
         return None;
     }
-    let out_w = x1 - x0;
-    let out_h = y1 - y0;
 
     let h_weights = if sw != dw {
         Some(weights_cache.borrow_mut().get_or_build(sw, dw, false)?)
@@ -2848,14 +2847,40 @@ pub(crate) fn resample_luma_hermite_region(
         None
     };
 
+    let (across, down) = (h_weights.as_deref(), v_weights.as_deref());
+    let row = x1 - x0;
+    let mut out = vec![0; row * (y1 - y0)];
+    fill_rows(&mut out, row, cores, |rows, part| {
+        let rows = y0 + rows.start..y0 + rows.end;
+        let done = hermite_luma(level, src, sw, across, down, x0..x1, rows);
+        part.copy_from_slice(&done);
+        Some(())
+    })?;
+    Some(out)
+}
+
+/// The columns and rows of a picture of `sw` columns that is resized with these
+/// weights, or keeps its size along an axis without any.
+pub(crate) fn hermite_luma(
+    level: Level,
+    src: &[u8],
+    sw: usize,
+    h_weights: Option<&HermiteWeights>,
+    v_weights: Option<&HermiteWeights>,
+    columns: std::ops::Range<usize>,
+    rows: std::ops::Range<usize>,
+) -> Vec<u8> {
+    let (x0, x1, y0, y1) = (columns.start, columns.end, rows.start, rows.end);
+    let out_w = x1 - x0;
+    let out_h = y1 - y0;
     let mut out = vec![0u8; out_w * out_h];
 
-    let Some(ref vw) = v_weights else {
-        let Some(ref hw) = h_weights else {
+    let Some(vw) = v_weights else {
+        let Some(hw) = h_weights else {
             for (oy, y) in (y0..y1).enumerate() {
                 out[oy * out_w..(oy + 1) * out_w].copy_from_slice(&src[y * sw + x0..y * sw + x1]);
             }
-            return Some(out);
+            return out;
         };
         let mut horiz_interleaved = Vec::new();
         let mut y_idx = y0;
@@ -2895,10 +2920,10 @@ pub(crate) fn resample_luma_hermite_region(
             y_idx += 1;
             oy += 1;
         }
-        return Some(out);
+        return out;
     };
 
-    let (sx_lo, sx_hi) = if let Some(ref hw) = h_weights {
+    let (sx_lo, sx_hi) = if let Some(hw) = h_weights {
         let first = hw.bounds[x0];
         let last = hw.bounds[x1 - 1];
         (first.start, (last.start + last.size).min(sw))
@@ -2907,7 +2932,7 @@ pub(crate) fn resample_luma_hermite_region(
     };
     let sx_span = sx_hi - sx_lo;
 
-    if let Some(ref hw) = h_weights {
+    if let Some(hw) = h_weights {
         let ks = hw.kernel_size;
         let h_slice = &hw.weights[x0 * ks..x1 * ks];
         let mut vert_batch = vec![0u8; sx_span * 4];
@@ -2976,7 +3001,7 @@ pub(crate) fn resample_luma_hermite_region(
         }
     }
 
-    Some(out)
+    out
 }
 
 /// 2-row-simultaneous horizontal Hermite pass on `x0..x1` of interleaved `Rgb8`
@@ -3265,6 +3290,7 @@ fn convolve_horiz_rgb_row_range(
 /// horizontal), touching only the source columns and rows that contribute to the crop.
 pub(crate) fn resample_rgb_hermite_region(
     level: Level,
+    cores: usize,
     weights_cache: &RefCell<HermiteWeightsCache>,
     src: &[u8],
     src_w: u32,
@@ -3285,13 +3311,14 @@ pub(crate) fn resample_rgb_hermite_region(
         crop.2 as usize,
         crop.3 as usize,
     );
-    let src_stride = sw.checked_mul(3)?;
-    if x0 >= x1 || y0 >= y1 || x1 > dw || y1 > dh || src.len() < src_stride.checked_mul(sh)? {
+    if x0 >= x1
+        || y0 >= y1
+        || x1 > dw
+        || y1 > dh
+        || src.len() < sw.checked_mul(3)?.checked_mul(sh)?
+    {
         return None;
     }
-    let out_w = x1 - x0;
-    let out_h = y1 - y0;
-    let out_stride = out_w * 3;
 
     let h_weights = if sw != dw {
         Some(weights_cache.borrow_mut().get_or_build(sw, dw, false)?)
@@ -3304,15 +3331,43 @@ pub(crate) fn resample_rgb_hermite_region(
         None
     };
 
+    let (across, down) = (h_weights.as_deref(), v_weights.as_deref());
+    let row = (x1 - x0) * 3;
+    let mut out = vec![0; row * (y1 - y0)];
+    fill_rows(&mut out, row, cores, |rows, part| {
+        let rows = y0 + rows.start..y0 + rows.end;
+        let done = hermite_rgb(level, src, sw, across, down, x0..x1, rows);
+        part.copy_from_slice(&done);
+        Some(())
+    })?;
+    Some(out)
+}
+
+/// The columns and rows of a picture of `sw` columns that is resized with these
+/// weights, or keeps its size along an axis without any.
+pub(crate) fn hermite_rgb(
+    level: Level,
+    src: &[u8],
+    sw: usize,
+    h_weights: Option<&HermiteWeights>,
+    v_weights: Option<&HermiteWeights>,
+    columns: std::ops::Range<usize>,
+    rows: std::ops::Range<usize>,
+) -> Vec<u8> {
+    let (x0, x1, y0, y1) = (columns.start, columns.end, rows.start, rows.end);
+    let out_w = x1 - x0;
+    let out_h = y1 - y0;
+    let src_stride = sw * 3;
+    let out_stride = out_w * 3;
     let mut out = vec![0u8; out_stride * out_h];
 
-    let Some(ref vw) = v_weights else {
-        let Some(ref hw) = h_weights else {
+    let Some(vw) = v_weights else {
+        let Some(hw) = h_weights else {
             for (oy, y) in (y0..y1).enumerate() {
                 out[oy * out_stride..(oy + 1) * out_stride]
                     .copy_from_slice(&src[y * src_stride + x0 * 3..y * src_stride + x1 * 3]);
             }
-            return Some(out);
+            return out;
         };
         let mut y_idx = y0;
         let mut oy = 0usize;
@@ -3350,10 +3405,10 @@ pub(crate) fn resample_rgb_hermite_region(
             y_idx += 1;
             oy += 1;
         }
-        return Some(out);
+        return out;
     };
 
-    let (sx_lo, sx_hi) = if let Some(ref hw) = h_weights {
+    let (sx_lo, sx_hi) = if let Some(hw) = h_weights {
         let first = hw.bounds[x0];
         let last = hw.bounds[x1 - 1];
         (first.start, (last.start + last.size).min(sw))
@@ -3364,7 +3419,7 @@ pub(crate) fn resample_rgb_hermite_region(
     let byte_hi = sx_hi * 3;
     let byte_span = byte_hi - byte_lo;
 
-    if let Some(ref hw) = h_weights {
+    if let Some(hw) = h_weights {
         let mut vert_batch = vec![0u8; byte_span * 4];
         let mut y_idx = y0;
         let mut oy = 0usize;
@@ -3411,7 +3466,7 @@ pub(crate) fn resample_rgb_hermite_region(
         }
     }
 
-    Some(out)
+    out
 }
 
 #[cfg(test)]
@@ -3463,7 +3518,8 @@ mod tests {
             let level = Level::new();
             let cache = RefCell::new(HermiteWeightsCache::default());
             let got_luma =
-                resample_luma_hermite_region(level, &cache, &luma, sw, sh, dw, dh, crop).unwrap();
+                resample_luma_hermite_region(level, 2, &cache, &luma, sw, sh, dw, dh, crop)
+                    .unwrap();
             let (x0, y0, x1, y1) = (
                 crop.0 as usize,
                 crop.1 as usize,
@@ -3498,7 +3554,7 @@ mod tests {
             )
             .unwrap();
             let got_rgb =
-                resample_rgb_hermite_region(level, &cache, &rgb, sw, sh, dw, dh, crop).unwrap();
+                resample_rgb_hermite_region(level, 2, &cache, &rgb, sw, sh, dw, dh, crop).unwrap();
             for (oy, y) in (y0..y1).enumerate() {
                 assert_eq!(
                     &got_rgb[oy * cw * 3..(oy + 1) * cw * 3],

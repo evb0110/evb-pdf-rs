@@ -121,6 +121,15 @@ impl ImageBudget {
         !cfg!(target_family = "wasm") && self.job
     }
 
+    /// Threads for one picture. A job draws a page on each core already.
+    pub(crate) fn cores(&self) -> usize {
+        if self.is_job() {
+            1
+        } else {
+            crate::cores()
+        }
+    }
+
     /// Marks a picture of the job that may lack detail.
     pub(crate) fn note_less_detail(&self) {
         #[cfg(not(target_family = "wasm"))]

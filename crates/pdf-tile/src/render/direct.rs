@@ -1372,6 +1372,7 @@ impl<'a> TileDevice<'a> {
             DecodedRaster::Standard { image, .. } => match image {
                 ImageData::Luma(luma) => resample_luma_hermite_region(
                     self.global.level,
+                    self.global.cores(),
                     &self.global.hermite_cache,
                     &luma.data,
                     luma.width,
@@ -1387,6 +1388,7 @@ impl<'a> TileDevice<'a> {
                 }),
                 ImageData::Rgb(rgb) => resample_rgb_hermite_region(
                     self.global.level,
+                    self.global.cores(),
                     &self.global.hermite_cache,
                     &rgb.data,
                     rgb.width,
@@ -1753,6 +1755,7 @@ impl<'a> TileDevice<'a> {
             ),
             DecodedStencil::Luma(luma) => resample_luma_hermite_region(
                 self.global.level,
+                self.global.cores(),
                 &self.global.hermite_cache,
                 &luma.data,
                 luma.width,
