@@ -487,7 +487,7 @@ impl SinglePageSlice {
             (
                 cache.bands.warning_sink(),
                 budget.stop.clone(),
-                budget.cores(),
+                budget.picture_cores(),
             )
         });
         let interp_settings = InterpreterSettings {

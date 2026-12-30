@@ -130,7 +130,7 @@ pub(crate) struct GlobalState {
 impl GlobalState {
     /// Threads that may work on one picture.
     fn cores(&self) -> usize {
-        self.bands.budget.cores()
+        self.bands.budget.picture_cores()
     }
 
     pub(crate) fn new(cache: &RenderCache<'_>, settings: &RenderSettings) -> Self {
