@@ -713,6 +713,9 @@ impl Bands {
         let data = jpeg::data(stream, layout);
         let mut decoder = jpeg::decoder(&data, layout, &self.budget.stop)?;
         if decoder.info().is_some_and(|info| info.sof.is_progressive()) {
+            if self.budget.is_job() {
+                return Ok(false);
+            }
             // Scanline output preserves a second set of i16 coefficients for
             // incremental scans. Scaled output keeps one plus i16 planes and RGB.
             let planes = decoder
