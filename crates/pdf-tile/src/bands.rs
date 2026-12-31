@@ -42,7 +42,8 @@ struct FileImage {
 #[derive(Clone, Default)]
 pub struct ImageBudget {
     max_bytes: usize,
-    scan_bytes: usize,
+    scan_work_bytes: usize,
+    picture_bytes: usize,
     pub(crate) cache_bytes: Option<usize>,
     pub(crate) content_bytes: usize,
     job: bool,
@@ -60,7 +61,8 @@ impl ImageBudget {
     pub fn new(max_bytes: usize, cancelled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self {
             max_bytes,
-            scan_bytes: 0,
+            scan_work_bytes: 0,
+            picture_bytes: 0,
             cache_bytes: None,
             content_bytes: 0,
             job: false,
@@ -76,24 +78,31 @@ impl ImageBudget {
     /// A single direct draw cannot replay a plane through arbitrary Forms.
     #[must_use]
     pub fn with_scan_bytes(mut self, bytes: usize) -> Self {
-        self.scan_bytes = bytes;
+        self.scan_work_bytes = bytes;
+        self
+    }
+
+    /// Peak memory for a direct picture, independent of cumulative row work.
+    #[must_use]
+    pub fn with_picture_bytes(mut self, bytes: usize) -> Self {
+        self.picture_bytes = bytes;
         self
     }
 
     /// Whether the host supports preparing scans from a bounded file range.
     pub fn accepts_file_scans(&self) -> bool {
-        !cfg!(any(target_family = "wasm", target_os = "android")) && self.scan_bytes != 0
+        !cfg!(any(target_family = "wasm", target_os = "android")) && self.scan_work_bytes != 0
     }
 
     /// Share the same limit between the slice writer and its consumer.
     #[must_use]
     pub fn slice_bytes(&self) -> usize {
-        (self.scan_bytes / 8).max(crate::MAX_PDF_BYTES)
+        (self.picture_bytes / 8).max(crate::MAX_PDF_BYTES)
     }
 
     /// Leave room for the page slice and the visible pixmap.
     pub(crate) fn codec_bytes(&self) -> usize {
-        self.scan_bytes
+        self.picture_bytes
             .saturating_sub(self.slice_bytes() + MAX_IMAGE_DECODED_BYTES)
     }
 
@@ -139,7 +148,7 @@ impl ImageBudget {
             // One direct scan is read a row at a time, as on the desktop.
             // Keep `max_bytes` at 0 (the 0.2.0 value) so non-direct images
             // inside Forms keep their ordinary size limits in jobs.
-            scan_bytes: 320 << 20,
+            scan_work_bytes: 320 << 20,
             ..Self::default().with_content_bytes(256 << 20)
         }
     }
@@ -488,7 +497,7 @@ impl Bands {
     pub fn new(budget: ImageBudget) -> Self {
         Self {
             remaining: Cell::new(budget.max_bytes),
-            scan_remaining: Cell::new(budget.scan_bytes),
+            scan_remaining: Cell::new(budget.scan_work_bytes),
             pixmap_bytes: Cell::new(0),
             inflater: RefCell::new(Inflater::new(budget.stop.clone())),
             budget,
@@ -591,7 +600,8 @@ impl Bands {
         // Keep the validation result only for the allowance that admitted it.
         if budget.file.is_some()
             || self.budget.max_bytes != budget.max_bytes
-            || self.budget.scan_bytes != budget.scan_bytes
+            || self.budget.scan_work_bytes != budget.scan_work_bytes
+            || self.budget.picture_bytes != budget.picture_bytes
             || self.budget.cache_bytes != budget.cache_bytes
             || self.budget.content_bytes != budget.content_bytes
         {
@@ -641,7 +651,7 @@ impl Bands {
 
     pub fn begin_tile(&self) {
         self.remaining.set(self.budget.max_bytes);
-        self.scan_remaining.set(self.budget.scan_bytes);
+        self.scan_remaining.set(self.budget.scan_work_bytes);
         self.pixmap_bytes.set(0);
     }
 
@@ -713,9 +723,6 @@ impl Bands {
         let data = jpeg::data(stream, layout);
         let mut decoder = jpeg::decoder(&data, layout, &self.budget.stop)?;
         if decoder.info().is_some_and(|info| info.sof.is_progressive()) {
-            if self.budget.is_job() {
-                return Ok(false);
-            }
             // Scanline output preserves a second set of i16 coefficients for
             // incremental scans. Scaled output keeps one plus i16 planes and RGB.
             let planes = decoder
@@ -785,7 +792,7 @@ impl Bands {
                     .budget
                     .file
                     .as_ref()
-                    .is_some_and(|file| file.len > self.budget.scan_bytes))
+                    .is_some_and(|file| file.len > self.budget.scan_work_bytes))
         {
             return Err(too_large("Invalid file-backed scan"));
         }

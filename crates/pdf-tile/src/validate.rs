@@ -1665,7 +1665,6 @@ fn jpx_level(
     let dict = stream.dict();
     if (w, h) != size
         || components > 4
-        || budget.is_job()
         || DISALLOWED_SCAN_KEYS
             .iter()
             .any(|key| dict.contains_key(key))
