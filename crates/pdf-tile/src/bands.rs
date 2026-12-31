@@ -142,13 +142,14 @@ impl ImageBudget {
     /// a gigabyte to draw, so opening one waits until no other thread has one
     /// open. A thread must not open a second page while it holds the first.
     #[must_use]
-    pub fn for_job() -> Self {
+    pub fn for_job(picture_bytes: usize) -> Self {
         Self {
             job: true,
             // One direct scan is read a row at a time, as on the desktop.
             // Keep `max_bytes` at 0 (the 0.2.0 value) so non-direct images
             // inside Forms keep their ordinary size limits in jobs.
-            scan_work_bytes: 320 << 20,
+            picture_bytes,
+            scan_work_bytes: picture_bytes.max(320 << 20),
             ..Self::default().with_content_bytes(256 << 20)
         }
     }
@@ -738,6 +739,8 @@ impl Bands {
             let limit = self.budget.codec_bytes() as u64;
             let divisor = if 2 * coefficients <= limit {
                 1
+            } else if self.budget.is_job() {
+                return Err(too_large("Progressive JPEG exceeds the picture budget"));
             } else {
                 [2, 4, 8]
                     .into_iter()

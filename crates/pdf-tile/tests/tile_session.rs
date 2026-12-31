@@ -1563,7 +1563,7 @@ fn damaged_flate_scans_draw_their_good_rows_in_every_path() {
         (
             5000,
             5000,
-            vec![ImageBudget::for_job(), ImageBudget::default()],
+            vec![ImageBudget::for_job(320 << 20), ImageBudget::default()],
         ),
     ] {
         let dict = format!("/Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode");
@@ -1629,7 +1629,7 @@ fn only_a_page_that_draws_a_partial_picture_is_partial() {
                 &[draw],
                 "/XObject << /Whole 1 0 R /Cut 2 0 R /Form 3 0 R >>",
             ),
-            ImageBudget::for_job(),
+            ImageBudget::for_job(320 << 20),
         )
         .unwrap();
         let matrix = [2., 0., 0., -2., 0., 200.];
@@ -2421,7 +2421,9 @@ fn a_drawing_with_too_many_layers_for_one_tile_is_drawn_in_halves() {
 #[test]
 fn jobs_open_one_page_beyond_the_default_limits_at_a_time() {
     use std::{sync::mpsc, thread, time::Duration};
-    let open = |pdf: Vec<u8>| SinglePageSlice::open_with_image_budget(pdf, ImageBudget::for_job());
+    let open = |pdf: Vec<u8>| {
+        SinglePageSlice::open_with_image_budget(pdf, ImageBudget::for_job(320 << 20))
+    };
     let mut b = MiniPdfBuilder::new();
     let content = b.add_obj(stream_obj("", b"0 0 10 10 re f"));
     let plane = flate_plane(48_000_000, 200);
@@ -2497,7 +2499,7 @@ fn a_jpeg_with_deferred_height_must_fit_its_image_dictionary_before_decoding() {
         "/Width 128 /Height 128 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode";
     for budget in [
         ImageBudget::new(128 << 20, || false),
-        ImageBudget::for_job(),
+        ImageBudget::for_job(320 << 20),
     ] {
         let error =
             SinglePageSlice::open_with_image_budget(direct_scan(dict, frame, SCAN_DRAW), budget)
@@ -2530,7 +2532,7 @@ fn a_jpeg_with_deferred_height_draws_every_row_of_a_real_picture() {
         .and_then(Rendered::complete)
         .unwrap()
     };
-    let reference = render(original, ImageBudget::for_job());
+    let reference = render(original, ImageBudget::for_job(320 << 20));
     assert!(pixel_at(&reference, 100, 50, 5)[0] > 200);
     assert!(pixel_at(&reference, 100, 50, 98)[2] > 200);
     for dnl in [true, false] {
@@ -2540,7 +2542,7 @@ fn a_jpeg_with_deferred_height_draws_every_row_of_a_real_picture() {
         }
         for budget in [
             ImageBudget::new(128 << 20, || false),
-            ImageBudget::for_job(),
+            ImageBudget::for_job(320 << 20),
         ] {
             let actual = render(&data, budget);
             assert!(actual == reference, "DNL present: {dnl}");
@@ -2656,7 +2658,7 @@ fn a_highlight_over_a_streamed_scan_keeps_the_scan_and_the_mark_in_each_tile() {
     let gs = "/ExtGState << /GS << /BM /Multiply /ca 1 >> >>";
     let draw = MARK_WRAPPER;
     let desktop = || ImageBudget::new(128 << 20, || false).with_scan_bytes(320 << 20);
-    for budget in [desktop(), ImageBudget::for_job()] {
+    for budget in [desktop(), ImageBudget::for_job(320 << 20)] {
         let mut page = open(paint, gs, draw, budget).unwrap();
         let mut joined = Vec::new();
         for y in [100., 50.] {
@@ -2733,7 +2735,7 @@ fn a_markup_appearance_over_a_streamed_scan_admits_underlines_and_nested_forms()
         &[SCAN_DRAW, MARK_WRAPPER],
         "/XObject << /Scan 1 0 R /Mark 2 0 R >>",
     );
-    for budget in [desktop(), ImageBudget::for_job()] {
+    for budget in [desktop(), ImageBudget::for_job(320 << 20)] {
         let mut page = SinglePageSlice::open_with_image_budget(underline_pdf.clone(), budget)
             .expect("bounded underline over scan should open");
         let pixels = page
@@ -2814,7 +2816,7 @@ fn a_markup_appearance_over_a_streamed_scan_admits_underlines_and_nested_forms()
         .unwrap()
     };
     let desktop_px = render_unmarked(desktop());
-    let job_px = render_unmarked(ImageBudget::for_job());
+    let job_px = render_unmarked(ImageBudget::for_job(320 << 20));
     assert_eq!(desktop_px, job_px);
     assert_eq!(pixel_at(&desktop_px, 100, 50, 50), [255, 255, 255, 255]);
     assert_eq!(pixel_at(&desktop_px, 100, 25, 50), [0, 0, 0, 255]);
@@ -3109,11 +3111,11 @@ fn a_foreign_form_or_unbounded_caller_state_beside_a_scan_is_refused() {
 fn a_large_flate_picture_inside_a_form_is_refused_in_a_job() {
     let plane = flate_plane(6000 * 4000 * 3, 0);
     let pdf = placed_photo(&plane, None);
-    // In 0.2.0, ImageBudget::for_job() keeps max_bytes at 0 so large Flate
+    // In 0.2.0, ImageBudget::for_job(320 << 20) keeps max_bytes at 0 so large Flate
     // pictures inside Forms are refused rather than admitted through the
     // non-direct Bands::admit branch.
     assert_eq!(
-        SinglePageSlice::open_with_image_budget(pdf.clone(), ImageBudget::for_job())
+        SinglePageSlice::open_with_image_budget(pdf.clone(), ImageBudget::for_job(320 << 20))
             .unwrap_err()
             .code,
         NativeErrorCode::TooLarge
@@ -3452,7 +3454,8 @@ fn codec_data(name: &str) -> Vec<u8> {
 /// Whether a job may write the page. Every way to draw it must agree.
 fn job_accepts(pdf: Vec<u8>) -> bool {
     let mut page =
-        SinglePageSlice::open_with_image_budget(pdf, evb_pdf_tile::ImageBudget::for_job()).unwrap();
+        SinglePageSlice::open_with_image_budget(pdf, evb_pdf_tile::ImageBudget::for_job(320 << 20))
+            .unwrap();
     let matrix = [1., 0., 0., -1., 0., 100.];
     let white = TileBackground::OpaqueWhite;
     let mut whole = || match page
@@ -3557,9 +3560,11 @@ fn jpeg_verdict(jpeg: &[u8], (width, height): (u32, u32)) -> Result<bool, ()> {
     );
     let page = scan_pdf(&[&image], &[SCAN_DRAW], "/XObject << /Scan 1 0 R >>");
     let accepted = job_accepts(page.clone());
-    let mut page =
-        SinglePageSlice::open_with_image_budget(page, evb_pdf_tile::ImageBudget::for_job())
-            .unwrap();
+    let mut page = SinglePageSlice::open_with_image_budget(
+        page,
+        evb_pdf_tile::ImageBudget::for_job(320 << 20),
+    )
+    .unwrap();
     assert!(!page.may_lack_detail());
     let (white, matrix) = (TileBackground::OpaqueWhite, [1., 0., 0., -1., 0., 100.]);
     let _ = page.render_tile(100, 100, white, matrix).unwrap();
@@ -3799,7 +3804,8 @@ fn a_job_refuses_a_page_without_its_unreadable_picture() {
 
 fn job_tile(pdf: Vec<u8>, size: u32) -> Rendered {
     let mut page =
-        SinglePageSlice::open_with_image_budget(pdf, evb_pdf_tile::ImageBudget::for_job()).unwrap();
+        SinglePageSlice::open_with_image_budget(pdf, evb_pdf_tile::ImageBudget::for_job(320 << 20))
+            .unwrap();
     page.render_tile(
         size,
         size,

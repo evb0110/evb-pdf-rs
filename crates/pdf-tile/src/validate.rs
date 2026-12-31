@@ -289,8 +289,10 @@ pub(crate) fn validate_page_resources(
     };
     let (page_content_bytes, drawing) = measured?;
     budget.charge_content(page_content_bytes)?;
+    let large_scan = budget.max_image_pixels > MAX_IMAGE_PIXELS || budget.large_scan.is_some();
     if large_page_turn.is_none()
-        && (budget.content_bytes > MAX_CONTENT_STREAM_BYTES
+        && (large_scan
+            || budget.content_bytes > MAX_CONTENT_STREAM_BYTES
             || budget.total_decoded_bytes > MAX_TOTAL_DECODED_BYTES
             || budget.total_image_decoded_bytes > MAX_TOTAL_IMAGE_DECODED_BYTES)
     {
@@ -301,9 +303,7 @@ pub(crate) fn validate_page_resources(
     } else {
         budget.content_bytes
     };
-    if (budget.max_image_pixels > MAX_IMAGE_PIXELS || budget.large_scan.is_some())
-        && (drawing.is_some() || !bounded_scan_draws(page, budget.large_scan))
-    {
+    if large_scan && (drawing.is_some() || !bounded_scan_draws(page, budget.large_scan)) {
         return Err(too_large(
             "High-resolution scan requires one direct image draw on a bounded page",
         ));
@@ -1675,6 +1675,9 @@ fn jpx_level(
     let limit = budget.codec_bytes() / (5 * components + 10);
     let mut step = 1u32;
     while w.div_ceil(step) as usize * h.div_ceil(step) as usize > limit {
+        if budget.is_job() {
+            return None;
+        }
         step = step.checked_mul(2)?;
     }
     let target = ((w / step).max(1), (h / step).max(1));
