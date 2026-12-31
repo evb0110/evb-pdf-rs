@@ -2296,7 +2296,7 @@ fn a_view_of_a_drawing_draws_the_same_tiles_as_single_requests() {
 }
 
 #[test]
-fn exact_text_follows_fractional_positions_without_changing_the_default_view() {
+fn exact_placement_follows_fractional_positions_without_changing_the_default_view() {
     let mut b = MiniPdfBuilder::new();
     let text = b.add_obj(stream_obj("", b"BT /F 12 Tf 5 60 Td (Reading) Tj ET"));
     let pdf = finish_drawing(
@@ -2314,7 +2314,7 @@ fn exact_text_follows_fractional_positions_without_changing_the_default_view() {
     };
     let matrix = [2., 0., 0., -2., 0., 200.];
     let original = page.render_tile(160, 120, white, matrix).unwrap();
-    let mut draw = |exact_text: bool, dy: f64| {
+    let mut draw = |exact_placement: bool, dy: f64| {
         let mut at = matrix;
         at[5] += dy;
         page.render_view_tile(
@@ -2322,7 +2322,7 @@ fn exact_text_follows_fractional_positions_without_changing_the_default_view() {
             120,
             TileOptions {
                 background: white,
-                exact_text,
+                exact_placement,
             },
             at,
             view,
@@ -2530,6 +2530,54 @@ fn direct_scan(dict: &str, data: &[u8], draw: &str) -> Vec<u8> {
         &[draw],
         "/XObject << /Scan 1 0 R >>",
     )
+}
+
+#[test]
+fn a_reduced_scan_keeps_its_position_against_the_page() {
+    let mut data = vec![255; 400 * 400];
+    for row in data.chunks_exact_mut(400) {
+        row[270..290].fill(0);
+    }
+    let pdf = direct_scan(
+        "/Width 400 /Height 400 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        &data,
+        "q 100 0 0 100 0 0 cm /Scan Do Q",
+    );
+    let mut page = SinglePageSlice::open(pdf).unwrap();
+    let mut draw = |width: f64, x: f64, exact_placement| {
+        let scale = width / 100.;
+        let options = TileOptions {
+            background: TileBackground::OpaqueWhite,
+            exact_placement,
+        };
+        page.render_tile(
+            width.ceil() as u32,
+            1,
+            options,
+            [scale, 0., 0., -scale, x, width],
+        )
+        .unwrap()
+        .complete()
+        .unwrap()
+    };
+    for width in [400., 200., 100.] {
+        assert_eq!(draw(width, 0., false), draw(width, 0., true));
+    }
+    let width = 151.2;
+    let original = draw(width, 0., false);
+    for x in [0., 0.37, 0.79] {
+        let row = draw(width, x, true);
+        let mut mass = 0.;
+        let mut moment = 0.;
+        for (x, pixel) in row.chunks_exact(4).enumerate() {
+            let ink = f64::from(255 - pixel[0]);
+            mass += ink;
+            moment += ink * (x as f64 + 0.5);
+        }
+        let center = moment / mass;
+        assert!((center - x - width * 0.7).abs() < 0.1, "{x} {center}");
+    }
+    assert_eq!(original, draw(width, 0., false));
 }
 
 #[test]

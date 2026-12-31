@@ -46,7 +46,7 @@ use super::image::{
 use super::image_cache::{DecodedRaster, DecodedStencil, DrawnImage, DrawnKey, DrawnPixels};
 use super::resample::{
     resample_luma_hermite_region, resample_packed_bilevel_hermite_region,
-    resample_rgb_hermite_region,
+    resample_rgb_hermite_region, Axis,
 };
 use super::{convert_blend_mode, GlobalState, RenderCache, RenderSettings, Renderer};
 use crate::TileBackground;
@@ -360,8 +360,9 @@ struct CapturedImage {
 }
 
 enum VelloWholeFallback {
-    PackedRaster(Rc<DecodedRaster>),
+    PackedRaster(Rc<DecodedRaster>, (Axis, Axis)),
     PackedStencil {
+        extent: (Axis, Axis),
         decoded: Rc<DecodedStencil>,
         color: [u8; 3],
     },
@@ -569,140 +570,75 @@ impl<'a> TileDevice<'a> {
                 let is_stencil = image.source.is_stencil();
                 let materialized = if let Some(fallback) = image.vello_whole_fallback {
                     let (w, h) = image.full_size;
-                    match fallback {
-                        VelloWholeFallback::PackedRaster(decoded) => {
-                            let DecodedRaster::PackedGray(packed) = &*decoded else {
+                    let (packed, extent, color) = match &fallback {
+                        VelloWholeFallback::PackedRaster(decoded, extent) => {
+                            let DecodedRaster::PackedGray(packed) = &**decoded else {
                                 unreachable!("only PackedGray uses PackedRaster fallback");
                             };
-                            let resized = resample_packed_bilevel_hermite_region(
-                                self.global.level,
-                                &self.global.hermite_cache,
-                                packed,
-                                w,
-                                h,
-                                None,
-                                &self.global.bands.budget.stop,
-                            )
-                            .unwrap_or_else(|| {
-                                let full = expand_packed_to_luma(packed);
-                                let full_luma = hayro_interpret::LumaData {
-                                    data: full,
-                                    width: packed.width,
-                                    height: packed.height,
-                                    interpolate: packed.interpolate,
-                                    scale_factors: packed.scale_factors,
-                                };
-                                let plan = plan_packed_at(
-                                    self.global,
-                                    image.transform,
-                                    false,
-                                    packed,
-                                    false,
-                                );
-                                match resize_planes_with(
-                                    self.global,
-                                    &RenderImageData::Luma(&full_luma),
-                                    None,
-                                    &ImagePlan {
-                                        size: (w, h),
-                                        ..plan
-                                    },
-                                ) {
-                                    Planes::Luma(data) => data,
-                                    _ => unreachable!(),
-                                }
-                            });
-                            let rgba = ImagePlanes::Luma(&resized).expand(
-                                self.global.level,
-                                w,
-                                0,
-                                0,
-                                w,
-                                h,
-                            );
-                            Some((
-                                Arc::new(Pixmap::from_parts(
-                                    rgba,
-                                    w as u16,
-                                    h as u16,
-                                    PixelMetadata {
-                                        may_have_transparency: false,
-                                        ..Default::default()
-                                    },
-                                )),
-                                image.transform,
-                            ))
+                            (packed, *extent, None)
                         }
-                        VelloWholeFallback::PackedStencil { decoded, color } => {
-                            let DecodedStencil::Packed(packed) = &*decoded else {
+                        VelloWholeFallback::PackedStencil {
+                            decoded,
+                            color,
+                            extent,
+                        } => {
+                            let DecodedStencil::Packed(packed) = &**decoded else {
                                 unreachable!("only Packed uses PackedStencil fallback");
                             };
-                            let resized = resample_packed_bilevel_hermite_region(
-                                self.global.level,
-                                &self.global.hermite_cache,
-                                packed,
-                                w,
-                                h,
-                                None,
-                                &self.global.bands.budget.stop,
-                            )
-                            .unwrap_or_else(|| {
-                                let full = expand_packed_to_luma(packed);
-                                let full_luma = hayro_interpret::LumaData {
-                                    data: full,
-                                    width: packed.width,
-                                    height: packed.height,
-                                    interpolate: packed.interpolate,
-                                    scale_factors: packed.scale_factors,
-                                };
-                                let solid = SolidColorImage {
-                                    color,
-                                    width: packed.width,
-                                    height: packed.height,
-                                    interpolate: packed.interpolate,
-                                };
-                                let plan = plan_packed_at(
-                                    self.global,
-                                    image.transform,
-                                    false,
-                                    packed,
-                                    true,
-                                );
-                                match resize_planes_with(
-                                    self.global,
-                                    &RenderImageData::Solid(solid),
-                                    Some(&full_luma),
-                                    &ImagePlan {
-                                        size: (w, h),
-                                        ..plan
-                                    },
-                                ) {
-                                    Planes::SolidAlpha(_, data) => data,
-                                    _ => unreachable!(),
-                                }
-                            });
-                            let rgba = ImagePlanes::SolidAlpha(color, &resized).expand(
-                                self.global.level,
-                                w,
-                                0,
-                                0,
-                                w,
-                                h,
-                            );
-                            Some((
-                                Arc::new(Pixmap::from_parts(
-                                    rgba,
-                                    w as u16,
-                                    h as u16,
-                                    PixelMetadata {
-                                        may_have_transparency: true,
-                                        ..Default::default()
-                                    },
-                                )),
-                                image.transform,
-                            ))
+                            (packed, *extent, Some(*color))
                         }
-                    }
+                    };
+                    // Both a mask and a grey image sample one plane. Apply the
+                    // stencil colour only when expanding the resampled alpha.
+                    let resized = resample_packed_bilevel_hermite_region(
+                        self.global.level,
+                        &self.global.hermite_cache,
+                        packed,
+                        extent,
+                        None,
+                        &self.global.bands.budget.stop,
+                    )
+                    .unwrap_or_else(|| {
+                        let full_luma = hayro_interpret::LumaData {
+                            data: expand_packed_to_luma(packed),
+                            width: packed.width,
+                            height: packed.height,
+                            interpolate: packed.interpolate,
+                            scale_factors: packed.scale_factors,
+                        };
+                        let plan =
+                            plan_packed_at(self.global, image.transform, false, packed, is_stencil);
+                        match resize_planes_with(
+                            self.global,
+                            &RenderImageData::Luma(&full_luma),
+                            None,
+                            &ImagePlan {
+                                size: (w, h),
+                                extent,
+                                ..plan
+                            },
+                        ) {
+                            Planes::Luma(data) => data,
+                            _ => unreachable!(),
+                        }
+                    });
+                    let planes = match color {
+                        Some(rgb) => ImagePlanes::SolidAlpha(rgb, &resized),
+                        None => ImagePlanes::Luma(&resized),
+                    };
+                    let rgba = planes.expand(self.global.level, w, 0, 0, w, h);
+                    Some((
+                        Arc::new(Pixmap::from_parts(
+                            rgba,
+                            w as u16,
+                            h as u16,
+                            PixelMetadata {
+                                may_have_transparency: is_stencil,
+                                ..Default::default()
+                            },
+                        )),
+                        image.transform,
+                    ))
                 } else {
                     let vello_transform = if image.crop_offset == (0, 0) {
                         image.transform
@@ -984,7 +920,15 @@ impl<'a> TileDevice<'a> {
         let target = (target_width, target_height);
 
         let key = self.global.image_cache.borrow_mut().key(&r, target);
-        let drawn_key = key.map(|key| DrawnKey::new(key, transform, false));
+        let drawn_key = key.map(|key| {
+            DrawnKey::new(
+                key,
+                transform,
+                false,
+                self.global.image_phase(transform),
+                None,
+            )
+        });
         let drawn = drawn_key.and_then(|key| self.global.image_cache.borrow_mut().drawn(key));
         if let Some(drawn) = drawn {
             let final_transform = transform * drawn.scale * drawn.additional;
@@ -1182,8 +1126,7 @@ impl<'a> TileDevice<'a> {
                         self.global.level,
                         &self.global.hermite_cache,
                         packed,
-                        w,
-                        h,
+                        plan.extent,
                         None,
                         &self.global.bands.budget.stop,
                     )
@@ -1359,8 +1302,7 @@ impl<'a> TileDevice<'a> {
                 self.global.level,
                 &self.global.hermite_cache,
                 packed,
-                plan.size.0,
-                plan.size.1,
+                plan.extent,
                 Some((x0, y0, x1, y1)),
                 &self.global.bands.budget.stop,
             )
@@ -1377,8 +1319,7 @@ impl<'a> TileDevice<'a> {
                     &luma.data,
                     luma.width,
                     luma.height,
-                    plan.size.0,
-                    plan.size.1,
+                    plan.extent,
                     (x0, y0, x1, y1),
                 )
                 .map(|data| DirectSource::OwnedLuma {
@@ -1393,8 +1334,7 @@ impl<'a> TileDevice<'a> {
                     &rgb.data,
                     rgb.width,
                     rgb.height,
-                    plan.size.0,
-                    plan.size.1,
+                    plan.extent,
                     (x0, y0, x1, y1),
                 )
                 .map(|data| DirectSource::OwnedRgb {
@@ -1412,8 +1352,8 @@ impl<'a> TileDevice<'a> {
             return;
         };
 
-        let vello_whole_fallback =
-            (use_packed_roi && plan.whole).then_some(VelloWholeFallback::PackedRaster(decoded));
+        let vello_whole_fallback = (use_packed_roi && plan.whole)
+            .then_some(VelloWholeFallback::PackedRaster(decoded, plan.extent));
         let pending_drawn_cache = if use_packed_roi && plan.whole {
             drawn_key.map(|k| (k, scale, plan.additional_transform))
         } else {
@@ -1482,7 +1422,15 @@ impl<'a> TileDevice<'a> {
         let target = (target_width, target_height);
 
         let key = self.global.image_cache.borrow_mut().stencil_key(&s, target);
-        let drawn_key = key.map(|k| DrawnKey::new_stencil(k, transform, rgb, false));
+        let drawn_key = key.map(|k| {
+            DrawnKey::new(
+                k,
+                transform,
+                false,
+                self.global.image_phase(transform),
+                Some(rgb),
+            )
+        });
         let drawn = drawn_key.and_then(|k| self.global.image_cache.borrow_mut().drawn(k));
         if let Some(drawn) = drawn {
             let final_transform = transform * drawn.scale * drawn.additional;
@@ -1638,8 +1586,7 @@ impl<'a> TileDevice<'a> {
                     self.global.level,
                     &self.global.hermite_cache,
                     packed,
-                    w,
-                    h,
+                    plan.extent,
                     None,
                     &self.global.bands.budget.stop,
                 )
@@ -1748,8 +1695,7 @@ impl<'a> TileDevice<'a> {
                 self.global.level,
                 &self.global.hermite_cache,
                 packed,
-                plan.size.0,
-                plan.size.1,
+                plan.extent,
                 Some((x0, y0, x1, y1)),
                 &self.global.bands.budget.stop,
             ),
@@ -1760,8 +1706,7 @@ impl<'a> TileDevice<'a> {
                 &luma.data,
                 luma.width,
                 luma.height,
-                plan.size.0,
-                plan.size.1,
+                plan.extent,
                 (x0, y0, x1, y1),
             ),
         };
@@ -1773,6 +1718,7 @@ impl<'a> TileDevice<'a> {
         };
         let vello_whole_fallback =
             (use_packed_roi && plan.whole).then_some(VelloWholeFallback::PackedStencil {
+                extent: plan.extent,
                 decoded,
                 color: rgb,
             });

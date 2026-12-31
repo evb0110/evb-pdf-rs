@@ -180,33 +180,25 @@ pub(crate) struct DrawnKey {
     solid_color: Option<[u8; 3]>,
     /// Type 3 glyph images carry a transparent border.
     padded: bool,
+    phase: Option<(u64, u64)>,
 }
 
 impl DrawnKey {
-    pub(crate) fn new(image: ImageKey, transform: Affine, padded: bool) -> Self {
-        let (x, y) = x_y_advances(&transform);
-        Self {
-            image,
-            x_scale: x.length().to_bits(),
-            y_scale: y.length().to_bits(),
-            solid_color: None,
-            padded,
-        }
-    }
-
-    pub(crate) fn new_stencil(
+    pub(crate) fn new(
         image: ImageKey,
         transform: Affine,
-        color: [u8; 3],
         padded: bool,
+        phase: Option<(f64, f64)>,
+        solid_color: Option<[u8; 3]>,
     ) -> Self {
         let (x, y) = x_y_advances(&transform);
         Self {
             image,
             x_scale: x.length().to_bits(),
             y_scale: y.length().to_bits(),
-            solid_color: Some(color),
+            solid_color,
             padded,
+            phase: phase.map(|(x, y)| (x.to_bits(), y.to_bits())),
         }
     }
 
@@ -864,7 +856,7 @@ mod tests {
 
         // A drawn pixmap retains its decoded source when both fit inside the
         // budget (evicting the oldest unrelated entry first).
-        let at_zoom = DrawnKey::new(key(1), Affine::scale(0.5), false);
+        let at_zoom = DrawnKey::new(key(1), Affine::scale(0.5), false, None, None);
         cache.insert_drawn(at_zoom, drawn(100));
         assert!(cache.decoded(key(1)).is_some());
         assert!(cache.decoded(key(3)).is_none(), "oldest unrelated evicted");
@@ -876,16 +868,18 @@ mod tests {
             .drawn(DrawnKey::new(
                 key(1),
                 Affine::new([0.5, 0.0, 0.0, 0.5, 7.0, 9.0]),
-                false
+                false,
+                None,
+                None
             ))
             .is_some());
         assert!(cache
-            .drawn(DrawnKey::new(key(1), Affine::scale(0.6), false))
+            .drawn(DrawnKey::new(key(1), Affine::scale(0.6), false, None, None))
             .is_none());
 
         // Under tight budget where decoded + drawn exceeds max_bytes, the
         // decoded source is evicted so total retained bytes never exceed budget.
-        let large_zoom = DrawnKey::new(key(1), Affine::scale(0.8), false);
+        let large_zoom = DrawnKey::new(key(1), Affine::scale(0.8), false, None, None);
         cache.insert_drawn(large_zoom, drawn(200)); // 800 B + 400 B decoded > 1000 B
         assert!(cache.decoded(key(1)).is_none());
         assert!(cache.drawn(large_zoom).is_some());
