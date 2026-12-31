@@ -1637,17 +1637,16 @@ fn check_image_dict(
     if pixels <= MAX_IMAGE_PIXELS {
         return Ok(pixels);
     }
-    if depth == 1 && width.max(height) <= u32::from(u16::MAX) {
-        if pixels <= MAX_FAX_PIXELS && is_grayscale_fax(dict) {
+    let direct = depth == 1 && width.max(height) <= u32::from(u16::MAX);
+    if direct && pixels <= MAX_FAX_PIXELS && is_grayscale_fax(dict) {
+        return Ok(pixels);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if direct && pixels <= crate::bands::MAX_DIRECT_PIXELS && budget.large_scan.is_none() {
+        if let Some((id, w, h)) = jpx_level(stream, &budget.bands.budget, (width, height)) {
+            budget.bands.jpx = Some((id, w, h));
+            budget.large_scan = Some(id);
             return Ok(pixels);
-        }
-        #[cfg(not(target_family = "wasm"))]
-        if pixels <= crate::bands::MAX_DIRECT_PIXELS && budget.large_scan.is_none() {
-            if let Some((id, w, h)) = jpx_level(stream, &budget.bands.budget, (width, height)) {
-                budget.bands.jpx = Some((id, w, h));
-                budget.large_scan = Some(id);
-                return Ok(pixels);
-            }
         }
     }
     Err(too_large(format!(
