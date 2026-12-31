@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use evb_pdf_tile::{
-    CodecData, ImageBudget, Rendered, SinglePageSlice, TileBackground, TileSession, ViewRect,
-    MAX_PDF_BYTES, OP_CLOSE, OP_OPEN, OP_RENDER, REQUEST_MAGIC, REQUEST_VERSION,
+    CodecData, ImageBudget, Rendered, SinglePageSlice, TileBackground, TileOptions, TileSession,
+    ViewRect, MAX_PDF_BYTES, OP_CLOSE, OP_OPEN, OP_RENDER, REQUEST_MAGIC, REQUEST_VERSION,
 };
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 
@@ -2293,6 +2293,46 @@ fn a_view_of_a_drawing_draws_the_same_tiles_as_single_requests() {
         &format!("/XObject << /Note {form} 0 R >>"),
     );
     assert_views_match_single_tiles(pdf, 1);
+}
+
+#[test]
+fn exact_text_follows_fractional_positions_without_changing_the_default_view() {
+    let mut b = MiniPdfBuilder::new();
+    let text = b.add_obj(stream_obj("", b"BT /F 12 Tf 5 60 Td (Reading) Tj ET"));
+    let pdf = finish_drawing(
+        b,
+        &format!("{text} 0 R"),
+        "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>",
+    );
+    let mut page = SinglePageSlice::open(pdf).unwrap();
+    let white = TileBackground::OpaqueWhite;
+    let view = ViewRect {
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 200,
+    };
+    let matrix = [2., 0., 0., -2., 0., 200.];
+    let original = page.render_tile(160, 120, white, matrix).unwrap();
+    let mut draw = |exact_text: bool, dy: f64| {
+        let mut at = matrix;
+        at[5] += dy;
+        page.render_view_tile(
+            160,
+            120,
+            TileOptions {
+                background: white,
+                exact_text,
+            },
+            at,
+            view,
+        )
+        .unwrap()
+    };
+    assert!(draw(false, 0.) == original);
+    let exact = draw(true, 0.);
+    assert!(draw(true, 0.4) != exact);
+    assert!(draw(false, 0.) == original);
 }
 
 #[test]

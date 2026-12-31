@@ -6,7 +6,7 @@
 
 use super::{
     cores, validate, CachedPdf, NativeError, Pdf, RenderCache, RenderScratch, Rendered,
-    SinglePageSlice, TileBackground, MAX_CACHED_LINEAR_TRANSFORMS, MAX_TILE_PIXELS,
+    SinglePageSlice, TileBackground, TileOptions, MAX_CACHED_LINEAR_TRANSFORMS, MAX_TILE_PIXELS,
 };
 use hayro_interpret::hayro_syntax::object::ObjectIdentifier;
 use hayro_interpret::Stop;
@@ -81,7 +81,7 @@ pub struct ViewRect {
 
 pub(super) struct ViewPicture {
     matrix: [f64; 6],
-    background: TileBackground,
+    options: TileOptions,
     width: u32,
     height: u32,
     pixels: Vec<u8>,
@@ -98,10 +98,10 @@ impl ViewPicture {
         &self,
         width: u32,
         height: u32,
-        background: TileBackground,
+        options: TileOptions,
         matrix: [f64; 6],
     ) -> Option<Rendered> {
-        if background != self.background || matrix[..4] != self.matrix[..4] {
+        if options != self.options || matrix[..4] != self.matrix[..4] {
             return None;
         }
         let offset = |axis: usize, len: u32, whole: u32| {
@@ -136,10 +136,11 @@ impl SinglePageSlice {
         &mut self,
         width: u32,
         height: u32,
-        background: TileBackground,
+        options: impl Into<TileOptions>,
         pdf_to_target: [f64; 6],
         view: ViewRect,
     ) -> Result<Rendered, NativeError> {
+        let options = options.into();
         validate::validate_dimensions(width, height)?;
         validate::validate_matrix(pdf_to_target)?;
         self.pdf
@@ -147,7 +148,7 @@ impl SinglePageSlice {
         let kept = |page: &Self| {
             page.view
                 .as_ref()
-                .and_then(|kept| kept.tile(width, height, background, pdf_to_target))
+                .and_then(|kept| kept.tile(width, height, options, pdf_to_target))
         };
         if let Some(tile) = kept(self) {
             return Ok(tile);
@@ -162,16 +163,14 @@ impl SinglePageSlice {
             matrix[4] -= f64::from(view.x);
             matrix[5] -= f64::from(view.y);
             // Without a picture of the whole view, the tile reports what is wrong.
-            if let Some(picture) =
-                self.render_strips(view.width, view.height, background, matrix)?
-            {
+            if let Some(picture) = self.render_strips(view.width, view.height, options, matrix)? {
                 if alone {
                     return Ok(picture);
                 }
                 let (pixels, partial) = picture.shown();
                 self.view = Some(ViewPicture {
                     matrix,
-                    background,
+                    options,
                     width: view.width,
                     height: view.height,
                     pixels,
@@ -182,7 +181,7 @@ impl SinglePageSlice {
                 }
             }
         }
-        self.render_tile(width, height, background, pdf_to_target)
+        self.render_tile(width, height, options, pdf_to_target)
     }
 
     /// Rasterize a whole picture for a caller that needs it once, such as OCR
@@ -225,7 +224,7 @@ impl SinglePageSlice {
         &mut self,
         width: u32,
         height: u32,
-        background: TileBackground,
+        options: TileOptions,
         matrix: [f64; 6],
     ) -> Result<Option<Rendered>, NativeError> {
         if validate::validate_dimensions(width, 1).is_err() {
@@ -252,7 +251,7 @@ impl SinglePageSlice {
             let top = strip as u32 * rows;
             let mut matrix = matrix;
             matrix[5] -= f64::from(top);
-            match page.render_tile(width, rows.min(height - top), background, matrix) {
+            match page.render_tile(width, rows.min(height - top), options, matrix) {
                 Ok(part) => done.push((strip, part)),
                 Err(_) => stop.store(true, Ordering::Relaxed),
             }
