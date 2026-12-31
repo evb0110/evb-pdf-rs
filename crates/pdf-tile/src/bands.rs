@@ -23,6 +23,9 @@ use crate::{MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_PIXELS};
 
 pub(crate) mod jpeg;
 
+/// Bound source work even when only a few rows or resolution levels are kept.
+pub(crate) const MAX_DIRECT_PIXELS: u64 = 160_000_000;
+
 /// Held by the one page beyond the default limits that jobs may have open.
 static LARGE_PAGE: Mutex<()> = Mutex::new(());
 
@@ -39,7 +42,8 @@ struct FileImage {
 #[derive(Clone, Default)]
 pub struct ImageBudget {
     max_bytes: usize,
-    scan_bytes: usize,
+    scan_work_bytes: usize,
+    picture_bytes: usize,
     pub(crate) cache_bytes: Option<usize>,
     pub(crate) content_bytes: usize,
     job: bool,
@@ -57,7 +61,8 @@ impl ImageBudget {
     pub fn new(max_bytes: usize, cancelled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self {
             max_bytes,
-            scan_bytes: 0,
+            scan_work_bytes: 0,
+            picture_bytes: 0,
             cache_bytes: None,
             content_bytes: 0,
             job: false,
@@ -73,13 +78,32 @@ impl ImageBudget {
     /// A single direct draw cannot replay a plane through arbitrary Forms.
     #[must_use]
     pub fn with_scan_bytes(mut self, bytes: usize) -> Self {
-        self.scan_bytes = bytes;
+        self.scan_work_bytes = bytes;
+        self
+    }
+
+    /// Peak memory for a direct picture, independent of cumulative row work.
+    #[must_use]
+    pub fn with_picture_bytes(mut self, bytes: usize) -> Self {
+        self.picture_bytes = bytes;
         self
     }
 
     /// Whether the host supports preparing scans from a bounded file range.
     pub fn accepts_file_scans(&self) -> bool {
-        !cfg!(any(target_family = "wasm", target_os = "android")) && self.scan_bytes != 0
+        !cfg!(any(target_family = "wasm", target_os = "android")) && self.scan_work_bytes != 0
+    }
+
+    /// Share the same limit between the slice writer and its consumer.
+    #[must_use]
+    pub fn slice_bytes(&self) -> usize {
+        (self.picture_bytes / 8).max(crate::MAX_PDF_BYTES)
+    }
+
+    /// Leave room for the page slice and the visible pixmap.
+    pub(crate) fn codec_bytes(&self) -> usize {
+        self.picture_bytes
+            .saturating_sub(self.slice_bytes() + MAX_IMAGE_DECODED_BYTES)
     }
 
     /// Set the LRU budget for decoded and drawn images in this page slice.
@@ -124,7 +148,7 @@ impl ImageBudget {
             // One direct scan is read a row at a time, as on the desktop.
             // Keep `max_bytes` at 0 (the 0.2.0 value) so non-direct images
             // inside Forms keep their ordinary size limits in jobs.
-            scan_bytes: 320 << 20,
+            scan_work_bytes: 320 << 20,
             ..Self::default().with_content_bytes(256 << 20)
         }
     }
@@ -181,7 +205,8 @@ impl ImageBudget {
         self
     }
 
-    pub(crate) fn check(&self) -> Result<(), NativeError> {
+    /// Stop during a long source copy as well as during decoding.
+    pub fn check(&self) -> Result<(), NativeError> {
         if self.stop.wanted() {
             return Err(cancelled());
         }
@@ -198,6 +223,7 @@ pub(crate) enum Samples {
     Gray1,
     Gray8,
     Gray16,
+    Rgb16,
     Indexed,
     Rgb,
     Cmyk,
@@ -212,6 +238,7 @@ impl Samples {
                 (b"DeviceGray", 8) => Some(Self::Gray8),
                 (b"DeviceGray", 16) => Some(Self::Gray16),
                 (b"DeviceRGB", 8) => Some(Self::Rgb),
+                (b"DeviceRGB", 16) => Some(Self::Rgb16),
                 (b"DeviceCMYK", 8) => Some(Self::Cmyk),
                 _ => None,
             },
@@ -272,7 +299,7 @@ impl Samples {
 
     pub(crate) fn channels(self) -> usize {
         match self {
-            Self::Rgb => 3,
+            Self::Rgb | Self::Rgb16 => 3,
             Self::Cmyk => 4,
             _ => 1,
         }
@@ -281,7 +308,7 @@ impl Samples {
     fn bits(self) -> usize {
         match self {
             Self::Gray1 => 1,
-            Self::Gray16 => 16,
+            Self::Gray16 | Self::Rgb16 => 16,
             _ => 8,
         }
     }
@@ -314,6 +341,7 @@ pub(crate) struct Layout {
 enum Encoding {
     Flate { predictor: u32 },
     Jpeg,
+    Progressive(u32),
 }
 
 impl Layout {
@@ -386,7 +414,7 @@ impl Layout {
             samples.channels() as u32,
             samples.bits() as u32,
         )?;
-        if !(matches!(predictor, 1 | 10..=15) || predictor == 2 && samples.bits() == 8) {
+        if !(matches!(predictor, 1 | 10..=15) || predictor == 2 && samples.bits() >= 8) {
             return None;
         }
         Some(Self {
@@ -414,7 +442,14 @@ impl Layout {
     }
 
     pub fn is_jpeg(self) -> bool {
-        matches!(self.encoding, Encoding::Jpeg)
+        matches!(self.encoding, Encoding::Jpeg | Encoding::Progressive(_))
+    }
+
+    pub fn max_size(self) -> (u32, u32) {
+        match self.encoding {
+            Encoding::Progressive(d) => (self.width.div_ceil(d), self.height.div_ceil(d)),
+            _ => (self.width, self.height),
+        }
     }
 
     fn encoded_row(self) -> usize {
@@ -436,6 +471,8 @@ impl Layout {
 pub(crate) struct Bands {
     pub budget: ImageBudget,
     layouts: HashMap<ObjectIdentifier, Layout>,
+    /// Largest safe JPEG 2000 level of the one direct scan.
+    pub(crate) jpx: Option<(ObjectIdentifier, u32, u32)>,
     remaining: Cell<usize>,
     scan_remaining: Cell<usize>,
     // Vello holds pixmaps until the tile has been flushed, even on LRU eviction.
@@ -460,11 +497,12 @@ impl Bands {
     pub fn new(budget: ImageBudget) -> Self {
         Self {
             remaining: Cell::new(budget.max_bytes),
-            scan_remaining: Cell::new(budget.scan_bytes),
+            scan_remaining: Cell::new(budget.scan_work_bytes),
             pixmap_bytes: Cell::new(0),
             inflater: RefCell::new(Inflater::new(budget.stop.clone())),
             budget,
             layouts: HashMap::new(),
+            jpx: None,
             error: Cell::new(None),
             partial: RefCell::default(),
             drew_partial: Cell::new(false),
@@ -562,7 +600,8 @@ impl Bands {
         // Keep the validation result only for the allowance that admitted it.
         if budget.file.is_some()
             || self.budget.max_bytes != budget.max_bytes
-            || self.budget.scan_bytes != budget.scan_bytes
+            || self.budget.scan_work_bytes != budget.scan_work_bytes
+            || self.budget.picture_bytes != budget.picture_bytes
             || self.budget.cache_bytes != budget.cache_bytes
             || self.budget.content_bytes != budget.content_bytes
         {
@@ -612,7 +651,7 @@ impl Bands {
 
     pub fn begin_tile(&self) {
         self.remaining.set(self.budget.max_bytes);
-        self.scan_remaining.set(self.budget.scan_bytes);
+        self.scan_remaining.set(self.budget.scan_work_bytes);
         self.pixmap_bytes.set(0);
     }
 
@@ -674,14 +713,43 @@ impl Bands {
         if pixels <= MAX_IMAGE_PIXELS {
             return Ok(false);
         }
-        const MAX_JPEG_PIXELS: u64 = 160_000_000;
-        if pixels > MAX_JPEG_PIXELS {
+        if pixels > MAX_DIRECT_PIXELS {
             return Err(too_large(format!(
-                "Embedded JPEG image {width}x{height} ({pixels} px) exceeds the {MAX_JPEG_PIXELS} px ceiling"
+                "Embedded JPEG image {width}x{height} ({pixels} px) exceeds the {MAX_DIRECT_PIXELS} px ceiling"
             )));
         }
         self.budget.check()?;
-        jpeg::decoder(&jpeg::data(stream, layout), layout, &self.budget.stop)?;
+        let mut layout = layout;
+        let data = jpeg::data(stream, layout);
+        let mut decoder = jpeg::decoder(&data, layout, &self.budget.stop)?;
+        if decoder.info().is_some_and(|info| info.sof.is_progressive()) {
+            // Scanline output preserves a second set of i16 coefficients for
+            // incremental scans. Scaled output keeps one plus i16 planes and RGB.
+            let planes = decoder
+                .raw_output()
+                .layout()
+                .ok_or_else(|| too_large("Invalid JPEG planes"))?;
+            let coefficients: u64 = planes
+                .iter()
+                .map(|p| {
+                    2 * p.width.next_multiple_of(32) as u64 * p.height.next_multiple_of(32) as u64
+                })
+                .sum();
+            let limit = self.budget.codec_bytes() as u64;
+            let divisor = if 2 * coefficients <= limit {
+                1
+            } else {
+                [2, 4, 8]
+                    .into_iter()
+                    .find(|&d| {
+                        let w = width.div_ceil(d).next_multiple_of(16);
+                        let h = height.div_ceil(d).next_multiple_of(16);
+                        coefficients + 9 * u64::from(w) * u64::from(h) <= limit
+                    })
+                    .ok_or_else(|| too_large("Progressive JPEG exceeds the picture budget"))?
+            };
+            layout.encoding = Encoding::Progressive(divisor);
+        }
         self.layouts.insert(id, layout);
         Ok(true)
     }
@@ -712,7 +780,6 @@ impl Bands {
             // Bound expanded-pixel work independently of packed storage and
             // of a large host's aggregate byte allowance. Rows are read one at
             // a time, so memory does not grow with the picture.
-            const MAX_DIRECT_PIXELS: u64 = 160_000_000;
             if pixels > MAX_DIRECT_PIXELS {
                 return Err(too_large("Direct scan exceeds its expanded pixel budget"));
             }
@@ -725,7 +792,7 @@ impl Bands {
                     .budget
                     .file
                     .as_ref()
-                    .is_some_and(|file| file.len > self.budget.scan_bytes))
+                    .is_some_and(|file| file.len > self.budget.scan_work_bytes))
         {
             return Err(too_large("Invalid file-backed scan"));
         }
@@ -874,6 +941,14 @@ impl<'a> Plane<'a> {
         }
         match tag[0] {
             0 => {}
+            // TIFF differences are per sample. PNG Sub acts on individual bytes.
+            1 if !png && layout.samples.bits() == 16 => {
+                for i in (step..row.len()).step_by(2) {
+                    let left = u16::from_be_bytes([row[i - step], row[i - step + 1]]);
+                    let value = u16::from_be_bytes([row[i], row[i + 1]]).wrapping_add(left);
+                    row[i..i + 2].copy_from_slice(&value.to_be_bytes());
+                }
+            }
             1 => {
                 for i in step..row.len() {
                     row[i] = row[i].wrapping_add(row[i - step]);

@@ -31,8 +31,6 @@ const SLICE_CATALOG_ID: ObjectId = (1, 0);
 const SLICE_PAGES_ID: ObjectId = (2, 0);
 const SLICE_PAGE_ID: ObjectId = (3, 0);
 const FIRST_COPIED_OBJECT_NUMBER: u32 = 4;
-// An upper bound on compressed input work, never an allocation size.
-const MAX_FILE_SCAN_BYTES: u64 = 320 << 20;
 
 /// Physical lower bound on bytes per emitted indirect object (header + body +
 /// endobj + 20-byte xref entry is >= 35 bytes); used as a fast DoS cap during
@@ -209,6 +207,8 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
     }
 
     let file_scan = options.file_scan();
+    // Keep streaming large Flate images even when this host could copy them.
+    let inline = max_bytes.min(appearances::MAX_SLICE_BYTES);
     if let Some(output) = file_scan {
         output.set(None);
     }
@@ -413,12 +413,11 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
                         "PDF stream byte range exceeds source length",
                     ));
                 }
-                // Retain at most one large image range as a candidate. All
-                // other streams and the slice itself keep their normal bounds.
+                // Retain at most one range. The tile's scan budget bounds
+                // compressed input before any image bytes are read.
                 if file_scan.is_some()
                     && candidate.is_none()
-                    && stream_len > (max_bytes / 2) as u64
-                    && stream_len <= MAX_FILE_SCAN_BYTES
+                    && stream_len > (inline / 2) as u64
                     && file_scan_candidate(
                         &target.document.get_object(terminal_id)?.as_stream()?.dict,
                     )
@@ -550,7 +549,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
 
     knockout::clip_knockout_fills(&source, &mut slice_doc, &mut output_streams);
 
-    let write = |streams: &HashMap<_, _>| {
+    let write = |streams: &HashMap<_, _>, max_bytes| {
         write_slice(
             &source,
             &slice_doc,
@@ -566,7 +565,14 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
         bytes,
         complete: !partial,
     };
-    let result = write(&output_streams);
+    let result = write(
+        &output_streams,
+        if candidate.is_some() {
+            inline
+        } else {
+            max_bytes
+        },
+    );
     let (Some(output), Some(id)) = (file_scan, candidate.and_then(|id| id_map.get(&id))) else {
         return result.map(finish);
     };
@@ -578,7 +584,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
     let Some((offset, len)) = output_streams.remove(id) else {
         return result.map(finish);
     };
-    let bytes = write(&output_streams)?;
+    let bytes = write(&output_streams, max_bytes)?;
     output.set(Some(FileScan {
         object: id.0,
         offset,

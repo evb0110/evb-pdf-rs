@@ -270,7 +270,7 @@ impl ImageCache {
         if let Some(&dims) = self.jpx_dims.get(&id) {
             return dims;
         }
-        let dims = parse_jpx_codestream_dims(stream);
+        let dims = parse_jpx_codestream_dims(stream).map(|(w, h, _)| (w, h));
         self.jpx_dims.insert(id, dims);
         dims
     }
@@ -645,7 +645,7 @@ fn jpx_skip_level(img_w: u32, img_h: u32, target: (u32, u32)) -> u8 {
 
 /// Extract the full-resolution codestream `(image_width, image_height)` from a
 /// single-filter `JPXDecode` stream's SIZ marker, matching `hayro-jpeg2000`.
-fn parse_jpx_codestream_dims(stream: &Stream<'_>) -> Option<(u32, u32)> {
+pub(crate) fn parse_jpx_codestream_dims(stream: &Stream<'_>) -> Option<(u32, u32, usize)> {
     let filters = stream.filters();
     if filters.len() != 1 || filters[0] != Filter::JpxDecode {
         return None;
@@ -715,7 +715,7 @@ fn locate_j2k_codestream(data: &[u8]) -> Option<&[u8]> {
     None
 }
 
-fn parse_j2k_siz_dims(cs: &[u8]) -> Option<(u32, u32)> {
+fn parse_j2k_siz_dims(cs: &[u8]) -> Option<(u32, u32, usize)> {
     // SOC (2) + SIZ (2) + Lsiz (2) + Rsiz (2) + 8*u32 (32) + Csiz (2) = 42 bytes minimum.
     if cs.len() < 42 || !cs.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) {
         return None;
@@ -754,7 +754,7 @@ fn parse_j2k_siz_dims(cs: &[u8]) -> Option<(u32, u32)> {
         .checked_sub(u64::from(xosiz).div_ceil(x_shrink) as u32)?;
     let h = (u64::from(ysiz).div_ceil(y_shrink) as u32)
         .checked_sub(u64::from(yosiz).div_ceil(y_shrink) as u32)?;
-    (w > 0 && h > 0).then_some((w, h))
+    (w > 0 && h > 0).then_some((w, h, csiz))
 }
 
 #[cfg(test)]

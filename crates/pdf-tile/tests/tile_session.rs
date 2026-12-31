@@ -2554,6 +2554,30 @@ fn a_jpeg_with_deferred_height_draws_every_row_of_a_real_picture() {
 }
 
 #[test]
+fn rgb16_scan_keeps_low_bits_and_carries_across_tiff_differences() {
+    let dict = "/Width 5000 /Height 5000 /ColorSpace /DeviceRGB /BitsPerComponent 16 /Filter /FlateDecode /DecodeParms << /Predictor 2 /Columns 5000 /Colors 3 /BitsPerComponent 16 >>";
+    let data = compressed_rows(150_000_000, 30_000, |_, row| {
+        row.fill(0);
+        row[..12].copy_from_slice(&[0, 255, 128, 0, 255, 255, 0, 131, 0, 0, 0, 1]);
+    });
+    let mut page = SinglePageSlice::open_with_image_budget(
+        direct_scan(dict, &data, SCAN_DRAW),
+        ImageBudget::new(128 << 20, || false).with_scan_bytes(320 << 20),
+    )
+    .unwrap();
+    let pixels = page
+        .render_tile(
+            2,
+            1,
+            TileBackground::OpaqueWhite,
+            [50., 0., 0., -50., 0., 5000.],
+        )
+        .and_then(Rendered::complete)
+        .unwrap();
+    assert_eq!(pixels, [1, 128, 255, 255, 2, 128, 0, 255]);
+}
+
+#[test]
 fn desktop_direct_scans_decode_oversized_pages_in_rows() {
     use evb_pdf_tile::ImageBudget;
     for (w, h, cs, bits, value, expected) in [

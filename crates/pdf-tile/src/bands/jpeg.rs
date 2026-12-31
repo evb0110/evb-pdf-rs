@@ -69,6 +69,10 @@ pub(crate) fn decoder<'a>(
         return Err(too_large("JPEG frame does not match the image dictionary"));
     }
 
+    if info.sof.is_progressive() {
+        return Ok(decoder);
+    }
+
     // The decoder stops just after SOS. A sequential scan with every component
     // in that header can stream without retaining a full frame of coefficients.
     let end = decoder.inner_reader().position().map_err(decode_error)? as usize;
