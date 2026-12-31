@@ -31,8 +31,6 @@ const SLICE_CATALOG_ID: ObjectId = (1, 0);
 const SLICE_PAGES_ID: ObjectId = (2, 0);
 const SLICE_PAGE_ID: ObjectId = (3, 0);
 const FIRST_COPIED_OBJECT_NUMBER: u32 = 4;
-// An upper bound on compressed input work, never an allocation size.
-const MAX_FILE_SCAN_BYTES: u64 = 320 << 20;
 
 /// Physical lower bound on bytes per emitted indirect object (header + body +
 /// endobj + 20-byte xref entry is >= 35 bytes); used as a fast DoS cap during
@@ -415,12 +413,11 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
                         "PDF stream byte range exceeds source length",
                     ));
                 }
-                // Retain at most one large image range as a candidate. All
-                // other streams and the slice itself keep their normal bounds.
+                // Retain at most one range. The tile's scan budget bounds
+                // compressed input before any image bytes are read.
                 if file_scan.is_some()
                     && candidate.is_none()
                     && stream_len > (inline / 2) as u64
-                    && stream_len <= MAX_FILE_SCAN_BYTES
                     && file_scan_candidate(
                         &target.document.get_object(terminal_id)?.as_stream()?.dict,
                     )
