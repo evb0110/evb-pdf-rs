@@ -1204,8 +1204,7 @@ fn scan_xobject_stream(
                 }
                 return Ok(());
             }
-            let pixels = check_image_dict(dict, depth)?;
-            budget.max_image_pixels = budget.max_image_pixels.max(pixels);
+            let pixels = check_image_dict(stream, depth, budget)?;
             budget.image_pixels = budget.image_pixels.saturating_add(pixels);
             // The renderer takes the rows that a damaged scan still has, and
             // drops surplus ones. Bound the stream by the largest scan allowed,
@@ -1621,21 +1620,76 @@ pub(crate) fn image_dimensions(dict: &Dict<'_>) -> (u32, u32) {
     (width, height)
 }
 
-fn check_image_dict(dict: &Dict<'_>, depth: u32) -> Result<u64, NativeError> {
+fn check_image_dict(
+    stream: &Stream<'_>,
+    depth: u32,
+    budget: &mut ResourceBudget,
+) -> Result<u64, NativeError> {
+    let dict = stream.dict();
     let (width, height) = image_dimensions(dict);
     let pixels = u64::from(width) * u64::from(height);
-    if pixels > MAX_IMAGE_PIXELS
-        && (depth != 1
-            || pixels > MAX_FAX_PIXELS
-            || width > u32::from(u16::MAX)
-            || height > u32::from(u16::MAX)
-            || !is_grayscale_fax(dict))
-    {
-        return Err(too_large(format!(
-            "Embedded image resource {width}x{height} ({pixels} px) exceeds the {MAX_IMAGE_PIXELS} px ceiling"
-        )));
+    budget.max_image_pixels = budget.max_image_pixels.max(pixels);
+    if pixels <= MAX_IMAGE_PIXELS {
+        return Ok(pixels);
     }
-    Ok(pixels)
+    if depth == 1 && width.max(height) <= u32::from(u16::MAX) {
+        if pixels <= MAX_FAX_PIXELS && is_grayscale_fax(dict) {
+            return Ok(pixels);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if pixels <= crate::bands::MAX_DIRECT_PIXELS && budget.large_scan.is_none() {
+            if let Some((id, w, h)) = jpx_level(stream, &budget.bands.budget, (width, height)) {
+                budget.bands.jpx = Some((id, w, h));
+                budget.large_scan = Some(id);
+                return Ok(pixels);
+            }
+        }
+    }
+    Err(too_large(format!(
+        "Embedded image resource {width}x{height} ({pixels} px) exceeds the {MAX_IMAGE_PIXELS} px ceiling"
+    )))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn jpx_level(
+    stream: &Stream<'_>,
+    budget: &crate::ImageBudget,
+    size: (u32, u32),
+) -> Option<(ObjectIdentifier, u32, u32)> {
+    let (w, h, components) = crate::render::image_cache::parse_jpx_codestream_dims(stream)?;
+    let dict = stream.dict();
+    if (w, h) != size
+        || components > 4
+        || budget.is_job()
+        || DISALLOWED_SCAN_KEYS
+            .iter()
+            .any(|key| dict.contains_key(key))
+    {
+        return None;
+    }
+    // f32 samples and packed output per component, plus wavelet coefficients,
+    // reconstruction and scratch. Leave magnification to the ordinary sampler.
+    let limit = budget.codec_bytes() / (5 * components + 10);
+    let mut step = 1u32;
+    while w.div_ceil(step) as usize * h.div_ceil(step) as usize > limit {
+        step = step.checked_mul(2)?;
+    }
+    let target = ((w / step).max(1), (h / step).max(1));
+    let stop = budget.stop.clone();
+    let settings = hayro_jpeg2000::DecodeSettings {
+        resolve_palette_indices: false,
+        target_resolution: Some(target),
+        cancel: Some(hayro_jpeg2000::CancelHandle::new(move || stop.wanted())),
+        strict: false,
+    };
+    // Not every stream offers the requested level (e.g. palettes).
+    let raw = stream.raw_data();
+    let image = hayro_jpeg2000::Image::new(&raw, &settings).ok()?;
+    (u64::from(image.width()) * u64::from(image.height()) <= limit as u64).then_some((
+        dict.obj_id()?,
+        target.0,
+        target.1,
+    ))
 }
 
 const DISALLOWED_SCAN_KEYS: &[&[u8]] = &[

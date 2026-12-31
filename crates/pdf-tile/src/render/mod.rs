@@ -34,7 +34,7 @@ mod direct;
 mod glyph;
 mod glyph_cache;
 mod image;
-mod image_cache;
+pub(crate) mod image_cache;
 mod jbig2_fast;
 mod load;
 mod mask;

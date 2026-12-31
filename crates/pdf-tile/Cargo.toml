@@ -33,6 +33,9 @@ pic-scale = { version = "0.7.12", default-features = false, features = ["neon", 
 rustc-hash = "2"
 vello_cpu = { path = "../vello-cpu-compat", default-features = false, features = ["std", "png", "u8_pipeline"] }
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+hayro-jpeg2000 = { version = "0.6.0", default-features = false }
+
 [dev-dependencies]
 # Reference renderer for the pixel parity tests.
 hayro = { version = "0.10.0", default-features = false, features = ["embed-fonts", "embed-cmaps"] }

@@ -23,6 +23,9 @@ use crate::{MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_PIXELS};
 
 pub(crate) mod jpeg;
 
+/// Bound source work even when only a few rows or resolution levels are kept.
+pub(crate) const MAX_DIRECT_PIXELS: u64 = 160_000_000;
+
 /// Held by the one page beyond the default limits that jobs may have open.
 static LARGE_PAGE: Mutex<()> = Mutex::new(());
 
@@ -80,6 +83,12 @@ impl ImageBudget {
     /// Whether the host supports preparing scans from a bounded file range.
     pub fn accepts_file_scans(&self) -> bool {
         !cfg!(any(target_family = "wasm", target_os = "android")) && self.scan_bytes != 0
+    }
+
+    /// Leave room for the page slice and the visible pixmap.
+    pub(crate) fn codec_bytes(&self) -> usize {
+        self.scan_bytes
+            .saturating_sub(self.scan_bytes / 8 + MAX_IMAGE_DECODED_BYTES)
     }
 
     /// Set the LRU budget for decoded and drawn images in this page slice.
@@ -438,6 +447,8 @@ impl Layout {
 pub(crate) struct Bands {
     pub budget: ImageBudget,
     layouts: HashMap<ObjectIdentifier, Layout>,
+    /// Largest safe JPEG 2000 level of the one direct scan.
+    pub(crate) jpx: Option<(ObjectIdentifier, u32, u32)>,
     remaining: Cell<usize>,
     scan_remaining: Cell<usize>,
     // Vello holds pixmaps until the tile has been flushed, even on LRU eviction.
@@ -467,6 +478,7 @@ impl Bands {
             inflater: RefCell::new(Inflater::new(budget.stop.clone())),
             budget,
             layouts: HashMap::new(),
+            jpx: None,
             error: Cell::new(None),
             partial: RefCell::default(),
             drew_partial: Cell::new(false),
@@ -676,10 +688,9 @@ impl Bands {
         if pixels <= MAX_IMAGE_PIXELS {
             return Ok(false);
         }
-        const MAX_JPEG_PIXELS: u64 = 160_000_000;
-        if pixels > MAX_JPEG_PIXELS {
+        if pixels > MAX_DIRECT_PIXELS {
             return Err(too_large(format!(
-                "Embedded JPEG image {width}x{height} ({pixels} px) exceeds the {MAX_JPEG_PIXELS} px ceiling"
+                "Embedded JPEG image {width}x{height} ({pixels} px) exceeds the {MAX_DIRECT_PIXELS} px ceiling"
             )));
         }
         self.budget.check()?;
@@ -714,7 +725,6 @@ impl Bands {
             // Bound expanded-pixel work independently of packed storage and
             // of a large host's aggregate byte allowance. Rows are read one at
             // a time, so memory does not grow with the picture.
-            const MAX_DIRECT_PIXELS: u64 = 160_000_000;
             if pixels > MAX_DIRECT_PIXELS {
                 return Err(too_large("Direct scan exceeds its expanded pixel budget"));
             }
