@@ -1320,11 +1320,9 @@ impl Renderer<'_> {
         );
         // A reduction along one axis need not enlarge the other in memory.
         // Leave magnification to the ordinary pixmap sampler.
-        if plan.size.0 > layout.width || plan.size.1 > layout.height {
-            plan.size = (
-                plan.size.0.min(layout.width),
-                plan.size.1.min(layout.height),
-            );
+        let (max_w, max_h) = layout.max_size();
+        if plan.size.0 > max_w || plan.size.1 > max_h {
+            plan.size = (plan.size.0.min(max_w), plan.size.1.min(max_h));
             plan.additional_transform = Affine::scale_non_uniform(
                 f64::from(layout.width) / f64::from(plan.size.0),
                 f64::from(layout.height) / f64::from(plan.size.1),

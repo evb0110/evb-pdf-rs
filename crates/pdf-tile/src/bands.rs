@@ -332,6 +332,7 @@ pub(crate) struct Layout {
 enum Encoding {
     Flate { predictor: u32 },
     Jpeg,
+    Progressive(u32),
 }
 
 impl Layout {
@@ -432,7 +433,14 @@ impl Layout {
     }
 
     pub fn is_jpeg(self) -> bool {
-        matches!(self.encoding, Encoding::Jpeg)
+        matches!(self.encoding, Encoding::Jpeg | Encoding::Progressive(_))
+    }
+
+    pub fn max_size(self) -> (u32, u32) {
+        match self.encoding {
+            Encoding::Progressive(d) => (self.width.div_ceil(d), self.height.div_ceil(d)),
+            _ => (self.width, self.height),
+        }
     }
 
     fn encoded_row(self) -> usize {
@@ -701,7 +709,37 @@ impl Bands {
             )));
         }
         self.budget.check()?;
-        jpeg::decoder(&jpeg::data(stream, layout), layout, &self.budget.stop)?;
+        let mut layout = layout;
+        let data = jpeg::data(stream, layout);
+        let mut decoder = jpeg::decoder(&data, layout, &self.budget.stop)?;
+        if decoder.info().is_some_and(|info| info.sof.is_progressive()) {
+            // Scanline output preserves a second set of i16 coefficients for
+            // incremental scans. Scaled output keeps one plus i16 planes and RGB.
+            let planes = decoder
+                .raw_output()
+                .layout()
+                .ok_or_else(|| too_large("Invalid JPEG planes"))?;
+            let coefficients: u64 = planes
+                .iter()
+                .map(|p| {
+                    2 * p.width.next_multiple_of(32) as u64 * p.height.next_multiple_of(32) as u64
+                })
+                .sum();
+            let limit = self.budget.codec_bytes() as u64;
+            let divisor = if 2 * coefficients <= limit {
+                1
+            } else {
+                [2, 4, 8]
+                    .into_iter()
+                    .find(|&d| {
+                        let w = width.div_ceil(d).next_multiple_of(16);
+                        let h = height.div_ceil(d).next_multiple_of(16);
+                        coefficients + 9 * u64::from(w) * u64::from(h) <= limit
+                    })
+                    .ok_or_else(|| too_large("Progressive JPEG exceeds the picture budget"))?
+            };
+            layout.encoding = Encoding::Progressive(divisor);
+        }
         self.layouts.insert(id, layout);
         Ok(true)
     }

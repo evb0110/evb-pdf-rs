@@ -31,7 +31,8 @@ pub(in crate::render) fn render(
             // packed RGB output. Use rows if that would exceed about 180 MB.
             if width >= size.0 as usize
                 && height >= size.1 as usize
-                && width.next_multiple_of(16) * height.next_multiple_of(16) <= 20_000_000
+                && (layout.max_size() != (layout.width, layout.height)
+                    || width.next_multiple_of(16) * height.next_multiple_of(16) <= 20_000_000)
             {
                 let reduced = layout.resized(width as u32, height as u32);
                 let stride = reduced.row();
