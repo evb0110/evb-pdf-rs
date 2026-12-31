@@ -15,7 +15,7 @@ pub(in crate::render) fn render(
     global: &GlobalState,
     image: &RasterImage<'_>,
     layout: Layout,
-    size: (u32, u32),
+    size: (f64, f64),
     region: (u32, u32, u32, u32),
 ) -> Result<Vec<u8>, NativeError> {
     let bands = &global.bands;
@@ -29,8 +29,8 @@ pub(in crate::render) fn render(
                 .ok_or_else(|| too_large("Invalid scaled JPEG dimensions"))?;
             // The codec holds up to three padded i16 planes alongside the
             // packed RGB output. Use rows if that would exceed about 180 MB.
-            if width >= size.0 as usize
-                && height >= size.1 as usize
+            if width >= size.0.ceil() as usize
+                && height >= size.1.ceil() as usize
                 && (layout.max_size() != (layout.width, layout.height)
                     || width.next_multiple_of(16) * height.next_multiple_of(16) <= 20_000_000)
             {
@@ -86,19 +86,19 @@ fn resample(
     global: &GlobalState,
     image: &RasterImage<'_>,
     layout: Layout,
-    size: (u32, u32),
+    size: (f64, f64),
     region: (u32, u32, u32, u32),
     mut read: impl FnMut(usize, &mut [u8], &mut [u8]) -> Result<(), NativeError>,
 ) -> Result<Vec<u8>, NativeError> {
     let bands = &global.bands;
-    let weights = |input: u32, output: u32| {
-        if input == output {
+    let weights = |input: u32, output: f64| {
+        if f64::from(input) == output {
             return Ok(None);
         }
         global
             .hermite_cache
             .borrow_mut()
-            .get_or_build(input as usize, output as usize, false)
+            .get_or_build(input as usize, output, false)
             .map(Some)
             .ok_or_else(|| too_large("Invalid image reduction"))
     };

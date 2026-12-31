@@ -123,11 +123,23 @@ pub(crate) struct GlobalState {
     scaler: Scaler,
     force_image_interpolation: bool,
     aliasing_threshold: Option<u8>,
-    hinting: bool,
+    exact_placement: bool,
     glyph_caching: bool,
 }
 
 impl GlobalState {
+    /// Only an upright scan starting at a pixel edge can use the device grid directly.
+    fn on_grid(&self, transform: Affine) -> bool {
+        let [a, b, c, d, x, y] = transform.as_coeffs();
+        self.exact_placement
+            && a > 0.
+            && d > 0.
+            && b == 0.
+            && c == 0.
+            && (x - x.round()).abs() < 1e-5
+            && (y - y.round()).abs() < 1e-5
+    }
+
     /// Threads that may work on one picture.
     fn cores(&self) -> usize {
         self.bands.budget.picture_cores()
@@ -146,7 +158,7 @@ impl GlobalState {
             scaler: Scaler::new(image::RESAMPLING_FUNCTION),
             force_image_interpolation: settings.force_image_interpolation,
             aliasing_threshold: settings.aliasing_threshold,
-            hinting: settings.hinting,
+            exact_placement: settings.exact_placement,
             glyph_caching: settings.glyph_caching,
         }
     }
@@ -338,8 +350,8 @@ pub(crate) struct RenderSettings {
     pub force_image_interpolation: bool,
     /// Coverage threshold above which pixels are painted, or `None` for anti-aliasing.
     pub aliasing_threshold: Option<u8>,
-    /// Whether text should be hinted.
-    pub hinting: bool,
+    /// Keep glyphs and reduced scans at their exact display positions.
+    pub exact_placement: bool,
     /// Whether rasterized glyphs should be cached and reused.
     pub glyph_caching: bool,
 }
@@ -349,7 +361,7 @@ impl Default for RenderSettings {
         Self {
             force_image_interpolation: false,
             aliasing_threshold: None,
-            hinting: true,
+            exact_placement: false,
             glyph_caching: true,
         }
     }

@@ -138,15 +138,15 @@ pub enum TileBackground {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TileOptions {
     pub background: TileBackground,
-    /// Preserve glyph outlines and fractional baselines instead of fitting text to pixels.
-    pub exact_text: bool,
+    /// Keep original glyph outlines, fractional baselines and exact scan sampling for display.
+    pub exact_placement: bool,
 }
 
 impl From<TileBackground> for TileOptions {
     fn from(background: TileBackground) -> Self {
         Self {
             background,
-            exact_text: false,
+            exact_placement: false,
         }
     }
 }
@@ -495,7 +495,7 @@ impl SinglePageSlice {
     ) -> Result<Option<Vec<u8>>, NativeError> {
         let TileOptions {
             background,
-            exact_text,
+            exact_placement,
         } = options;
         let (w, h) = validate::validate_dimensions(width, height)?;
         let transform = validate::validate_matrix(pdf_to_target)?;
@@ -531,7 +531,7 @@ impl SinglePageSlice {
         let render_settings = HayroRenderSettings {
             force_image_interpolation: false,
             aliasing_threshold: None,
-            hinting: !exact_text,
+            exact_placement,
             glyph_caching: false,
         };
 

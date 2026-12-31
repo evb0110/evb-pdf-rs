@@ -108,6 +108,7 @@ pub(super) struct ImagePlan {
     pub(super) needs_resize: bool,
     pub(super) source_size: (u32, u32),
     pub(super) size: (u32, u32),
+    pub(super) extent: (f64, f64),
     pub(super) padded: bool,
     pub(super) whole: bool,
     /// Bytes per pixel used when caching `whole` (`4` for `Pixmap`, `1`/`3` when
@@ -502,8 +503,7 @@ impl Renderer<'_> {
                         self.global.level,
                         &self.global.hermite_cache,
                         packed,
-                        plan.size.0,
-                        plan.size.1,
+                        plan.extent,
                         None,
                         &self.global.bands.budget.stop,
                     )
@@ -555,8 +555,7 @@ impl Renderer<'_> {
                         self.global.level,
                         &self.global.hermite_cache,
                         packed,
-                        plan.size.0,
-                        plan.size.1,
+                        plan.extent,
                         Some((x0, y0, x1, y1)),
                         &self.global.bands.budget.stop,
                     ) {
@@ -607,8 +606,7 @@ impl Renderer<'_> {
                                     &luma.data,
                                     luma.width,
                                     luma.height,
-                                    plan.size.0,
-                                    plan.size.1,
+                                    plan.extent,
                                     (x0, y0, x1, y1),
                                 ) {
                                     self.draw_cropped_planes(
@@ -630,8 +628,7 @@ impl Renderer<'_> {
                                     &rgb.data,
                                     rgb.width,
                                     rgb.height,
-                                    plan.size.0,
-                                    plan.size.1,
+                                    plan.extent,
                                     (x0, y0, x1, y1),
                                 ) {
                                     self.draw_cropped_planes(
@@ -735,8 +732,7 @@ impl Renderer<'_> {
                         self.global.level,
                         &self.global.hermite_cache,
                         packed,
-                        plan.size.0,
-                        plan.size.1,
+                        plan.extent,
                         None,
                         &self.global.bands.budget.stop,
                     )
@@ -766,8 +762,7 @@ impl Renderer<'_> {
                         self.global.level,
                         &self.global.hermite_cache,
                         packed,
-                        plan.size.0,
-                        plan.size.1,
+                        plan.extent,
                         Some((x0, y0, x1, y1)),
                         &self.global.bands.budget.stop,
                     ) {
@@ -1097,8 +1092,15 @@ impl Renderer<'_> {
                         let color = c.to_rgba().to_rgba8();
                         let rgb = [color[0], color[1], color[2]];
                         let alpha = color[3];
-                        let drawn_key = key
-                            .map(|k| DrawnKey::new_stencil(k, transform, rgb, self.in_type3_glyph));
+                        let drawn_key = key.map(|k| {
+                            DrawnKey::new(
+                                k,
+                                transform,
+                                self.in_type3_glyph,
+                                self.global.on_grid(transform),
+                                Some(rgb),
+                            )
+                        });
                         let drawn =
                             drawn_key.and_then(|k| self.global.image_cache.borrow_mut().drawn(k));
 
@@ -1242,7 +1244,15 @@ impl Renderer<'_> {
                 // the decoded image. Otherwise decode as upstream does.
                 let target = (target_width, target_height);
                 let key = self.global.image_cache.borrow_mut().key(&r, target);
-                let drawn_key = key.map(|key| DrawnKey::new(key, transform, self.in_type3_glyph));
+                let drawn_key = key.map(|key| {
+                    DrawnKey::new(
+                        key,
+                        transform,
+                        self.in_type3_glyph,
+                        self.global.on_grid(transform),
+                        None,
+                    )
+                });
                 let drawn =
                     drawn_key.and_then(|key| self.global.image_cache.borrow_mut().drawn(key));
                 if let Some(layout) = self.global.bands.layout(r.stream()) {
@@ -1315,7 +1325,11 @@ impl Renderer<'_> {
             false,
             (layout.width, layout.height),
             image.interpolate() || self.global.force_image_interpolation,
-            layout.alpha,
+            if layout.alpha {
+                Alpha::Premultiplied
+            } else {
+                Alpha::Opaque
+            },
             4,
         );
         // A reduction along one axis need not enlarge the other in memory.
@@ -1323,6 +1337,7 @@ impl Renderer<'_> {
         let (max_w, max_h) = layout.max_size();
         if plan.size.0 > max_w || plan.size.1 > max_h {
             plan.size = (plan.size.0.min(max_w), plan.size.1.min(max_h));
+            plan.extent = (plan.size.0.into(), plan.size.1.into());
             plan.additional_transform = Affine::scale_non_uniform(
                 f64::from(layout.width) / f64::from(plan.size.0),
                 f64::from(layout.height) / f64::from(plan.size.1),
@@ -1338,7 +1353,8 @@ impl Renderer<'_> {
         } else {
             return Ok(());
         };
-        let pixels = super::resample::bands::render(self.global, image, layout, plan.size, region)?;
+        let pixels =
+            super::resample::bands::render(self.global, image, layout, plan.extent, region)?;
         self.draw_rgba(&plan, region, pixels, key.map(|k| (k, Affine::IDENTITY)));
         Ok(())
     }
@@ -1462,78 +1478,19 @@ pub(super) fn plan_packed_at(
     packed: &PackedBilevel,
     may_have_transparency: bool,
 ) -> ImagePlan {
-    let mut additional_transform = Affine::IDENTITY;
-    let (x_scale, y_scale) = {
-        let (x, y) = x_y_advances(&cur_transform);
-        (x.length() as f32, y.length() as f32)
-    };
-    let img_width = packed.width;
-    let img_height = packed.height;
-    let interpolate = packed.interpolate || global.force_image_interpolation;
-
-    let mut quality = if interpolate {
-        ImageQuality::Medium
-    } else {
-        ImageQuality::Low
-    };
-    let mut has_alpha = may_have_transparency;
-    let needs_resize = x_scale < 1.0 || y_scale < 1.0;
-    let (new_width, new_height) = if needs_resize {
-        let w = (img_width as f32 * x_scale)
-            .ceil()
-            .max(1.0)
-            .min((u16::MAX / 2) as f32) as u32;
-        let h = (img_height as f32 * y_scale)
-            .ceil()
-            .max(1.0)
-            .min((u16::MAX / 2) as f32) as u32;
-        if in_type3_glyph {
-            quality = ImageQuality::High;
-        }
-        (w, h)
-    } else {
-        (img_width, img_height)
-    };
-
-    if needs_resize {
-        additional_transform = Affine::scale_non_uniform(
-            img_width as f64 / new_width as f64,
-            img_height as f64 / new_height as f64,
-        );
-    }
-    let padded = in_type3_glyph;
-    if padded {
-        additional_transform *= Affine::translate((-2.0, -2.0));
-        has_alpha = true;
-    }
-    let rgba_bytes = (new_width as usize + 4) * (new_height as usize + 4) * 4;
-    let cache = global.image_cache.borrow();
-    let (whole, compact_bpp) = if padded || cache.fits(rgba_bytes) {
-        (true, 4)
-    } else if !has_alpha && needs_resize {
-        let compact_bytes = (new_width as usize + 4) * (new_height as usize + 4);
-        if cache.fits(compact_bytes) {
-            (true, 1)
-        } else {
-            (false, 4)
-        }
-    } else {
-        (false, 4)
-    };
-    drop(cache);
-
-    ImagePlan {
+    plan_raster(
+        global,
         cur_transform,
-        additional_transform,
-        quality,
-        may_have_transparency: has_alpha,
-        needs_resize,
-        source_size: (img_width, img_height),
-        size: (new_width, new_height),
-        padded,
-        whole,
-        compact_bpp,
-    }
+        in_type3_glyph,
+        (packed.width, packed.height),
+        packed.interpolate || global.force_image_interpolation,
+        if may_have_transparency {
+            Alpha::Stencil
+        } else {
+            Alpha::Opaque
+        },
+        1,
+    )
 }
 
 /// EVB: upstream's size and quality decisions for one image draw, or `None`
@@ -1568,9 +1525,19 @@ pub(super) fn plan_image_at(
         in_type3_glyph,
         (img_width, img_height),
         interpolate,
-        alpha_data.is_some(),
+        match (image_data, alpha_data) {
+            (_, None) => Alpha::Opaque,
+            (RenderImageData::Solid(_), _) => Alpha::Stencil,
+            _ => Alpha::Premultiplied,
+        },
         candidate_bpp,
     ))
+}
+
+enum Alpha {
+    Opaque,
+    Stencil,
+    Premultiplied,
 }
 
 fn plan_raster(
@@ -1579,7 +1546,7 @@ fn plan_raster(
     in_type3_glyph: bool,
     (img_width, img_height): (u32, u32),
     interpolate: bool,
-    mut may_have_transparency: bool,
+    alpha: Alpha,
     candidate_bpp: usize,
 ) -> ImagePlan {
     let mut additional_transform = Affine::IDENTITY;
@@ -1608,16 +1575,34 @@ fn plan_raster(
         (img_width, img_height)
     };
 
+    // The allocation must cover the last pixel. Its rounded size must not change
+    // the filter phase or make nearest-neighbour sampling skip a row halfway down.
+    let mut extent = (f64::from(new_width), f64::from(new_height));
     if needs_resize {
-        additional_transform = Affine::scale_non_uniform(
-            img_width as f64 / new_width as f64,
-            img_height as f64 / new_height as f64,
-        );
+        if !interpolate
+            && !matches!(alpha, Alpha::Premultiplied)
+            && !in_type3_glyph
+            && global.on_grid(cur_transform)
+        {
+            let exact = (
+                f64::from(img_width) * x.length(),
+                f64::from(img_height) * y.length(),
+            );
+            if exact.0.ceil() == extent.0
+                && exact.1.ceil() == extent.1
+                && exact.0 >= 1.
+                && exact.1 >= 1.
+            {
+                extent = exact;
+            }
+        }
+        additional_transform =
+            Affine::scale_non_uniform(img_width as f64 / extent.0, img_height as f64 / extent.1);
     }
     let padded = in_type3_glyph;
+    let may_have_transparency = padded || !matches!(alpha, Alpha::Opaque);
     if padded {
         additional_transform *= Affine::translate((-2.0, -2.0));
-        may_have_transparency = true;
     }
 
     let rgba_bytes = (new_width as usize + 4) * (new_height as usize + 4) * 4;
@@ -1644,6 +1629,7 @@ fn plan_raster(
         needs_resize,
         source_size: (img_width, img_height),
         size: (new_width, new_height),
+        extent,
         padded,
         whole,
         compact_bpp,
@@ -1688,8 +1674,9 @@ pub(super) fn resize_planes_with(
             scaler, data, img_width, img_height, new_width, new_height, format,
         )
     };
+    let fractional = plan.extent != (new_width.into(), new_height.into());
     let prefer_streaming_luma =
-        cfg!(target_arch = "wasm32") || new_width.saturating_mul(2) >= img_width;
+        fractional || cfg!(target_arch = "wasm32") || new_width.saturating_mul(2) >= img_width;
     match (image_data, alpha_data) {
         (RenderImageData::Solid(solid), Some(alpha)) => {
             let resized = if prefer_streaming_luma {
@@ -1700,8 +1687,7 @@ pub(super) fn resize_planes_with(
                     &alpha.data,
                     img_width,
                     img_height,
-                    new_width,
-                    new_height,
+                    plan.extent,
                     (0, 0, new_width, new_height),
                 )
             } else {
@@ -1719,8 +1705,7 @@ pub(super) fn resize_planes_with(
                     &luma.data,
                     img_width,
                     img_height,
-                    new_width,
-                    new_height,
+                    plan.extent,
                     (0, 0, new_width, new_height),
                 )
             } else {
@@ -1753,6 +1738,19 @@ pub(super) fn resize_planes_with(
                 new_height,
             ))
         }
+        (RenderImageData::Rgb(rgb), None) if fractional => Planes::Rgb(
+            resample_rgb_hermite_region(
+                global.level,
+                global.cores(),
+                &global.hermite_cache,
+                &rgb.data,
+                img_width,
+                img_height,
+                plan.extent,
+                (0, 0, new_width, new_height),
+            )
+            .unwrap_or_else(|| resize(&rgb.data, ImagePixelFormat::Rgb)),
+        ),
         (RenderImageData::Rgb(rgb), None) => Planes::Rgb(resize(&rgb.data, ImagePixelFormat::Rgb)),
         (RenderImageData::Solid(solid), None) => {
             let rgba = solid

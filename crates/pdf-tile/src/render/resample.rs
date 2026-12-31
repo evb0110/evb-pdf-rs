@@ -513,7 +513,7 @@ const MAX_HERMITE_CACHE_ENTRIES: usize = 8;
 /// at the same zoom within one `SinglePageSlice`.
 #[derive(Default)]
 pub(crate) struct HermiteWeightsCache {
-    entries: Vec<((usize, usize, bool), Arc<HermiteWeights>)>,
+    entries: Vec<((usize, u64, bool), Arc<HermiteWeights>)>,
 }
 
 impl HermiteWeightsCache {
@@ -524,10 +524,10 @@ impl HermiteWeightsCache {
     pub(crate) fn get_or_build(
         &mut self,
         in_size: usize,
-        out_size: usize,
+        extent: f64,
         with_255: bool,
     ) -> Option<Arc<HermiteWeights>> {
-        let key = (in_size, out_size, with_255);
+        let key = (in_size, extent.to_bits(), with_255);
         if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
             let entry = self.entries.remove(pos);
             let value = entry.1.clone();
@@ -536,7 +536,7 @@ impl HermiteWeightsCache {
         }
         // A table built with `with_255 = true` also satisfies `with_255 = false`.
         if !with_255 {
-            let alt = (in_size, out_size, true);
+            let alt = (in_size, extent.to_bits(), true);
             if let Some(pos) = self.entries.iter().position(|(k, _)| *k == alt) {
                 let entry = self.entries.remove(pos);
                 let value = entry.1.clone();
@@ -544,7 +544,7 @@ impl HermiteWeightsCache {
                 return Some(value);
             }
         }
-        let built = Arc::new(HermiteWeights::new(in_size, out_size, with_255)?);
+        let built = Arc::new(HermiteWeights::new(in_size, extent, with_255)?);
         if self.entries.len() >= MAX_HERMITE_CACHE_ENTRIES {
             self.entries.remove(0);
         }
@@ -556,46 +556,45 @@ impl HermiteWeightsCache {
 impl HermiteWeights {
     /// Generates exact `pic-scale` 0.7.16 `ResamplingFunction::Hermite` i16 weights
     /// (`PRECISION = 15`, `min_kernel_size = 1.0`, `bc_spline(x, 0, 0)`).
-    pub(crate) fn new(in_size: usize, out_size: usize, with_255: bool) -> Option<Self> {
+    pub(crate) fn new(in_size: usize, extent: f64, with_255: bool) -> Option<Self> {
+        let out_size = extent.ceil() as usize;
         if in_size == 0 || out_size == 0 {
             return None;
         }
-        let precise_scale = in_size as f64 / out_size as f64;
+        let precise_scale = in_size as f64 / extent;
         let filter_scale_cutoff = precise_scale.max(1.0);
         let radius = filter_scale_cutoff; // min_kernel_size = 1.0
-        let support_span = if in_size > out_size {
-            in_size
-        } else {
-            out_size
-        };
-        let support = 2.0 * support_span as f64;
+        let support = 2.0 * (in_size as f64).max(extent);
         let filter_scale: f32 = filter_scale_cutoff.recip() as f32;
         let kernel_size = ((2.0 * radius).ceil() as usize).min(in_size).max(1);
 
         const MAX_EXACT_POSITION: i64 = 1 << 52;
-        let denominator = i64::try_from(out_size).ok()?.checked_mul(2).filter(|d| {
+        i64::try_from(out_size).ok()?.checked_mul(2).filter(|d| {
             i64::try_from(in_size)
                 .is_ok_and(|n| d.checked_mul(n).is_some_and(|p| p <= MAX_EXACT_POSITION))
         })?;
-        let denominator_f = denominator as f64;
+        let denominator = 2. * extent;
 
         let mut f_weights = vec![0f32; kernel_size * out_size];
         let mut bounds = vec![TapBounds { start: 0, size: 0 }; out_size];
         let mut local_filters = vec![0f32; kernel_size];
 
-        let replay_phase =
-            kernel_size >= 8 && in_size <= (1 << 22) && in_size.is_multiple_of(out_size);
+        let replay_phase = extent == out_size as f64
+            && kernel_size >= 8
+            && in_size <= (1 << 22)
+            && in_size.is_multiple_of(out_size);
         let mut previous_phase: Option<(i64, usize)> = None;
         let mut repeated_phase: Option<std::ops::Range<usize>> = None;
         let mut filter_position = 0usize;
 
         for (i, bound) in bounds.iter_mut().enumerate() {
-            let center_num = (2 * i as i64 + 1) * in_size as i64 - out_size as i64;
-            let tap_num = |k: usize| k as i64 * denominator - center_num;
-            let tap_dx = |k: usize| tap_num(k) as f64 / denominator_f;
-            let in_support = |k: usize| (tap_num(k).unsigned_abs() as f64) < support;
+            // The last pixel samples the middle of the part covered by the scan.
+            let center_num = (i as f64 + extent.min((i + 1) as f64)) * in_size as f64 - extent;
+            let tap_num = |k: usize| k as f64 * denominator - center_num;
+            let tap_dx = |k: usize| tap_num(k) / denominator;
+            let in_support = |k: usize| tap_num(k).abs() < support;
 
-            let center = center_num as f64 / denominator_f;
+            let center = center_num / denominator;
             let mut start = ((center - radius).floor() + 1.0).clamp(0.0, in_size as f64) as usize;
             while start > 0 && in_support(start - 1) {
                 start -= 1;
@@ -615,7 +614,7 @@ impl HermiteWeights {
             *bound = TapBounds { start, size };
 
             if replay_phase {
-                let phase = (start as i64 * denominator - center_num, size);
+                let phase = (tap_num(start) as i64, size);
                 if previous_phase == Some(phase) {
                     f_weights.copy_within(
                         filter_position - kernel_size..filter_position,
@@ -2083,15 +2082,14 @@ pub(crate) fn resample_packed_bilevel_hermite_region(
     level: Level,
     weights_cache: &RefCell<HermiteWeightsCache>,
     packed: &PackedBilevel,
-    dst_w: u32,
-    dst_h: u32,
+    extent: (f64, f64),
     crop: Option<(u32, u32, u32, u32)>,
     stop: &Stop,
 ) -> Option<Vec<u8>> {
     let src_w = packed.width as usize;
     let src_h = packed.height as usize;
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
+    let dw = extent.0.ceil() as usize;
+    let dh = extent.1.ceil() as usize;
     let (x0, y0, x1, y1) = match crop {
         Some((rx0, ry0, rx1, ry1)) => (rx0 as usize, ry0 as usize, rx1 as usize, ry1 as usize),
         None => (0, 0, dw, dh),
@@ -2099,17 +2097,21 @@ pub(crate) fn resample_packed_bilevel_hermite_region(
     let out_w = x1 - x0;
     let out_h = y1 - y0;
 
-    let h_weights = if src_w != dw {
-        Some(
-            weights_cache
-                .borrow_mut()
-                .get_or_build(src_w, dw, src_h == dh && crop.is_none())?,
-        )
+    let h_weights = if src_w as f64 != extent.0 {
+        Some(weights_cache.borrow_mut().get_or_build(
+            src_w,
+            extent.0,
+            src_h as f64 == extent.1 && crop.is_none(),
+        )?)
     } else {
         None
     };
-    let v_weights = if src_h != dh {
-        Some(weights_cache.borrow_mut().get_or_build(src_h, dh, false)?)
+    let v_weights = if src_h as f64 != extent.1 {
+        Some(
+            weights_cache
+                .borrow_mut()
+                .get_or_build(src_h, extent.1, false)?,
+        )
     } else {
         None
     };
@@ -2816,15 +2818,14 @@ pub(crate) fn resample_luma_hermite_region(
     src: &[u8],
     src_w: u32,
     src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
+    extent: (f64, f64),
     crop: (u32, u32, u32, u32),
 ) -> Option<Vec<u8>> {
     let (sw, sh, dw, dh) = (
         src_w as usize,
         src_h as usize,
-        dst_w as usize,
-        dst_h as usize,
+        extent.0.ceil() as usize,
+        extent.1.ceil() as usize,
     );
     let (x0, y0, x1, y1) = (
         crop.0 as usize,
@@ -2836,13 +2837,21 @@ pub(crate) fn resample_luma_hermite_region(
         return None;
     }
 
-    let h_weights = if sw != dw {
-        Some(weights_cache.borrow_mut().get_or_build(sw, dw, false)?)
+    let h_weights = if sw as f64 != extent.0 {
+        Some(
+            weights_cache
+                .borrow_mut()
+                .get_or_build(sw, extent.0, false)?,
+        )
     } else {
         None
     };
-    let v_weights = if sh != dh {
-        Some(weights_cache.borrow_mut().get_or_build(sh, dh, false)?)
+    let v_weights = if sh as f64 != extent.1 {
+        Some(
+            weights_cache
+                .borrow_mut()
+                .get_or_build(sh, extent.1, false)?,
+        )
     } else {
         None
     };
@@ -3295,15 +3304,14 @@ pub(crate) fn resample_rgb_hermite_region(
     src: &[u8],
     src_w: u32,
     src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
+    extent: (f64, f64),
     crop: (u32, u32, u32, u32),
 ) -> Option<Vec<u8>> {
     let (sw, sh, dw, dh) = (
         src_w as usize,
         src_h as usize,
-        dst_w as usize,
-        dst_h as usize,
+        extent.0.ceil() as usize,
+        extent.1.ceil() as usize,
     );
     let (x0, y0, x1, y1) = (
         crop.0 as usize,
@@ -3320,13 +3328,21 @@ pub(crate) fn resample_rgb_hermite_region(
         return None;
     }
 
-    let h_weights = if sw != dw {
-        Some(weights_cache.borrow_mut().get_or_build(sw, dw, false)?)
+    let h_weights = if sw as f64 != extent.0 {
+        Some(
+            weights_cache
+                .borrow_mut()
+                .get_or_build(sw, extent.0, false)?,
+        )
     } else {
         None
     };
-    let v_weights = if sh != dh {
-        Some(weights_cache.borrow_mut().get_or_build(sh, dh, false)?)
+    let v_weights = if sh as f64 != extent.1 {
+        Some(
+            weights_cache
+                .borrow_mut()
+                .get_or_build(sh, extent.1, false)?,
+        )
     } else {
         None
     };
@@ -3517,9 +3533,17 @@ mod tests {
             .unwrap();
             let level = Level::new();
             let cache = RefCell::new(HermiteWeightsCache::default());
-            let got_luma =
-                resample_luma_hermite_region(level, 2, &cache, &luma, sw, sh, dw, dh, crop)
-                    .unwrap();
+            let got_luma = resample_luma_hermite_region(
+                level,
+                2,
+                &cache,
+                &luma,
+                sw,
+                sh,
+                (dw.into(), dh.into()),
+                crop,
+            )
+            .unwrap();
             let (x0, y0, x1, y1) = (
                 crop.0 as usize,
                 crop.1 as usize,
@@ -3553,8 +3577,17 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-            let got_rgb =
-                resample_rgb_hermite_region(level, 2, &cache, &rgb, sw, sh, dw, dh, crop).unwrap();
+            let got_rgb = resample_rgb_hermite_region(
+                level,
+                2,
+                &cache,
+                &rgb,
+                sw,
+                sh,
+                (dw.into(), dh.into()),
+                crop,
+            )
+            .unwrap();
             for (oy, y) in (y0..y1).enumerate() {
                 assert_eq!(
                     &got_rgb[oy * cw * 3..(oy + 1) * cw * 3],
@@ -4869,8 +4902,7 @@ mod tests {
                 level,
                 &cache,
                 &packed,
-                dw,
-                dh,
+                (dw.into(), dh.into()),
                 crop,
                 &Stop::default(),
             )
