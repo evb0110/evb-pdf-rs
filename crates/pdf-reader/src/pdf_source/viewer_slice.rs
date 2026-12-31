@@ -209,6 +209,8 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
     }
 
     let file_scan = options.file_scan();
+    // Keep streaming large Flate images even when this host could copy them.
+    let inline = max_bytes.min(appearances::MAX_SLICE_BYTES);
     if let Some(output) = file_scan {
         output.set(None);
     }
@@ -417,7 +419,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
                 // other streams and the slice itself keep their normal bounds.
                 if file_scan.is_some()
                     && candidate.is_none()
-                    && stream_len > (max_bytes / 2) as u64
+                    && stream_len > (inline / 2) as u64
                     && stream_len <= MAX_FILE_SCAN_BYTES
                     && file_scan_candidate(
                         &target.document.get_object(terminal_id)?.as_stream()?.dict,
@@ -550,7 +552,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
 
     knockout::clip_knockout_fills(&source, &mut slice_doc, &mut output_streams);
 
-    let write = |streams: &HashMap<_, _>| {
+    let write = |streams: &HashMap<_, _>, max_bytes| {
         write_slice(
             &source,
             &slice_doc,
@@ -566,7 +568,14 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
         bytes,
         complete: !partial,
     };
-    let result = write(&output_streams);
+    let result = write(
+        &output_streams,
+        if candidate.is_some() {
+            inline
+        } else {
+            max_bytes
+        },
+    );
     let (Some(output), Some(id)) = (file_scan, candidate.and_then(|id| id_map.get(&id))) else {
         return result.map(finish);
     };
@@ -578,7 +587,7 @@ pub fn read_selected_page_slice<B: ByteSource + ?Sized>(
     let Some((offset, len)) = output_streams.remove(id) else {
         return result.map(finish);
     };
-    let bytes = write(&output_streams)?;
+    let bytes = write(&output_streams, max_bytes)?;
     output.set(Some(FileScan {
         object: id.0,
         offset,

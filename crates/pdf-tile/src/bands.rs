@@ -85,10 +85,16 @@ impl ImageBudget {
         !cfg!(any(target_family = "wasm", target_os = "android")) && self.scan_bytes != 0
     }
 
+    /// Share the same limit between the slice writer and its consumer.
+    #[must_use]
+    pub fn slice_bytes(&self) -> usize {
+        (self.scan_bytes / 8).max(crate::MAX_PDF_BYTES)
+    }
+
     /// Leave room for the page slice and the visible pixmap.
     pub(crate) fn codec_bytes(&self) -> usize {
         self.scan_bytes
-            .saturating_sub(self.scan_bytes / 8 + MAX_IMAGE_DECODED_BYTES)
+            .saturating_sub(self.slice_bytes() + MAX_IMAGE_DECODED_BYTES)
     }
 
     /// Set the LRU budget for decoded and drawn images in this page slice.
@@ -190,7 +196,8 @@ impl ImageBudget {
         self
     }
 
-    pub(crate) fn check(&self) -> Result<(), NativeError> {
+    /// Stop during a long source copy as well as during decoding.
+    pub fn check(&self) -> Result<(), NativeError> {
         if self.stop.wanted() {
             return Err(cancelled());
         }

@@ -124,8 +124,12 @@ impl Inflater {
 }
 
 impl ResourceBudget {
-    fn new(images: crate::ImageBudget) -> Self {
-        let content_limit = images.content_bytes.max(MAX_CONTENT_STREAM_BYTES);
+    fn new(images: crate::ImageBudget, slice_len: usize) -> Self {
+        let mut content_limit = images.content_bytes.max(MAX_CONTENT_STREAM_BYTES);
+        // A newly admitted slice may itself be one uncompressed page program.
+        if slice_len > crate::MAX_PDF_BYTES {
+            content_limit = content_limit.max(slice_len);
+        }
         let stop = images.stop.clone();
         let (object_limit, image_decoded_limit) = if content_limit > MAX_CONTENT_STREAM_BYTES {
             (MAX_HOST_RESOURCE_OBJECTS, MAX_HOST_IMAGE_DECODED_BYTES)
@@ -253,8 +257,9 @@ pub(crate) struct PageResources {
 pub(crate) fn validate_page_resources(
     page: &Page<'_>,
     images: crate::ImageBudget,
+    slice_len: usize,
 ) -> Result<PageResources, NativeError> {
-    let mut budget = ResourceBudget::new(images);
+    let mut budget = ResourceBudget::new(images, slice_len);
     budget.bands.page_partial = page.raw().get::<bool>(PARTIAL_SCAN) == Some(true);
     let streams = page_content_streams(page.raw(), budget.object_limit)?;
     // Page::page_stream concatenates every occurrence, including repeated

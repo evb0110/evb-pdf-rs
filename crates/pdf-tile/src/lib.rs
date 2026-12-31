@@ -58,7 +58,7 @@ pub const REQUEST_HEADER_BYTES: usize = 12;
 /// Exact byte length of an `OP_RENDER` request: 12-byte header + width + height + bg + 6 * f64.
 pub const RENDER_REQUEST_BYTES: usize = 72;
 
-/// Maximum accepted raw single-page PDF slice byte length (64 MiB).
+/// Default raw single-page PDF slice limit, also used by the browser.
 pub const MAX_PDF_BYTES: usize = 64 * 1024 * 1024;
 /// Hard maximum pixels per tile (8,500,000 px = 34,000,000 RGBA8 bytes),
 /// allowing 108% Retina Letter/A4 (~4.1 MP) and 4K (~8.3 MP) pages to render
@@ -260,9 +260,10 @@ impl SinglePageSlice {
         if len == 0 {
             return Err(invalid_request("Single-page PDF slice must be non-empty"));
         }
-        if len > MAX_PDF_BYTES {
+        let limit = budget.slice_bytes();
+        if len > limit {
             return Err(too_large(format!(
-                "Single-page PDF slice ({len} bytes) exceeds the {MAX_PDF_BYTES}-byte ceiling"
+                "Single-page PDF slice ({len} bytes) exceeds the {limit}-byte ceiling"
             )));
         }
 
@@ -295,7 +296,7 @@ impl SinglePageSlice {
         }
 
         let stop = budget.stop.clone();
-        let resources = validate::validate_page_resources(&pdf.pages()[0], budget);
+        let resources = validate::validate_page_resources(&pdf.pages()[0], budget, len);
         // Whatever else went wrong may come from the work that was left out.
         if stop.happened() {
             return Err(bands::cancelled());
