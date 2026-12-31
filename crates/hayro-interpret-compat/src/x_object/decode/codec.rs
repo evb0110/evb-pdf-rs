@@ -432,10 +432,7 @@ fn jpeg(
         out_colorspace = ColorSpace::RGB;
     }
 
-    let options = DecoderOptions::default()
-        .set_max_width(u16::MAX as usize)
-        .set_max_height(u16::MAX as usize)
-        .jpeg_set_out_colorspace(out_colorspace);
+    let options = options.jpeg_set_out_colorspace(out_colorspace);
     decoder.set_options(options);
     let mut decoded = match jpeg_on_cores(&data, &decoder, options, cores, stop) {
         Some(decoded) => decoded,

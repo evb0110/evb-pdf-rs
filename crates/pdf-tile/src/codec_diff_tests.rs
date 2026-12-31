@@ -1188,39 +1188,31 @@ fn mutate_bytes(rng: &mut Rng, src: &[u8]) -> Vec<u8> {
 #[test]
 fn diff_jpeg_on_several_cores() {
     let mut rng = Rng(0x5EED_C0DE_2026_1231);
-    let pictures: [(&str, &[u8], u8); 6] = [
-        (
-            "444",
-            include_bytes!("../tests/fixtures/codecs/rows-444.jpg"),
-            3,
-        ),
-        (
-            "420",
-            include_bytes!("../tests/fixtures/codecs/rows-420.jpg"),
-            3,
-        ),
-        (
-            "420 restart",
-            include_bytes!("../tests/fixtures/codecs/rows-420-restart.jpg"),
-            3,
-        ),
-        (
-            "422 restart",
-            include_bytes!("../tests/fixtures/codecs/rows-422-restart.jpg"),
-            3,
-        ),
-        (
-            "gray",
-            include_bytes!("../tests/fixtures/codecs/rows-gray.jpg"),
-            1,
-        ),
-        (
-            "cmyk",
-            include_bytes!("../tests/fixtures/codecs/rows-cmyk.jpg"),
-            4,
-        ),
+    macro_rules! picture {
+        ($name:literal) => {
+            (
+                $name,
+                include_bytes!(concat!("../tests/fixtures/codecs/rows-", $name, ".jpg")).as_slice(),
+            )
+        };
+    }
+    let pictures = [
+        (picture!("444"), (637, 475, 3)),
+        (picture!("420"), (637, 475, 3)),
+        (picture!("420-restart"), (637, 475, 3)),
+        (picture!("422-restart"), (637, 475, 3)),
+        (picture!("gray"), (637, 475, 1)),
+        (picture!("cmyk"), (637, 475, 4)),
+        // The colors have no code for an unchanged level.
+        (picture!("no-level-code"), (16, 1376, 3)),
+        // Their blocks have no code for an early end.
+        (picture!("no-end-code"), (16, 1376, 3)),
+        // The table of the levels is defined again behind a fill byte.
+        (picture!("table-twice"), (512, 512, 1)),
+        // A strip has more than 256 restart markers.
+        (picture!("many-restarts"), (256, 264, 1)),
     ];
-    for (name, picture, components) in pictures {
+    for ((name, picture), (width, height, components)) in pictures {
         for case in 0..400 {
             let body = if case == 0 {
                 picture.to_vec()
@@ -1232,8 +1224,8 @@ fn diff_jpeg_on_several_cores() {
             let stream = pdf.xref().get::<Stream<'_>>(id).expect("stream");
             let params = ImageDecodeParams {
                 num_components: Some(components),
-                width: 637,
-                height: 475,
+                width,
+                height,
                 ..ImageDecodeParams::default()
             };
             let on = |cores| decode(&stream, &params, &Stop::default(), cores);
