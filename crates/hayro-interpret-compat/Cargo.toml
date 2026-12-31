@@ -43,6 +43,9 @@ path = "src/lib.rs"
 [dependencies.bitflags]
 version = "2.10"
 
+[dependencies.evb-pdf-wasm-support]
+path = "../pdf-wasm-support"
+
 [dependencies.hayro-cmap]
 version = "0.1.2"
 default-features = false
