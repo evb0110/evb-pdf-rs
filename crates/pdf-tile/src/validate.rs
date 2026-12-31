@@ -1642,7 +1642,7 @@ fn check_image_dict(
         return Ok(pixels);
     }
     #[cfg(not(target_family = "wasm"))]
-    if direct && pixels <= crate::bands::MAX_DIRECT_PIXELS && budget.large_scan.is_none() {
+    if direct && pixels <= evb_pdf_wasm_support::MAX_DIRECT_PIXELS && budget.large_scan.is_none() {
         if let Some((id, w, h)) = jpx_level(stream, &budget.bands.budget, (width, height)) {
             budget.bands.jpx = Some((id, w, h));
             budget.large_scan = Some(id);

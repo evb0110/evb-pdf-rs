@@ -6,6 +6,9 @@ pub mod bounded_io;
 pub mod pdf_catalog;
 pub mod wasm_request_allocation;
 
+/// Bound source work even when only a few rows or resolution levels are kept.
+pub const MAX_DIRECT_PIXELS: u64 = 160_000_000;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Error)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "kebab-case")]

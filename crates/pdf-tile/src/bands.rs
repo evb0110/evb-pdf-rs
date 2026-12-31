@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
+use evb_pdf_wasm_support::{NativeError, NativeErrorCode, MAX_DIRECT_PIXELS};
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
 use hayro_interpret::{Image, InterpreterWarning, Stop, WarningSinkFn};
 use zlib_rs::{Inflate, InflateFlush, Status};
@@ -22,9 +22,6 @@ use crate::validate::{
 use crate::{MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_PIXELS};
 
 pub(crate) mod jpeg;
-
-/// Bound source work even when only a few rows or resolution levels are kept.
-pub(crate) const MAX_DIRECT_PIXELS: u64 = 160_000_000;
 
 /// Held by the one page beyond the default limits that jobs may have open.
 static LARGE_PAGE: Mutex<()> = Mutex::new(());
