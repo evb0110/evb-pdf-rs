@@ -198,6 +198,7 @@ pub(crate) enum Samples {
     Gray1,
     Gray8,
     Gray16,
+    Rgb16,
     Indexed,
     Rgb,
     Cmyk,
@@ -212,6 +213,7 @@ impl Samples {
                 (b"DeviceGray", 8) => Some(Self::Gray8),
                 (b"DeviceGray", 16) => Some(Self::Gray16),
                 (b"DeviceRGB", 8) => Some(Self::Rgb),
+                (b"DeviceRGB", 16) => Some(Self::Rgb16),
                 (b"DeviceCMYK", 8) => Some(Self::Cmyk),
                 _ => None,
             },
@@ -272,7 +274,7 @@ impl Samples {
 
     pub(crate) fn channels(self) -> usize {
         match self {
-            Self::Rgb => 3,
+            Self::Rgb | Self::Rgb16 => 3,
             Self::Cmyk => 4,
             _ => 1,
         }
@@ -281,7 +283,7 @@ impl Samples {
     fn bits(self) -> usize {
         match self {
             Self::Gray1 => 1,
-            Self::Gray16 => 16,
+            Self::Gray16 | Self::Rgb16 => 16,
             _ => 8,
         }
     }
@@ -386,7 +388,7 @@ impl Layout {
             samples.channels() as u32,
             samples.bits() as u32,
         )?;
-        if !(matches!(predictor, 1 | 10..=15) || predictor == 2 && samples.bits() == 8) {
+        if !(matches!(predictor, 1 | 10..=15) || predictor == 2 && samples.bits() >= 8) {
             return None;
         }
         Some(Self {
@@ -874,6 +876,14 @@ impl<'a> Plane<'a> {
         }
         match tag[0] {
             0 => {}
+            // TIFF differences are per sample. PNG Sub acts on individual bytes.
+            1 if !png && layout.samples.bits() == 16 => {
+                for i in (step..row.len()).step_by(2) {
+                    let left = u16::from_be_bytes([row[i - step], row[i - step + 1]]);
+                    let value = u16::from_be_bytes([row[i], row[i + 1]]).wrapping_add(left);
+                    row[i..i + 2].copy_from_slice(&value.to_be_bytes());
+                }
+            }
             1 => {
                 for i in step..row.len() {
                     row[i] = row[i].wrapping_add(row[i - step]);

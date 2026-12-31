@@ -161,14 +161,18 @@ fn resample(
                 }));
                 ImagePlanes::Luma(&converted)
             }
-            Samples::Gray16 => {
+            Samples::Gray16 | Samples::Rgb16 => {
                 converted.clear();
                 converted.extend(
-                    samples[2 * left..2 * right]
+                    samples[2 * left * channels..2 * right * channels]
                         .chunks_exact(2)
                         .map(|v| ((u32::from(u16::from_be_bytes([v[0], v[1]])) + 128) / 257) as u8),
                 );
-                ImagePlanes::Luma(&converted)
+                if channels == 3 {
+                    ImagePlanes::Rgb(&converted)
+                } else {
+                    ImagePlanes::Luma(&converted)
+                }
             }
             Samples::Indexed | Samples::Cmyk => {
                 converted.resize(cols as usize * 3, 0);
