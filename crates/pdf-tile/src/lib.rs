@@ -156,12 +156,14 @@ self_cell::self_cell! {
     }
 }
 
-/// Threads that can run at the same time. The browser build has one.
+/// Threads that can run at the same time. The browser build has one. Asked once:
+/// Linux reads several files for the answer, which every tile would wait for.
 fn cores() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     if cfg!(target_family = "wasm") {
         return 1;
     }
-    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
 }
 
 /// The straight RGBA8 pixels of a page or a part of it.
