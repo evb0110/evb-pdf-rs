@@ -130,8 +130,10 @@ pub(crate) struct GlobalState {
 impl GlobalState {
     fn image_phase(&self, transform: Affine) -> Option<(f64, f64)> {
         let [a, b, c, d, x, y] = transform.as_coeffs();
+        // Whole-tile translations must give the filter and both caches the same phase.
+        let phase = |v: f64| ((v - resample::Axis::edge(v)) * 65536.).round_ties_even() / 65536.;
         (self.exact_placement && a > 0. && d > 0. && b == 0. && c == 0.)
-            .then(|| (x - resample::Axis::edge(x), y - resample::Axis::edge(y)))
+            .then(|| (phase(x), phase(y)))
     }
 
     /// Threads that may work on one picture.
