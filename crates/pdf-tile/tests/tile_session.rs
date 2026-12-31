@@ -2544,7 +2544,7 @@ fn a_reduced_scan_keeps_its_position_against_the_page() {
         "q 100 0 0 100 0 0 cm /Scan Do Q",
     );
     let mut page = SinglePageSlice::open(pdf).unwrap();
-    let mut draw = |width: f64, exact_placement| {
+    let mut draw = |width: f64, x: f64, exact_placement| {
         let scale = width / 100.;
         let options = TileOptions {
             background: TileBackground::OpaqueWhite,
@@ -2554,28 +2554,30 @@ fn a_reduced_scan_keeps_its_position_against_the_page() {
             width.ceil() as u32,
             1,
             options,
-            [scale, 0., 0., -scale, 0., width],
+            [scale, 0., 0., -scale, x, width],
         )
         .unwrap()
         .complete()
         .unwrap()
     };
     for width in [400., 200., 100.] {
-        assert_eq!(draw(width, false), draw(width, true));
+        assert_eq!(draw(width, 0., false), draw(width, 0., true));
     }
     let width = 151.2;
-    let original = draw(width, false);
-    let row = draw(width, true);
-    assert_eq!(original, draw(width, false));
-    let mut mass = 0.;
-    let mut moment = 0.;
-    for (x, pixel) in row.chunks_exact(4).enumerate() {
-        let ink = f64::from(255 - pixel[0]);
-        mass += ink;
-        moment += ink * (x as f64 + 0.5);
+    let original = draw(width, 0., false);
+    for x in [0., 0.37, 0.79] {
+        let row = draw(width, x, true);
+        let mut mass = 0.;
+        let mut moment = 0.;
+        for (x, pixel) in row.chunks_exact(4).enumerate() {
+            let ink = f64::from(255 - pixel[0]);
+            mass += ink;
+            moment += ink * (x as f64 + 0.5);
+        }
+        let center = moment / mass;
+        assert!((center - x - width * 0.7).abs() < 0.1, "{x} {center}");
     }
-    let center = moment / mass;
-    assert!((center - width * 0.7).abs() < 0.1, "{center}");
+    assert_eq!(original, draw(width, 0., false));
 }
 
 #[test]

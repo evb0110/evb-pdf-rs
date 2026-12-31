@@ -494,6 +494,33 @@ struct TapBounds {
     size: usize,
 }
 
+/// Image origin relative to the first assigned pixel edge, and true device length.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Axis {
+    pub start: f64,
+    pub length: f64,
+}
+
+impl Axis {
+    // Adjacent strips must agree even if they compute a half-pixel edge a few ulps apart.
+    pub(super) fn edge(x: f64) -> f64 {
+        ((x * 1024.).round_ties_even() / 1024. + 0.5).floor()
+    }
+
+    pub(super) fn pixels(self) -> u32 {
+        Self::edge(self.start + self.length) as u32
+    }
+}
+
+impl From<u32> for Axis {
+    fn from(n: u32) -> Self {
+        Self {
+            start: 0.,
+            length: n.into(),
+        }
+    }
+}
+
 /// Fixed-point 1D Hermite filter weights matching `pic-scale` 0.7.16 bit-for-bit.
 pub(crate) struct HermiteWeights {
     weights: Vec<i16>,
@@ -502,7 +529,7 @@ pub(crate) struct HermiteWeights {
     bounds: Vec<TapBounds>,
     kernel_size: usize,
     all_non_negative: bool,
-    /// True when every filter row sums to `1 << PRECISION` and `bounds.start` is
+    /// True when every filter row preserves constant bytes and `bounds.start` is
     /// monotonically non-decreasing, enabling bit-exact uniform-span shortcuts.
     uniform_span_exact: bool,
 }
@@ -513,7 +540,7 @@ const MAX_HERMITE_CACHE_ENTRIES: usize = 8;
 /// at the same zoom within one `SinglePageSlice`.
 #[derive(Default)]
 pub(crate) struct HermiteWeightsCache {
-    entries: Vec<((usize, u64, bool), Arc<HermiteWeights>)>,
+    entries: Vec<((usize, Axis, bool), Arc<HermiteWeights>)>,
 }
 
 impl HermiteWeightsCache {
@@ -524,10 +551,10 @@ impl HermiteWeightsCache {
     pub(crate) fn get_or_build(
         &mut self,
         in_size: usize,
-        extent: f64,
+        extent: Axis,
         with_255: bool,
     ) -> Option<Arc<HermiteWeights>> {
-        let key = (in_size, extent.to_bits(), with_255);
+        let key = (in_size, extent, with_255);
         if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
             let entry = self.entries.remove(pos);
             let value = entry.1.clone();
@@ -536,7 +563,7 @@ impl HermiteWeightsCache {
         }
         // A table built with `with_255 = true` also satisfies `with_255 = false`.
         if !with_255 {
-            let alt = (in_size, extent.to_bits(), true);
+            let alt = (in_size, extent, true);
             if let Some(pos) = self.entries.iter().position(|(k, _)| *k == alt) {
                 let entry = self.entries.remove(pos);
                 let value = entry.1.clone();
@@ -556,8 +583,12 @@ impl HermiteWeightsCache {
 impl HermiteWeights {
     /// Generates exact `pic-scale` 0.7.16 `ResamplingFunction::Hermite` i16 weights
     /// (`PRECISION = 15`, `min_kernel_size = 1.0`, `bc_spline(x, 0, 0)`).
-    pub(crate) fn new(in_size: usize, extent: f64, with_255: bool) -> Option<Self> {
-        let out_size = extent.ceil() as usize;
+    pub(crate) fn new(in_size: usize, extent: Axis, with_255: bool) -> Option<Self> {
+        let out_size = extent.pixels() as usize;
+        let Axis {
+            start: offset,
+            length: extent,
+        } = extent;
         if in_size == 0 || out_size == 0 {
             return None;
         }
@@ -579,7 +610,8 @@ impl HermiteWeights {
         let mut bounds = vec![TapBounds { start: 0, size: 0 }; out_size];
         let mut local_filters = vec![0f32; kernel_size];
 
-        let replay_phase = extent == out_size as f64
+        let replay_phase = offset == 0.
+            && extent == out_size as f64
             && kernel_size >= 8
             && in_size <= (1 << 22)
             && in_size.is_multiple_of(out_size);
@@ -588,8 +620,7 @@ impl HermiteWeights {
         let mut filter_position = 0usize;
 
         for (i, bound) in bounds.iter_mut().enumerate() {
-            // The last pixel samples the middle of the part covered by the scan.
-            let center_num = (i as f64 + extent.min((i + 1) as f64)) * in_size as f64 - extent;
+            let center_num = (2. * (i as f64 - offset) + 1.) * in_size as f64 - extent;
             let tap_num = |k: usize| k as f64 * denominator - center_num;
             let tap_dx = |k: usize| tap_num(k) / denominator;
             let in_support = |k: usize| tap_num(k).abs() < support;
@@ -727,9 +758,11 @@ impl HermiteWeights {
         let all_non_negative = weights.iter().all(|&w| w >= 0);
         let uniform_span_exact = all_non_negative
             && bounds.windows(2).all(|w| w[0].start <= w[1].start)
-            && weights
-                .chunks_exact(kernel_size)
-                .all(|row| row.iter().map(|&w| i32::from(w)).sum::<i32>() == (1 << PRECISION));
+            && weights.chunks_exact(kernel_size).all(|row| {
+                // One tap caps at 32767. For every byte v, (v * 32767 + 16384) >> 15 is still v.
+                let sum = row.iter().map(|&w| i32::from(w)).sum::<i32>();
+                matches!(sum, 32767 | 32768)
+            });
 
         Some(Self {
             weights,
@@ -2082,14 +2115,14 @@ pub(crate) fn resample_packed_bilevel_hermite_region(
     level: Level,
     weights_cache: &RefCell<HermiteWeightsCache>,
     packed: &PackedBilevel,
-    extent: (f64, f64),
+    extent: (Axis, Axis),
     crop: Option<(u32, u32, u32, u32)>,
     stop: &Stop,
 ) -> Option<Vec<u8>> {
     let src_w = packed.width as usize;
     let src_h = packed.height as usize;
-    let dw = extent.0.ceil() as usize;
-    let dh = extent.1.ceil() as usize;
+    let dw = extent.0.pixels() as usize;
+    let dh = extent.1.pixels() as usize;
     let (x0, y0, x1, y1) = match crop {
         Some((rx0, ry0, rx1, ry1)) => (rx0 as usize, ry0 as usize, rx1 as usize, ry1 as usize),
         None => (0, 0, dw, dh),
@@ -2097,16 +2130,16 @@ pub(crate) fn resample_packed_bilevel_hermite_region(
     let out_w = x1 - x0;
     let out_h = y1 - y0;
 
-    let h_weights = if src_w as f64 != extent.0 {
+    let h_weights = if Axis::from(src_w as u32) != extent.0 {
         Some(weights_cache.borrow_mut().get_or_build(
             src_w,
             extent.0,
-            src_h as f64 == extent.1 && crop.is_none(),
+            Axis::from(src_h as u32) == extent.1 && crop.is_none(),
         )?)
     } else {
         None
     };
-    let v_weights = if src_h as f64 != extent.1 {
+    let v_weights = if Axis::from(src_h as u32) != extent.1 {
         Some(
             weights_cache
                 .borrow_mut()
@@ -2818,14 +2851,14 @@ pub(crate) fn resample_luma_hermite_region(
     src: &[u8],
     src_w: u32,
     src_h: u32,
-    extent: (f64, f64),
+    extent: (Axis, Axis),
     crop: (u32, u32, u32, u32),
 ) -> Option<Vec<u8>> {
     let (sw, sh, dw, dh) = (
         src_w as usize,
         src_h as usize,
-        extent.0.ceil() as usize,
-        extent.1.ceil() as usize,
+        extent.0.pixels() as usize,
+        extent.1.pixels() as usize,
     );
     let (x0, y0, x1, y1) = (
         crop.0 as usize,
@@ -2837,7 +2870,7 @@ pub(crate) fn resample_luma_hermite_region(
         return None;
     }
 
-    let h_weights = if sw as f64 != extent.0 {
+    let h_weights = if Axis::from(sw as u32) != extent.0 {
         Some(
             weights_cache
                 .borrow_mut()
@@ -2846,7 +2879,7 @@ pub(crate) fn resample_luma_hermite_region(
     } else {
         None
     };
-    let v_weights = if sh as f64 != extent.1 {
+    let v_weights = if Axis::from(sh as u32) != extent.1 {
         Some(
             weights_cache
                 .borrow_mut()
@@ -3304,14 +3337,14 @@ pub(crate) fn resample_rgb_hermite_region(
     src: &[u8],
     src_w: u32,
     src_h: u32,
-    extent: (f64, f64),
+    extent: (Axis, Axis),
     crop: (u32, u32, u32, u32),
 ) -> Option<Vec<u8>> {
     let (sw, sh, dw, dh) = (
         src_w as usize,
         src_h as usize,
-        extent.0.ceil() as usize,
-        extent.1.ceil() as usize,
+        extent.0.pixels() as usize,
+        extent.1.pixels() as usize,
     );
     let (x0, y0, x1, y1) = (
         crop.0 as usize,
@@ -3328,7 +3361,7 @@ pub(crate) fn resample_rgb_hermite_region(
         return None;
     }
 
-    let h_weights = if sw as f64 != extent.0 {
+    let h_weights = if Axis::from(sw as u32) != extent.0 {
         Some(
             weights_cache
                 .borrow_mut()
@@ -3337,7 +3370,7 @@ pub(crate) fn resample_rgb_hermite_region(
     } else {
         None
     };
-    let v_weights = if sh as f64 != extent.1 {
+    let v_weights = if Axis::from(sh as u32) != extent.1 {
         Some(
             weights_cache
                 .borrow_mut()
@@ -4831,6 +4864,21 @@ mod tests {
         let scaler = Scaler::new(ResamplingFunction::Hermite);
         let level = Level::new();
         let cache = RefCell::new(HermiteWeightsCache::default());
+        let edge = HermiteWeights::new(
+            17,
+            Axis {
+                start: 0.,
+                length: 16.55,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(edge.uniform_span_exact);
+        for v in 0..=255 {
+            let mut row = [0; 17];
+            convolve_horiz_u8_row_range(&[v; 17], &mut row, &edge, 0, 17);
+            assert_eq!(row, [v; 17]);
+        }
         let mut seed = 0xfeed_faceu32;
         let mut next_u8 = || {
             seed ^= seed << 13;

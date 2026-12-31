@@ -128,16 +128,10 @@ pub(crate) struct GlobalState {
 }
 
 impl GlobalState {
-    /// Only an upright scan starting at a pixel edge can use the device grid directly.
-    fn on_grid(&self, transform: Affine) -> bool {
+    fn image_phase(&self, transform: Affine) -> Option<(f64, f64)> {
         let [a, b, c, d, x, y] = transform.as_coeffs();
-        self.exact_placement
-            && a > 0.
-            && d > 0.
-            && b == 0.
-            && c == 0.
-            && (x - x.round()).abs() < 1e-5
-            && (y - y.round()).abs() < 1e-5
+        (self.exact_placement && a > 0. && d > 0. && b == 0. && c == 0.)
+            .then(|| (x - resample::Axis::edge(x), y - resample::Axis::edge(y)))
     }
 
     /// Threads that may work on one picture.

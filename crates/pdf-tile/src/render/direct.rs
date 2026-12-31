@@ -46,7 +46,7 @@ use super::image::{
 use super::image_cache::{DecodedRaster, DecodedStencil, DrawnImage, DrawnKey, DrawnPixels};
 use super::resample::{
     resample_luma_hermite_region, resample_packed_bilevel_hermite_region,
-    resample_rgb_hermite_region,
+    resample_rgb_hermite_region, Axis,
 };
 use super::{convert_blend_mode, GlobalState, RenderCache, RenderSettings, Renderer};
 use crate::TileBackground;
@@ -360,9 +360,9 @@ struct CapturedImage {
 }
 
 enum VelloWholeFallback {
-    PackedRaster(Rc<DecodedRaster>, (f64, f64)),
+    PackedRaster(Rc<DecodedRaster>, (Axis, Axis)),
     PackedStencil {
-        extent: (f64, f64),
+        extent: (Axis, Axis),
         decoded: Rc<DecodedStencil>,
         color: [u8; 3],
     },
@@ -920,8 +920,15 @@ impl<'a> TileDevice<'a> {
         let target = (target_width, target_height);
 
         let key = self.global.image_cache.borrow_mut().key(&r, target);
-        let drawn_key = key
-            .map(|key| DrawnKey::new(key, transform, false, self.global.on_grid(transform), None));
+        let drawn_key = key.map(|key| {
+            DrawnKey::new(
+                key,
+                transform,
+                false,
+                self.global.image_phase(transform),
+                None,
+            )
+        });
         let drawn = drawn_key.and_then(|key| self.global.image_cache.borrow_mut().drawn(key));
         if let Some(drawn) = drawn {
             let final_transform = transform * drawn.scale * drawn.additional;
@@ -1420,7 +1427,7 @@ impl<'a> TileDevice<'a> {
                 k,
                 transform,
                 false,
-                self.global.on_grid(transform),
+                self.global.image_phase(transform),
                 Some(rgb),
             )
         });

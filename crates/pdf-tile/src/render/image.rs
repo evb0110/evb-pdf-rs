@@ -3,7 +3,7 @@ use super::resample::{
     resample_luma_hermite_region, resample_packed_bilevel_hermite_region,
     resample_rgb_hermite_region, try_decode_ccitt_raster_packed, try_decode_ccitt_stencil_packed,
     try_decode_flate_raster_packed, try_decode_flate_stencil_packed, try_decode_flate_u8_raster,
-    try_decode_jbig2_raster_packed, try_decode_jbig2_stencil_packed, PackedBilevel,
+    try_decode_jbig2_raster_packed, try_decode_jbig2_stencil_packed, Axis, PackedBilevel,
 };
 use super::{GlobalState, Renderer};
 use fearless_simd::{
@@ -108,7 +108,7 @@ pub(super) struct ImagePlan {
     pub(super) needs_resize: bool,
     pub(super) source_size: (u32, u32),
     pub(super) size: (u32, u32),
-    pub(super) extent: (f64, f64),
+    pub(super) extent: (Axis, Axis),
     pub(super) padded: bool,
     pub(super) whole: bool,
     /// Bytes per pixel used when caching `whole` (`4` for `Pixmap`, `1`/`3` when
@@ -1097,7 +1097,7 @@ impl Renderer<'_> {
                                 k,
                                 transform,
                                 self.in_type3_glyph,
-                                self.global.on_grid(transform),
+                                self.global.image_phase(transform),
                                 Some(rgb),
                             )
                         });
@@ -1249,7 +1249,7 @@ impl Renderer<'_> {
                         key,
                         transform,
                         self.in_type3_glyph,
-                        self.global.on_grid(transform),
+                        self.global.image_phase(transform),
                         None,
                     )
                 });
@@ -1558,47 +1558,37 @@ fn plan_raster(
         ImageQuality::Low
     };
     let needs_resize = x_scale < 1.0 || y_scale < 1.0;
-    let (new_width, new_height) = if needs_resize {
-        let w = (img_width as f32 * x_scale)
-            .ceil()
-            .max(1.0)
-            .min((u16::MAX / 2) as f32) as u32;
-        let h = (img_height as f32 * y_scale)
-            .ceil()
-            .max(1.0)
-            .min((u16::MAX / 2) as f32) as u32;
+    let mut extent = (Axis::from(img_width), Axis::from(img_height));
+    if needs_resize {
         if in_type3_glyph {
             quality = ImageQuality::High;
         }
-        (w, h)
-    } else {
-        (img_width, img_height)
-    };
-
-    // The allocation must cover the last pixel. Its rounded size must not change
-    // the filter phase or make nearest-neighbour sampling skip a row halfway down.
-    let mut extent = (f64::from(new_width), f64::from(new_height));
-    if needs_resize {
-        if !interpolate
-            && !matches!(alpha, Alpha::Premultiplied)
-            && !in_type3_glyph
-            && global.on_grid(cur_transform)
-        {
-            let exact = (
-                f64::from(img_width) * x.length(),
-                f64::from(img_height) * y.length(),
-            );
-            if exact.0.ceil() == extent.0
-                && exact.1.ceil() == extent.1
-                && exact.0 >= 1.
-                && exact.1 >= 1.
-            {
-                extent = exact;
+        let phase = global
+            .image_phase(cur_transform)
+            .filter(|_| !interpolate && !in_type3_glyph && !matches!(alpha, Alpha::Premultiplied));
+        let axis = |source: u32, scale: f64, offset: Option<f64>| {
+            let length = f64::from(source) * scale;
+            let limit = u16::MAX / 2;
+            match offset {
+                Some(start) if (1.0..=f64::from(limit)).contains(&length) => Axis { start, length },
+                _ => Axis::from(
+                    (source as f32 * scale as f32)
+                        .ceil()
+                        .max(1.0)
+                        .min(limit as f32) as u32,
+                ),
             }
-        }
-        additional_transform =
-            Affine::scale_non_uniform(img_width as f64 / extent.0, img_height as f64 / extent.1);
+        };
+        extent = (
+            axis(img_width, x.length(), phase.map(|p| p.0)),
+            axis(img_height, y.length(), phase.map(|p| p.1)),
+        );
+        additional_transform = Affine::scale_non_uniform(
+            img_width as f64 / extent.0.length,
+            img_height as f64 / extent.1.length,
+        ) * Affine::translate((-extent.0.start, -extent.1.start));
     }
+    let (new_width, new_height) = (extent.0.pixels(), extent.1.pixels());
     let padded = in_type3_glyph;
     let may_have_transparency = padded || !matches!(alpha, Alpha::Opaque);
     if padded {
