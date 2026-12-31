@@ -134,6 +134,23 @@ pub enum TileBackground {
     OpaqueWhite = 1,
 }
 
+/// How to draw this tile. Passing a background alone keeps grid-fitted text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileOptions {
+    pub background: TileBackground,
+    /// Preserve glyph outlines and fractional baselines instead of fitting text to pixels.
+    pub exact_text: bool,
+}
+
+impl From<TileBackground> for TileOptions {
+    fn from(background: TileBackground) -> Self {
+        Self {
+            background,
+            exact_text: false,
+        }
+    }
+}
+
 impl TileBackground {
     fn from_flag(flag: u32) -> Result<Self, NativeError> {
         match flag {
@@ -353,12 +370,17 @@ impl SinglePageSlice {
         &mut self,
         width: u32,
         height: u32,
-        background: TileBackground,
+        options: impl Into<TileOptions>,
         pdf_to_target: [f64; 6],
     ) -> Result<Rendered, NativeError> {
         let mut scratch = std::mem::take(&mut self.scratch);
-        let result =
-            self.render_tile_with_scratch(&mut scratch, width, height, background, pdf_to_target);
+        let result = self.render_tile_with_scratch(
+            &mut scratch,
+            width,
+            height,
+            options.into(),
+            pdf_to_target,
+        );
         if self.reuse_context {
             self.scratch = scratch;
         } else {
@@ -393,7 +415,7 @@ impl SinglePageSlice {
         scratch: &mut RenderScratch,
         width: u32,
         height: u32,
-        background: TileBackground,
+        options: TileOptions,
         pdf_to_target: [f64; 6],
     ) -> Result<Rendered, NativeError> {
         self.pdf
@@ -401,7 +423,7 @@ impl SinglePageSlice {
         let drew_partial =
             |page: &Self| (page.pdf).with_dependent(|_, cache| cache.bands.take_drew_partial());
         drew_partial(self);
-        let pixels = self.render_pixels(scratch, width, height, background, pdf_to_target)?;
+        let pixels = self.render_pixels(scratch, width, height, options, pdf_to_target)?;
         Ok(Rendered::new(pixels, drew_partial(self)))
     }
 
@@ -410,20 +432,20 @@ impl SinglePageSlice {
         scratch: &mut RenderScratch,
         width: u32,
         height: u32,
-        background: TileBackground,
+        options: TileOptions,
         pdf_to_target: [f64; 6],
     ) -> Result<Vec<u8>, NativeError> {
         let blends = |page: &Self| page.pdf.with_dependent(|_, cache| cache.blends.get());
         let blended = blends(self);
-        let mut pixels = self.render_at_once(scratch, width, height, background, pdf_to_target)?;
+        let mut pixels = self.render_at_once(scratch, width, height, options, pdf_to_target)?;
         if pixels.is_none() && !blended && blends(self) {
             // The first blend came after an early part was painted. Now that it
             // is known, the scenes stay whole, and the tile may well fit.
-            pixels = self.render_at_once(scratch, width, height, background, pdf_to_target)?;
+            pixels = self.render_at_once(scratch, width, height, options, pdf_to_target)?;
         }
         match pixels {
             Some(pixels) => Ok(pixels),
-            None => self.render_halves(scratch, width, height, background, pdf_to_target),
+            None => self.render_halves(scratch, width, height, options, pdf_to_target),
         }
     }
 
@@ -433,7 +455,7 @@ impl SinglePageSlice {
         scratch: &mut RenderScratch,
         width: u32,
         height: u32,
-        background: TileBackground,
+        options: TileOptions,
         pdf_to_target: [f64; 6],
     ) -> Result<Vec<u8>, NativeError> {
         if width.max(height) <= MIN_SPLIT_TILE {
@@ -442,15 +464,15 @@ impl SinglePageSlice {
         let mut matrix = pdf_to_target;
         if width <= height {
             let top = height / 2;
-            let mut pixels = self.render_pixels(scratch, width, top, background, matrix)?;
+            let mut pixels = self.render_pixels(scratch, width, top, options, matrix)?;
             matrix[5] -= f64::from(top);
-            pixels.extend(self.render_pixels(scratch, width, height - top, background, matrix)?);
+            pixels.extend(self.render_pixels(scratch, width, height - top, options, matrix)?);
             return Ok(pixels);
         }
         let left = width / 2;
-        let first = self.render_pixels(scratch, left, height, background, matrix)?;
+        let first = self.render_pixels(scratch, left, height, options, matrix)?;
         matrix[4] -= f64::from(left);
-        let second = self.render_pixels(scratch, width - left, height, background, matrix)?;
+        let second = self.render_pixels(scratch, width - left, height, options, matrix)?;
         let mut pixels = Vec::with_capacity(first.len() + second.len());
         for (first, second) in first
             .chunks_exact(left as usize * 4)
@@ -468,9 +490,13 @@ impl SinglePageSlice {
         scratch: &mut RenderScratch,
         width: u32,
         height: u32,
-        background: TileBackground,
+        options: TileOptions,
         pdf_to_target: [f64; 6],
     ) -> Result<Option<Vec<u8>>, NativeError> {
+        let TileOptions {
+            background,
+            exact_text,
+        } = options;
         let (w, h) = validate::validate_dimensions(width, height)?;
         let transform = validate::validate_matrix(pdf_to_target)?;
 
@@ -505,7 +531,7 @@ impl SinglePageSlice {
         let render_settings = HayroRenderSettings {
             force_image_interpolation: false,
             aliasing_threshold: None,
-            hinting: true,
+            hinting: !exact_text,
             glyph_caching: false,
         };
 
@@ -732,8 +758,13 @@ impl TileSession {
                     read_f64_le(request, 64),
                 ];
                 let scratch = self.scratch.get_or_insert_with(RenderScratch::default);
-                let tile =
-                    slice.render_tile_with_scratch(scratch, width, height, background, matrix)?;
+                let tile = slice.render_tile_with_scratch(
+                    scratch,
+                    width,
+                    height,
+                    background.into(),
+                    matrix,
+                )?;
                 let (pixels, partial) = tile.shown();
                 self.drew_partial = partial;
                 Ok(pixels)
