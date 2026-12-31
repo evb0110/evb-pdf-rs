@@ -3,6 +3,8 @@ mod codec;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use codec::decode as decode_stream;
 mod image;
+#[cfg(not(target_family = "wasm"))]
+mod jpeg_rows;
 mod mask;
 
 pub(crate) use image::{DecodedImage, decode_image};
@@ -52,8 +54,15 @@ fn decode_context<'a>(
         height: obj.height(),
     };
 
+    // A smaller picture is decoded before the threads have started.
     #[cfg(not(target_family = "wasm"))]
-    let decoded = codec::decode(&obj.stream, &decode_params, &obj.stop).or_else(|| {
+    let cores = if u64::from(obj.width()) * u64::from(obj.height()) < 1_000_000 {
+        1
+    } else {
+        obj.cores
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let decoded = codec::decode(&obj.stream, &decode_params, &obj.stop, cores).or_else(|| {
         if !obj.stop.happened() && !obj.stop.wanted() {
             (obj.warning_sink)(InterpreterWarning::ImageDecodeFailure);
         }

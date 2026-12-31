@@ -4,7 +4,8 @@
 //! else is left to `hayro-syntax`.
 
 use super::PART_PIXELS;
-use crate::Stop;
+use super::jpeg_rows::JpegRows;
+use crate::{Stop, fill_rows};
 use hayro_ccitt::{
     CancelHandle as CcittCancel, DecodeSettings as CcittSettings, Decoder as CcittDecoder,
     EncodingMode,
@@ -33,6 +34,7 @@ pub(crate) fn decode<'a>(
     stream: &Stream<'a>,
     params: &ImageDecodeParams,
     stop: &Stop,
+    cores: usize,
 ) -> Option<FilterResult<'a>> {
     if stop.wanted() {
         return None;
@@ -55,11 +57,11 @@ pub(crate) fn decode<'a>(
     };
     let raw = stream.raw_data();
     match filters.as_slice() {
-        [Filter::DctDecode] => jpeg(&raw, &dp[0], params, stop),
+        [Filter::DctDecode] => jpeg(&raw, &dp[0], params, stop, cores),
         [Filter::FlateDecode, Filter::DctDecode] => {
             let inflated = flate_decode(&raw, &dp[0], stop)?;
             (!stop.wanted())
-                .then(|| jpeg(&inflated, &dp[1], params, stop))
+                .then(|| jpeg(&inflated, &dp[1], params, stop, cores))
                 .flatten()
         }
         [Filter::JpxDecode] => jpx(&raw, params, stop),
@@ -381,6 +383,7 @@ fn jpeg(
     params: &Dict<'_>,
     image_params: &ImageDecodeParams,
     stop: &Stop,
+    cores: usize,
 ) -> Option<FilterResult<'static>> {
     if image_params.width > u16::MAX as u32 || image_params.height > u16::MAX as u32 {
         return None;
@@ -429,8 +432,14 @@ fn jpeg(
         out_colorspace = ColorSpace::RGB;
     }
 
-    decoder.set_options(DecoderOptions::default().jpeg_set_out_colorspace(out_colorspace));
-    let mut decoded = decoder.decode().ok()?;
+    let options = options.jpeg_set_out_colorspace(out_colorspace);
+    decoder.set_options(options);
+    let mut decoded = match jpeg_on_cores(&data, &decoder, options, cores, stop) {
+        Some(decoded) => decoded,
+        // The decoder works for a while before it asks for the first time.
+        None if stop.wanted() => return None,
+        None => decoder.decode().ok()?,
+    };
     if stop.wanted() {
         return None;
     }
@@ -473,6 +482,37 @@ fn jpeg(
         data: Cow::Owned(decoded),
         image_data: Some(image_data),
     })
+}
+
+/// All rows of a large JPEG, if several cores can decode it.
+fn jpeg_on_cores(
+    data: &[u8],
+    whole: &JpegDecoder<ZCursor<&[u8]>>,
+    options: DecoderOptions,
+    cores: usize,
+    stop: &Stop,
+) -> Option<Vec<u8>> {
+    let height = whole.dimensions()?.1;
+    if cores < 2 {
+        return None;
+    }
+    let rows = JpegRows::new(data, cores, stop)?;
+    if rows.len() < 2 {
+        return None;
+    }
+    let len = whole.output_buffer_size()?;
+    let row = len / height * rows.step;
+    let mut out = vec![0; len];
+    fill_rows(&mut out, row, cores, |part, out| {
+        let (part, above) = rows.cut(part)?;
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(part.as_slice()), options);
+        let cancel = stop.clone();
+        decoder.set_cancel(move || cancel.wanted());
+        let decoded = decoder.decode().ok()?;
+        out.copy_from_slice(decoded.get(above * (len / height)..)?.get(..out.len())?);
+        Some(())
+    })?;
+    Some(out)
 }
 
 fn jpx(data: &[u8], params: &ImageDecodeParams, stop: &Stop) -> Option<FilterResult<'static>> {

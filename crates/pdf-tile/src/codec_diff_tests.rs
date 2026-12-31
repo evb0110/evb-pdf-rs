@@ -181,7 +181,7 @@ fn compare_results(
 /// Returns `true` if both paths returned `Some`, `false` if both returned `None`.
 fn assert_stream_parity(label: &str, stream: &Stream<'_>, params: &ImageDecodeParams) -> bool {
     let old = stream.decoded_image(params).ok();
-    let new = decode(stream, params, &Stop::default());
+    let new = decode(stream, params, &Stop::default(), 1);
     compare_results(label, old, new)
 }
 
@@ -1182,6 +1182,57 @@ fn mutate_bytes(rng: &mut Rng, src: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Several cores give the picture that one core gives, also a damaged one.
+#[test]
+fn diff_jpeg_on_several_cores() {
+    let mut rng = Rng(0x5EED_C0DE_2026_1231);
+    macro_rules! picture {
+        ($name:literal) => {
+            (
+                $name,
+                include_bytes!(concat!("../tests/fixtures/codecs/rows-", $name, ".jpg")).as_slice(),
+            )
+        };
+    }
+    let pictures = [
+        (picture!("444"), (637, 475, 3)),
+        (picture!("420"), (637, 475, 3)),
+        (picture!("420-restart"), (637, 475, 3)),
+        (picture!("422-restart"), (637, 475, 3)),
+        (picture!("gray"), (637, 475, 1)),
+        (picture!("cmyk"), (637, 475, 4)),
+        // The colors have no code for an unchanged level.
+        (picture!("no-level-code"), (16, 1376, 3)),
+        // Their blocks have no code for an early end.
+        (picture!("no-end-code"), (16, 1376, 3)),
+        // The table of the levels is defined again behind a fill byte.
+        (picture!("table-twice"), (512, 512, 1)),
+        // A strip has more than 256 restart markers.
+        (picture!("many-restarts"), (256, 264, 1)),
+    ];
+    for ((name, picture), (width, height, components)) in pictures {
+        for case in 0..400 {
+            let body = if case == 0 {
+                picture.to_vec()
+            } else {
+                mutate_bytes(&mut rng, picture)
+            };
+            let objects = [make_stream_obj("/Filter /DCTDecode", &body)];
+            let (pdf, id) = stream_from_objects(&objects, 0);
+            let stream = pdf.xref().get::<Stream<'_>>(id).expect("stream");
+            let params = ImageDecodeParams {
+                num_components: Some(components),
+                width,
+                height,
+                ..ImageDecodeParams::default()
+            };
+            let on = |cores| decode(&stream, &params, &Stop::default(), cores);
+            let drawn = compare_results(&format!("{name} {case}"), on(1), on(5));
+            assert!(drawn || case > 0, "{name}");
+        }
+    }
 }
 
 fn jpx_dims_bounded(data: &[u8]) -> bool {
