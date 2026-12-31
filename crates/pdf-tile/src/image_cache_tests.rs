@@ -3005,3 +3005,61 @@ fn a_luminosity_mask_without_a_colour_space_still_masks() {
     );
     assert_eq!(seen, [WHITE, RED]);
 }
+
+#[test]
+fn a_job_refuses_a_progressive_scan_when_only_reduced_detail_fits() {
+    use super::ImageBudget;
+    let pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 8100 /Height 8000 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode",
+            &synthetic_jpeg(8100, 8000, 1, true, None),
+        )],
+        (128., 128.),
+        "/XObject << /Im 1 0 R >>",
+        "q 128 0 0 128 0 0 cm /Im Do Q",
+    );
+    let open = |budget| SinglePageSlice::open_with_image_budget(pdf.clone(), budget);
+    open(
+        ImageBudget::new(128 << 20, || false)
+            .with_scan_bytes(320 << 20)
+            .with_picture_bytes(320 << 20),
+    )
+    .unwrap();
+    open(ImageBudget::for_job(512 << 20)).unwrap();
+    assert_eq!(
+        open(ImageBudget::for_job(320 << 20)).unwrap_err().code,
+        NativeErrorCode::TooLarge
+    );
+}
+
+#[test]
+fn adobe_marker_overrides_the_pdf_colour_transform() {
+    for (adobe, pdf, expected) in [(1, 0, [255, 177, 86]), (0, 1, [192, 68, 178])] {
+        let mut jpeg = synthetic_jpeg(512, 512, 3, false, Some(adobe));
+        jpeg.splice(18..18, *b"\xff\xe0\x00\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+        let data = page_pdf(
+            vec![stream(&format!("/Type /XObject /Subtype /Image /Width 512 /Height 512 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /DecodeParms << /ColorTransform {pdf} >>"), &jpeg)],
+            (512., 512.),
+            "/XObject << /Im 1 0 R >>",
+            "q 512 0 0 512 0 0 cm /Im Do Q",
+        );
+        for cores in [1, 4] {
+            let budget = crate::ImageBudget::default().with_cores(cores);
+            let pixels = SinglePageSlice::open_with_image_budget(data.clone(), budget)
+                .unwrap()
+                .render_tile(
+                    16,
+                    16,
+                    TileBackground::OpaqueWhite,
+                    [1., 0., 0., -1., 0., 512.],
+                )
+                .and_then(crate::Rendered::complete)
+                .unwrap();
+            let pixel = &pixels[4 * (8 * 16 + 8)..][..3];
+            assert!(
+                pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+                "Adobe {adobe}, PDF {pdf}, {cores} cores: {pixel:?}"
+            );
+        }
+    }
+}

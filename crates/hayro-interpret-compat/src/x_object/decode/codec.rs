@@ -403,7 +403,6 @@ fn jpeg(
     }
     decoder.decode_headers().ok()?;
 
-    let color_transform = params.get::<u8>(COLOR_TRANSFORM);
     let input_color_space = decoder.input_colorspace().unwrap();
 
     let mut out_colorspace = if let Some(num_components) = image_params.num_components
@@ -413,7 +412,8 @@ fn jpeg(
     } else {
         match input_color_space {
             ColorSpace::YCbCr => {
-                if color_transform.is_none_or(|c| c == 1) {
+                let pdf = params.get::<u8>(COLOR_TRANSFORM).map(i64::from);
+                if evb_pdf_wasm_support::jpeg::color_transform(&data, pdf).is_none_or(|c| c == 1) {
                     ColorSpace::RGB
                 } else {
                     ColorSpace::YCbCr

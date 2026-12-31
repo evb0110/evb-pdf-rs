@@ -66,7 +66,7 @@ impl CodecData<'_> {
                 data,
                 width,
                 height,
-            } => jpeg_is_cut(data, width, height, &ImageBudget::for_job()),
+            } => jpeg_is_cut(data, width, height, &ImageBudget::for_job(320 << 20)),
             Self::Jpx(data) => jpx_is_cut(data),
         }
     }
@@ -84,7 +84,7 @@ impl CodecData<'_> {
         else {
             return false;
         };
-        let budget = ImageBudget::for_job();
+        let budget = ImageBudget::for_job(320 << 20);
         !jpeg_is_cut(data, width, height, &budget) && budget.has_less_detail()
     }
 }

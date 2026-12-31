@@ -1,10 +1,7 @@
 //! EVB: share the JPEG frame between admission, row checks and image decoding.
 use std::borrow::Cow;
 
-pub(crate) fn u16_at(data: &[u8], at: usize) -> Option<usize> {
-    let bytes = data.get(at..)?.first_chunk::<2>()?;
-    Some(usize::from(u16::from_be_bytes(*bytes)))
-}
+pub(crate) use evb_pdf_wasm_support::jpeg::{jpeg_segments, u16_at};
 
 /// Locations needed to check and decode a JPEG in a PDF image.
 pub struct JpegHeaders {
@@ -15,29 +12,6 @@ pub struct JpegHeaders {
     /// Markers inside the compressed data: restarts, or further scans, which
     /// also follow a first scan without all components.
     pub has_inner_markers: bool,
-}
-
-/// The marker and place of each segment, up to the first scan header. Ends early
-/// if there is none. Follows the lengths, so an embedded preview is passed over.
-pub(crate) fn jpeg_segments(data: &[u8]) -> impl Iterator<Item = (u8, usize)> + '_ {
-    let start = data.windows(2).position(|pair| pair == [0xff, 0xd8]);
-    let mut next = start.map(|at| at + 2);
-    std::iter::from_fn(move || {
-        let mut at = next.take()?;
-        loop {
-            at += data.get(at..)?.iter().position(|byte| *byte == 0xff)?;
-            match *data.get(at + 1)? {
-                0xff => at += 1,
-                0x00 | 0x01 | 0xd0..=0xd8 => at += 2,
-                0xd9 => return None,
-                0xda => return Some((0xda, at)),
-                marker => {
-                    next = Some(at + 2 + u16_at(data, at + 2)?);
-                    return Some((marker, at));
-                }
-            }
-        }
-    })
 }
 
 /// Find the frame and the first scan.

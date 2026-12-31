@@ -6,6 +6,54 @@ pub mod bounded_io;
 pub mod pdf_catalog;
 pub mod wasm_request_allocation;
 
+/// Bound source work even when only a few rows or resolution levels are kept.
+pub const MAX_DIRECT_PIXELS: u64 = 160_000_000;
+
+pub mod jpeg {
+    pub fn u16_at(data: &[u8], at: usize) -> Option<usize> {
+        let bytes = data.get(at..)?.first_chunk::<2>()?;
+        Some(usize::from(u16::from_be_bytes(*bytes)))
+    }
+
+    /// The marker and place of each segment, up to the first scan header. Ends early
+    /// if there is none. Follows the lengths, so an embedded preview is passed over.
+    pub fn jpeg_segments(data: &[u8]) -> impl Iterator<Item = (u8, usize)> + '_ {
+        let start = data.windows(2).position(|pair| pair == [0xff, 0xd8]);
+        let mut next = start.map(|at| at + 2);
+        std::iter::from_fn(move || {
+            let mut at = next.take()?;
+            loop {
+                at += data.get(at..)?.iter().position(|byte| *byte == 0xff)?;
+                match *data.get(at + 1)? {
+                    0xff => at += 1,
+                    0x00 | 0x01 | 0xd0..=0xd8 => at += 2,
+                    0xd9 => return None,
+                    0xda => return Some((0xda, at)),
+                    marker => {
+                        next = Some(at + 2 + u16_at(data, at + 2)?);
+                        return Some((marker, at));
+                    }
+                }
+            }
+        })
+    }
+
+    /// ISO 32000-1, Table 13. The last Adobe APP14 before SOS overrides the PDF value.
+    pub fn color_transform(data: &[u8], pdf: Option<i64>) -> Option<i64> {
+        jpeg_segments(data)
+            .filter_map(|(marker, at)| {
+                if marker != 0xee {
+                    return None;
+                }
+                let end = at + 2 + u16_at(data, at + 2)?;
+                let adobe = data.get(at + 4..end)?.strip_prefix(b"Adobe")?;
+                Some(i64::from(*adobe.get(6)?))
+            })
+            .last()
+            .or(pdf)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Error)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "kebab-case")]
