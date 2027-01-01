@@ -1,4 +1,6 @@
-use super::image_cache::{DecodedRaster, DecodedStencil, DrawnImage, DrawnKey, DrawnPixels};
+use super::image_cache::{
+    plane, DecodedRaster, DecodedStencil, DrawnImage, DrawnKey, DrawnPixels, ImageKey,
+};
 use super::resample::{
     resample_luma_hermite_region, resample_packed_bilevel_hermite_region,
     resample_rgb_hermite_region, try_decode_ccitt_raster_packed, try_decode_ccitt_stencil_packed,
@@ -15,6 +17,7 @@ use kurbo::{Affine, Rect};
 use pic_scale::{
     ImageSize, ImageStore, ImageStoreMut, PicScaleError, Resampling, ResamplingFunction, Scaler,
 };
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use vello_cpu::peniko::{Compose, Fill, ImageQuality, ImageSampler, Mix};
@@ -582,13 +585,14 @@ impl Renderer<'_> {
                     }
                 }
             }
-            DecodedRaster::Standard { image, alpha } => {
+            DecodedRaster::Standard { image, alpha, .. } => {
                 let image_data = RenderImageData::from(image);
                 let alpha_data = alpha.as_ref();
-                let plan = match self.plan_image(&image_data, alpha_data) {
+                let mut plan = match self.plan_image(&image_data, alpha_data) {
                     Some(plan) => plan,
                     None => return self.draw_image(image_data, alpha_data),
                 };
+                plan.whole &= decoded.is_whole();
                 if !plan.whole {
                     if plan.needs_resize && alpha_data.is_none() {
                         let image_transform = plan.cur_transform * plan.additional_transform;
@@ -1269,24 +1273,12 @@ impl Renderer<'_> {
                         .set_aliasing_threshold(self.global.aliasing_threshold);
                     return;
                 }
-                let cached = key.and_then(|key| self.global.image_cache.borrow_mut().decoded(key));
-                let decoded = match cached {
-                    Some(decoded) => decoded,
-                    None => {
-                        let Some(decoded) = decode_raster_for_cache(self.global, &r, target) else {
-                            self.ctx
-                                .set_aliasing_threshold(self.global.aliasing_threshold);
-                            return;
-                        };
-                        match key {
-                            Some(key) => self
-                                .global
-                                .image_cache
-                                .borrow_mut()
-                                .insert_decoded(key, decoded),
-                            None => Rc::new(decoded),
-                        }
-                    }
+                let size = (self.ctx.width(), self.ctx.height());
+                let Some(decoded) = decoded_raster(self.global, &r, key, target, transform, size)
+                else {
+                    self.ctx
+                        .set_aliasing_threshold(self.global.aliasing_threshold);
+                    return;
                 };
                 let (sx, sy) = decoded.scale_factors();
                 let scale = Affine::scale_non_uniform(sx as f64, sy as f64);
@@ -1784,10 +1776,53 @@ pub(super) fn decode_stencil_for_cache(
 }
 
 /// EVB: decode a raster XObject using the packed bilevel / SIMD Flate fast paths or hayro.
-pub(super) fn decode_raster_for_cache(
+/// The decoded picture with at least the rows that the tile shows. Rows that a
+/// tile before this one decoded are kept, so each is decoded once.
+pub(super) fn decoded_raster(
+    global: &GlobalState,
+    r: &hayro_interpret::RasterImage<'_>,
+    key: Option<ImageKey>,
+    target: (u32, u32),
+    transform: Affine,
+    (width, height): (u16, u16),
+) -> Option<Rc<DecodedRaster>> {
+    let all = 0..r.height();
+    // A picture small enough to be kept as drawn is drawn whole.
+    let drawn = (target.0 as usize + 4) * (target.1 as usize + 4) * 3;
+    let mut rows = visible_image_region_for(width, height, transform, r.width(), all.end)
+        .filter(|_| !global.image_cache.borrow().fits(drawn))
+        .map_or(all.clone(), |(_, top, _, bottom)| {
+            // The crop has two more pixels on each side, and the filter reads on.
+            let margin = (4.0 / x_y_advances(&transform).1.length()).ceil() as u32 + 4;
+            top.saturating_sub(margin)..bottom.saturating_add(margin).min(all.end)
+        });
+    let cached = key.and_then(|key| global.image_cache.borrow_mut().decoded(key));
+    if let Some(cached) = cached {
+        let old = cached.rows(all.end);
+        if old.start <= rows.start && rows.end <= old.end {
+            return Some(cached);
+        }
+        if (old.start..=old.end).contains(&rows.start) {
+            rows.start = old.end.saturating_sub(1);
+        } else if (old.start..=old.end).contains(&rows.end) {
+            rows.end = old.start + 1;
+        }
+    }
+    let mut decoded = decode_raster_for_cache(global, r, target, rows)?;
+    let mut cache = global.image_cache.borrow_mut();
+    let old = key.and_then(|key| cache.take_decoded(key));
+    decoded.join(old.map(Rc::unwrap_or_clone));
+    Some(match key {
+        Some(key) => cache.insert_decoded(key, decoded),
+        None => Rc::new(decoded),
+    })
+}
+
+fn decode_raster_for_cache(
     global: &GlobalState,
     r: &hayro_interpret::RasterImage<'_>,
     target: (u32, u32),
+    rows: Range<u32>,
 ) -> Option<DecodedRaster> {
     let stop = &global.bands.budget.stop;
     if stop.wanted() {
@@ -1796,14 +1831,13 @@ pub(super) fn decode_raster_for_cache(
     let mut decoded = None;
     if global.image_cache.borrow().is_enabled() {
         let (st, w, h, interp) = (r.stream(), r.width(), r.height(), r.interpolate());
+        let (alpha, rows) = (None, 0..h);
+        let flate = |image| DecodedRaster::Standard { image, alpha, rows };
         decoded = try_decode_ccitt_raster_packed(st, w, h, interp, stop)
             .or_else(|| try_decode_jbig2_raster_packed(st, w, h, interp, stop))
             .or_else(|| try_decode_flate_raster_packed(st, w, h, interp, stop))
             .map(DecodedRaster::PackedGray)
-            .or_else(|| {
-                try_decode_flate_u8_raster(st, w, h, interp, stop)
-                    .map(|image| DecodedRaster::Standard { image, alpha: None })
-            });
+            .or_else(|| try_decode_flate_u8_raster(st, w, h, interp, stop).map(flate));
     }
     if decoded.is_none() && !stop.wanted() {
         let target = match global.bands.jpx {
@@ -1812,8 +1846,14 @@ pub(super) fn decode_raster_for_cache(
             }
             _ => target,
         };
+        r.want_rows(rows);
         r.with_rgba(
-            |image, alpha| decoded = Some(DecodedRaster::Standard { image, alpha }),
+            |mut image, alpha| {
+                let (_, height) = plane(&mut image);
+                let (rows, whole) = r.decoded_rows().unwrap_or((0..*height, *height));
+                *height = whole;
+                decoded = Some(DecodedRaster::Standard { image, alpha, rows });
+            },
             Some(target),
         );
     }

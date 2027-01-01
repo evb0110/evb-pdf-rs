@@ -78,5 +78,5 @@ pub fn decode_image_stream<'a>(
     stop: &Stop,
     cores: usize,
 ) -> Option<hayro_syntax::object::stream::FilterResult<'a>> {
-    x_object::decode::decode_stream(stream, params, stop, cores)
+    x_object::decode::decode_stream(stream, params, stop, cores, &Default::default())
 }

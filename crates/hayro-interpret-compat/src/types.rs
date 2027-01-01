@@ -7,6 +7,7 @@ use crate::x_object::soft_mask::SoftMask;
 use hayro_syntax::object::Stream;
 use kurbo::{Affine, BezPath, Cap, Join};
 use smallvec::{SmallVec, smallvec};
+use std::ops::Range;
 
 /// A clip path.
 #[derive(Debug, Clone)]
@@ -87,6 +88,18 @@ impl RasterImage<'_> {
         if let Some(decoded) = self.0.decoded_image(target_dimension) {
             func(decoded.image, decoded.alpha);
         }
+    }
+
+    /// EVB: let [`Self::with_rgba`] decode only these of the [`Self::height`]
+    /// rows. A mask has to match its picture row by row, so it needs them all.
+    pub fn want_rows(&self, rows: Range<u32>) {
+        *self.0.part.borrow_mut() = (!self.0.has_mask()).then_some((rows, 0));
+    }
+
+    /// EVB: the rows in the decoded image, and how many the whole one has.
+    /// `None` if the decoder gave all of them.
+    pub fn decoded_rows(&self) -> Option<(Range<u32>, u32)> {
+        self.0.part.take().filter(|(_, height)| *height != 0)
     }
 
     /// Return the underlying image stream.

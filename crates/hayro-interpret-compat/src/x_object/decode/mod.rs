@@ -62,12 +62,13 @@ fn decode_context<'a>(
         obj.cores
     };
     #[cfg(not(target_family = "wasm"))]
-    let decoded = codec::decode(&obj.stream, &decode_params, &obj.stop, cores).or_else(|| {
-        if !obj.stop.happened() && !obj.stop.wanted() {
-            (obj.warning_sink)(InterpreterWarning::ImageDecodeFailure);
-        }
-        None
-    })?;
+    let decoded =
+        codec::decode(&obj.stream, &decode_params, &obj.stop, cores, &obj.part).or_else(|| {
+            if !obj.stop.happened() && !obj.stop.wanted() {
+                (obj.warning_sink)(InterpreterWarning::ImageDecodeFailure);
+            }
+            None
+        })?;
     #[cfg(target_family = "wasm")]
     let decoded = obj
         .stream
@@ -85,7 +86,8 @@ fn decode_context<'a>(
         .as_ref()
         .map(|d| {
             scale_x = obj.width() as f32 / d.width as f32;
-            scale_y = obj.height() as f32 / d.height as f32;
+            let whole = obj.part.borrow().as_ref().map_or(0, |(_, height)| *height);
+            scale_y = obj.height() as f32 / if whole == 0 { d.height } else { whole } as f32;
 
             (d.width, d.height)
         })

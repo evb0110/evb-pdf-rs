@@ -47,6 +47,7 @@ const ROUNDING_CONST: i32 = 1 << (PRECISION - 1);
 /// A 1-bit packed bilevel plane (MSB first, `stride = width.div_ceil(8)` bytes/row).
 ///
 /// Bit `1` maps to byte `255` and bit `0` maps to byte `0`.
+#[derive(Clone)]
 pub(crate) struct PackedBilevel {
     pub(crate) data: Vec<u8>,
     pub(crate) width: u32,

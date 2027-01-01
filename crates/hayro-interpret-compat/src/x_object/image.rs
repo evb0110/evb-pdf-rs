@@ -10,6 +10,8 @@ use crate::{BlendMode, CacheKey, Image, ImageDrawProps, RasterImage, StencilImag
 use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::{Name, Object, Stream};
 use kurbo::Affine;
+use std::cell::RefCell;
+use std::ops::Range;
 
 #[derive(Clone)]
 pub(crate) struct ImageXObject<'a> {
@@ -26,7 +28,12 @@ pub(crate) struct ImageXObject<'a> {
     pub(crate) stop: Stop,
     /// EVB: threads that may convert its colors.
     pub(crate) cores: usize,
+    /// EVB: the rows to decode. A decoder that can do that puts here the rows
+    /// it gives, and how many the whole decoded picture has.
+    pub(crate) part: Part,
 }
+
+pub(crate) type Part = RefCell<Option<(Range<u32>, u32)>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImageKind {
@@ -140,6 +147,7 @@ impl<'a> ImageXObject<'a> {
             kind,
             stop: stop.clone(),
             cores: 1,
+            part: Part::default(),
         })
     }
 
@@ -252,7 +260,7 @@ impl<'a> ImageXObject<'a> {
         &self.stream
     }
 
-    fn has_mask(&self) -> bool {
+    pub(crate) fn has_mask(&self) -> bool {
         let dict = self.stream.dict();
 
         // Zero, the default, says that the data has no mask.
