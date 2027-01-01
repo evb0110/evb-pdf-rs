@@ -1279,6 +1279,22 @@ fn large_jpeg_scan_renders_at_fit_and_full_zoom() {
     assert!(fit(pdf(15999, "")).chunks_exact(4).skip(100 * 82).all(blue));
     let masked = SinglePageSlice::open(pdf(16000, "/Mask [0 0 0 0 0 0]")).unwrap_err();
     assert!(masked.message.contains("64000000 px ceiling"));
+
+    // A host that names its memory has no other limit, for a picture read in
+    // rows or decoded whole.
+    let open = |pdf: Vec<u8>, mb: usize| {
+        let view = super::ImageBudget::new(0, || false).with_picture_bytes(mb << 20);
+        SinglePageSlice::open_with_image_budget(pdf.clone(), view)?;
+        SinglePageSlice::open_with_image_budget(pdf, super::ImageBudget::for_job(mb << 20))
+    };
+    let mut taller = jpeg.clone();
+    taller[frame + 5..frame + 7].copy_from_slice(&16_001_u16.to_be_bytes());
+    let taller = picture(&taller, 16_001, "/DeviceRGB", "/Filter /DCTDecode");
+    open(taller, 512).unwrap();
+    open(pdf(16000, "/Mask [0 0 0 0 0 0]"), 2048).unwrap();
+    let small = open(pdf(16000, "/Mask [0 0 0 0 0 0]"), 1024).unwrap_err();
+    assert!(small.message.contains("10000x16000 (160000000 px)"));
+    assert!(small.message.contains("exceeds the 145402538 px ceiling"));
 }
 
 /// The tile lies beside a picture of 160 megapixels, so nothing but the

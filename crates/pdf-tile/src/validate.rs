@@ -98,6 +98,11 @@ struct ResourceBudget {
     object_limit: usize,
     image_decoded_limit: usize,
     large_scan: Option<ObjectIdentifier>,
+    /// What that scan takes if it has to be decoded whole.
+    large_scan_bytes: u64,
+    large_scan_size: (u32, u32),
+    /// What the large pictures that are decoded whole take.
+    whole_bytes: u64,
     sets_transfer_functions: bool,
     inflater: Inflater,
 }
@@ -153,8 +158,38 @@ impl ResourceBudget {
             max_image_pixels: 0,
             sets_transfer_functions: false,
             large_scan: None,
+            large_scan_bytes: 0,
+            large_scan_size: (0, 0),
+            whole_bytes: 0,
             inflater: Inflater::new(stop),
         }
+    }
+
+    /// Admit a picture beyond the fixed limits to be decoded at once. A host
+    /// that names its picture memory has no other limit for it.
+    fn admit_whole(&mut self, bytes: u64) -> bool {
+        let total = self.whole_bytes.saturating_add(bytes);
+        let fits = total <= self.bands.budget.codec_bytes() as u64;
+        if fits {
+            self.whole_bytes = total;
+        }
+        fits
+    }
+
+    fn charge_large_scan(&mut self, dict: &Dict<'_>) {
+        self.large_scan_bytes = self.large_scan_bytes.saturating_add(whole_bytes(dict));
+        self.large_scan_size = image_dimensions(dict);
+    }
+
+    fn set_large_scan(&mut self, dict: &Dict<'_>) {
+        self.large_scan = dict.obj_id();
+        self.charge_large_scan(dict);
+    }
+
+    /// Refuses a picture that does not fit in the memory still left.
+    fn over_memory(&self, size: (u32, u32), bytes: u64) -> NativeError {
+        let left = (self.bands.budget.codec_bytes() as u64).saturating_sub(self.whole_bytes);
+        over_picture_memory(size, bytes, left)
     }
 
     fn enter_depth(depth: u32) -> Result<(), NativeError> {
@@ -289,9 +324,10 @@ pub(crate) fn validate_page_resources(
     };
     let (page_content_bytes, drawing) = measured?;
     budget.charge_content(page_content_bytes)?;
-    let large_scan = budget.max_image_pixels > MAX_IMAGE_PIXELS || budget.large_scan.is_some();
+    let large_scan = budget.large_scan_bytes > 0;
     if large_page_turn.is_none()
         && (large_scan
+            || budget.whole_bytes > 0
             || budget.content_bytes > MAX_CONTENT_STREAM_BYTES
             || budget.total_decoded_bytes > MAX_TOTAL_DECODED_BYTES
             || budget.total_image_decoded_bytes > MAX_TOTAL_IMAGE_DECODED_BYTES)
@@ -303,13 +339,25 @@ pub(crate) fn validate_page_resources(
     } else {
         budget.content_bytes
     };
-    if large_scan && (drawing.is_some() || !bounded_scan_draws(page, budget.large_scan)) {
+    let unbounded =
+        large_scan && (drawing.is_some() || !bounded_scan_draws(page, budget.large_scan));
+    let recolored = budget.device_overrides || budget.sets_transfer_functions;
+    // Such a page would read the scan anew for each draw, or needs its colors
+    // at once. Decode it whole then, where the host has the memory.
+    let whole = (unbounded || recolored && large_scan)
+        && !budget.bands.has_file_scan()
+        && budget.admit_whole(budget.large_scan_bytes);
+    if whole {
+        budget.bands.decode_scan_whole();
+    } else if unbounded && !budget.bands.has_file_scan() {
+        return Err(budget.over_memory(budget.large_scan_size, budget.large_scan_bytes));
+    } else if unbounded {
         return Err(too_large(
             "High-resolution scan requires one direct image draw on a bounded page",
         ));
     }
     budget.bands.check_file_scan()?;
-    if !budget.bands.is_empty() && (budget.device_overrides || budget.sets_transfer_functions) {
+    if !budget.bands.is_empty() && recolored {
         return Err(too_large(
             "Streamed images require unmodified device colors",
         ));
@@ -1175,7 +1223,7 @@ fn scan_xobject_stream(
                 })
                 && budget.bands.admit_jpeg(stream)?
             {
-                budget.large_scan = dict.obj_id();
+                budget.set_large_scan(dict);
                 if let Some(cs) = dict.get::<Object<'_>>(b"ColorSpace") {
                     scan_color_space_object(&cs, depth + 1, budget)?;
                 }
@@ -1199,7 +1247,7 @@ fn scan_xobject_stream(
                 && budget.bands.admit(stream, direct)?
             {
                 if direct {
-                    budget.large_scan = dict.obj_id();
+                    budget.set_large_scan(dict);
                 }
                 // Admission validated the mask itself. It still counts towards
                 // the same resource and depth limits as any other image.
@@ -1215,17 +1263,24 @@ fn scan_xobject_stream(
             // drops surplus ones. Bound the stream by the largest scan allowed,
             // not by its declared rows.
             let remaining = budget.image_decoded_limit - budget.total_image_decoded_bytes;
+            let whole = budget.bands.budget.codec_bytes();
             let limit = legacy
                 .filter(|len| *len <= remaining)
-                .map_or(MAX_IMAGE_DECODED_BYTES, |_| {
+                .map_or(MAX_IMAGE_DECODED_BYTES.max(whole.min(remaining)), |_| {
                     remaining.min(MAX_FLATE_SCAN_SAMPLES as usize + usize::from(u16::MAX))
                 });
             let decoded_len = validate_stream_decompression(stream, limit, true, budget)?;
             if decoded_len > MAX_IMAGE_DECODED_BYTES {
-                budget.large_scan = Some(
+                if legacy.is_some() {
                     dict.obj_id()
-                        .ok_or_else(|| too_large("Large scan has no object identity"))?,
-                );
+                        .ok_or_else(|| too_large("Large scan has no object identity"))?;
+                    budget.set_large_scan(dict);
+                } else if pixels <= MAX_IMAGE_PIXELS {
+                    let bytes = whole_bytes(dict).max(decoded_len as u64);
+                    if !budget.admit_whole(bytes) {
+                        return Err(budget.over_memory(image_dimensions(dict), bytes));
+                    }
+                }
             }
             if misses_rows(
                 dict,
@@ -1639,19 +1694,62 @@ fn check_image_dict(
     }
     let direct = depth == 1 && width.max(height) <= u32::from(u16::MAX);
     if direct && pixels <= MAX_FAX_PIXELS && is_grayscale_fax(dict) {
+        budget.charge_large_scan(dict);
         return Ok(pixels);
     }
     #[cfg(not(target_family = "wasm"))]
-    if direct && pixels <= evb_pdf_wasm_support::MAX_DIRECT_PIXELS && budget.large_scan.is_none() {
+    if direct && budget.large_scan.is_none() {
         if let Some((id, w, h)) = jpx_level(stream, &budget.bands.budget, (width, height)) {
             budget.bands.jpx = Some((id, w, h));
-            budget.large_scan = Some(id);
+            budget.set_large_scan(dict);
             return Ok(pixels);
         }
     }
-    Err(too_large(format!(
-        "Embedded image resource {width}x{height} ({pixels} px) exceeds the {MAX_IMAGE_PIXELS} px ceiling"
-    )))
+    let bytes = whole_bytes(dict);
+    if width.max(height) <= u32::from(u16::MAX) && budget.admit_whole(bytes) {
+        return Ok(pixels);
+    }
+    Err(budget.over_memory((width, height), bytes))
+}
+
+/// What decoding a picture and fitting it to a tile takes at once.
+fn whole_bytes(dict: &Dict<'_>) -> u64 {
+    let (width, height) = image_dimensions(dict);
+    let jpx = parse_stream_filters(dict).is_ok_and(|filters| {
+        filters
+            .iter()
+            .any(|(filter, _)| *filter == StreamFilter::Jpx)
+    });
+    let bytes = if jpx {
+        // See `jpx_level`, for three components.
+        25
+    } else if dict.get::<bool>(b"ImageMask") == Some(true)
+        || dict.get::<u32>(b"BitsPerComponent") == Some(1)
+    {
+        2
+    } else if dict.get::<Name<'_>>(b"ColorSpace").as_deref() == Some(b"DeviceGray") {
+        3
+    } else {
+        // Measured: 3 for a JPEG, 5.3 with a color profile.
+        6
+    };
+    bytes * u64::from(width) * u64::from(height)
+}
+
+/// Names the picture and how many of its pixels `memory` could take.
+pub(crate) fn over_picture_memory(
+    (width, height): (u32, u32),
+    bytes: u64,
+    memory: u64,
+) -> NativeError {
+    let pixels = u64::from(width) * u64::from(height);
+    let mut limit = memory.saturating_mul(pixels) / bytes.max(1);
+    if pixels > MAX_IMAGE_PIXELS {
+        limit = limit.max(MAX_IMAGE_PIXELS);
+    }
+    too_large(format!(
+        "Embedded image resource {width}x{height} ({pixels} px) exceeds the {limit} px ceiling"
+    ))
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -2041,7 +2139,9 @@ fn validate_stream_decompression(
                         hayro_jbig2::Page::new_embedded(&data, None, &Default::default())
                     {
                         let pixels = u64::from(page.width()) * u64::from(page.height());
-                        if pixels > MAX_IMAGE_PIXELS {
+                        let (width, height) = image_dimensions(dict);
+                        // The declared size was admitted before.
+                        if pixels > MAX_IMAGE_PIXELS.max(u64::from(width) * u64::from(height)) {
                             return Err(too_large("JBIG2 bitmap exceeds the image pixel budget"));
                         }
                         budget.max_image_pixels = budget.max_image_pixels.max(pixels);
@@ -2079,9 +2179,11 @@ fn validate_stream_decompression(
 
 fn check_ccitt_params(dict: &Dict<'_>, params: &Dict<'_>) -> Result<(), NativeError> {
     let (width, height) = image_dimensions(dict);
-    let large = u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS;
+    let pixels = u64::from(width) * u64::from(height);
+    let large = pixels > MAX_IMAGE_PIXELS;
     let limit = if large {
-        MAX_FAX_PIXELS
+        // The declared size was admitted before.
+        MAX_FAX_PIXELS.max(pixels)
     } else {
         MAX_IMAGE_PIXELS
     };
