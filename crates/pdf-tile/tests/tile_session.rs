@@ -2314,7 +2314,7 @@ fn exact_placement_follows_fractional_positions_without_changing_the_default_vie
     };
     let matrix = [2., 0., 0., -2., 0., 200.];
     let original = page.render_tile(160, 120, white, matrix).unwrap();
-    let mut draw = |exact_placement: bool, dy: f64| {
+    let mut draw = |exact_placement: bool, exact_text: bool, dy: f64| {
         let mut at = matrix;
         at[5] += dy;
         page.render_view_tile(
@@ -2323,16 +2323,21 @@ fn exact_placement_follows_fractional_positions_without_changing_the_default_vie
             TileOptions {
                 background: white,
                 exact_placement,
+                fitted_text: !exact_text,
             },
             at,
             view,
         )
         .unwrap()
     };
-    assert!(draw(false, 0.) == original);
-    let exact = draw(true, 0.);
-    assert!(draw(true, 0.4) != exact);
-    assert!(draw(false, 0.) == original);
+    assert!(draw(false, false, 0.) == original);
+    let exact = draw(true, true, 0.);
+    assert!(draw(true, true, 0.4) != exact);
+    assert!(
+        draw(true, false, 0.) == original,
+        "fitted text beside exact scans"
+    );
+    assert!(draw(false, false, 0.) == original);
 }
 
 #[test]
@@ -2549,6 +2554,7 @@ fn a_reduced_scan_keeps_its_position_against_the_page() {
         let options = TileOptions {
             background: TileBackground::OpaqueWhite,
             exact_placement,
+            fitted_text: true,
         };
         page.render_tile(
             width.ceil() as u32,

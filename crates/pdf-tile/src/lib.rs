@@ -134,12 +134,15 @@ pub enum TileBackground {
     OpaqueWhite = 1,
 }
 
-/// How to draw this tile. Passing a background alone keeps grid-fitted text.
+/// How to draw this tile. Passing a background alone keeps grid-fitted text and scans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TileOptions {
     pub background: TileBackground,
-    /// Keep original glyph outlines, fractional baselines and exact scan sampling for display.
+    /// Keep reduced scans at their exact display positions.
     pub exact_placement: bool,
+    /// Fit glyphs and baselines to the pixel grid. Without it they keep their original outlines
+    /// and exact positions, which is softer on a coarse screen.
+    pub fitted_text: bool,
 }
 
 impl From<TileBackground> for TileOptions {
@@ -147,6 +150,7 @@ impl From<TileBackground> for TileOptions {
         Self {
             background,
             exact_placement: false,
+            fitted_text: true,
         }
     }
 }
@@ -496,6 +500,7 @@ impl SinglePageSlice {
         let TileOptions {
             background,
             exact_placement,
+            fitted_text,
         } = options;
         let (w, h) = validate::validate_dimensions(width, height)?;
         let transform = validate::validate_matrix(pdf_to_target)?;
@@ -532,6 +537,7 @@ impl SinglePageSlice {
             force_image_interpolation: false,
             aliasing_threshold: None,
             exact_placement,
+            fitted_text,
             glyph_caching: false,
         };
 
