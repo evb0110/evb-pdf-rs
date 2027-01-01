@@ -397,6 +397,7 @@ impl SinglePageSlice {
     /// detail. All its rows are there, so the pixels are complete, but its
     /// JPEG ends without scans that add detail. An encoder can do that on
     /// purpose, or the file was cut there. Only the job can tell its user.
+    /// A job can also have asked for [`ImageBudget::with_smaller_jpx`].
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn may_lack_detail(&self) -> bool {

@@ -1842,6 +1842,10 @@ fn decode_raster_for_cache(
     if decoded.is_none() && !stop.wanted() {
         let target = match global.bands.jpx {
             Some((id, w, h)) if r.stream().dict().obj_id() == Some(id) => {
+                let (full_w, full_h) = (r.width(), r.height());
+                if w < target.0.min(full_w) || h < target.1.min(full_h) {
+                    global.bands.budget.note_less_detail();
+                }
                 (target.0.clamp(1, w), target.1.clamp(1, h))
             }
             _ => target,

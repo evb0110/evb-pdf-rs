@@ -4018,3 +4018,31 @@ fn multiply_in_a_plain_group_sees_the_page_below() {
         assert_eq!(pixel_at(&rgba, 100, 50, 50), want, "{group}");
     }
 }
+
+/// A JPEG 2000 picture of 8192 x 8192 pixels, dark on the left and light on the
+/// right. This job has the memory for a quarter of that on each side.
+#[test]
+fn a_job_reads_a_jpeg_2000_beyond_its_memory_smaller_only_when_asked() {
+    let pdf = direct_scan(
+        "/Width 8192 /Height 8192 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /JPXDecode",
+        include_bytes!("fixtures/large-gray.jp2"),
+        SCAN_DRAW,
+    );
+    let job = || ImageBudget::for_job(320 << 20);
+    let refused = SinglePageSlice::open_with_image_budget(pdf.clone(), job()).unwrap_err();
+    assert_eq!(refused.code, NativeErrorCode::TooLarge);
+
+    let mut page = SinglePageSlice::open_with_image_budget(pdf, job().with_smaller_jpx()).unwrap();
+    let mut tile = |scale: f64| {
+        let matrix = [scale, 0., 0., -scale, 0., 100. * scale];
+        let pixels = page
+            .render_tile(100, 100, TileBackground::OpaqueWhite, matrix)
+            .and_then(evb_pdf_tile::Rendered::complete)
+            .unwrap();
+        (pixels, page.may_lack_detail())
+    };
+    let (whole, lacks) = tile(1.);
+    assert_eq!((whole[20 * 4], whole[80 * 4]), (40, 200));
+    assert!(!lacks);
+    assert!(tile(50.).1);
+}

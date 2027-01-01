@@ -1773,7 +1773,7 @@ fn jpx_level(
     let limit = budget.codec_bytes() / (5 * components + 10);
     let mut step = 1u32;
     while w.div_ceil(step) as usize * h.div_ceil(step) as usize > limit {
-        if budget.is_job() {
+        if !budget.takes_smaller_jpx() {
             return None;
         }
         step = step.checked_mul(2)?;
