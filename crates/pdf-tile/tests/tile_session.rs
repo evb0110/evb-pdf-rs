@@ -3202,21 +3202,20 @@ fn a_foreign_form_or_unbounded_caller_state_beside_a_scan_is_refused() {
 }
 
 #[test]
-fn a_large_flate_picture_inside_a_form_is_refused_in_a_job() {
+fn a_large_flate_picture_inside_a_form_takes_the_memory_a_job_gives() {
     let plane = flate_plane(6000 * 4000 * 3, 0);
     let pdf = placed_photo(&plane, None);
-    // In 0.2.0, ImageBudget::for_job(320 << 20) keeps max_bytes at 0 so large Flate
-    // pictures inside Forms are refused rather than admitted through the
-    // non-direct Bands::admit branch.
-    assert_eq!(
-        SinglePageSlice::open_with_image_budget(pdf.clone(), ImageBudget::for_job(320 << 20))
-            .unwrap_err()
-            .code,
-        NativeErrorCode::TooLarge
-    );
-    // Desktop caller with an explicit non-direct byte budget still opens it.
-    SinglePageSlice::open_with_image_budget(pdf, ImageBudget::new(96_000_000, || false))
-        .expect("explicit desktop byte budget should still open placed photo");
+    let error =
+        SinglePageSlice::open_with_image_budget(pdf.clone(), ImageBudget::for_job(256 << 20))
+            .unwrap_err();
+    assert_eq!(error.code, NativeErrorCode::TooLarge);
+    for budget in [
+        ImageBudget::for_job(320 << 20),
+        // A caller with an explicit byte budget for pictures reads it in rows.
+        ImageBudget::new(96_000_000, || false),
+    ] {
+        SinglePageSlice::open_with_image_budget(pdf.clone(), budget).expect("placed photo");
+    }
 }
 
 #[test]

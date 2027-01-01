@@ -16,8 +16,8 @@ use zlib_rs::{Inflate, InflateFlush, Status};
 
 use crate::codec_cut::{is_cut, planes};
 use crate::validate::{
-    damaged, flate_predictor, has_unit_pairs, parse_stream_filters, too_large, Inflater,
-    StreamFilter,
+    damaged, flate_predictor, has_unit_pairs, over_picture_memory, parse_stream_filters, too_large,
+    Inflater, StreamFilter,
 };
 use crate::{MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_PIXELS};
 
@@ -618,6 +618,25 @@ impl Bands {
             .is_some_and(|file| Some(file.id) == dict.obj_id())
     }
 
+    pub fn has_file_scan(&self) -> bool {
+        self.budget.file.is_some()
+    }
+
+    /// Takes the direct scan out of the rows, for the ordinary decoder.
+    pub fn decode_scan_whole(&mut self) {
+        self.layouts.retain(|_, layout| !layout.direct);
+    }
+
+    /// Rows are read one at a time, so memory does not grow with the picture.
+    /// Only a host that names no picture memory has a fixed limit.
+    fn max_direct_pixels(&self) -> u64 {
+        if self.budget.codec_bytes() == 0 {
+            MAX_DIRECT_PIXELS
+        } else {
+            u64::MAX
+        }
+    }
+
     pub fn check_file_scan(&self) -> Result<(), NativeError> {
         if self
             .budget
@@ -711,7 +730,7 @@ impl Bands {
         if pixels <= MAX_IMAGE_PIXELS {
             return Ok(false);
         }
-        if pixels > MAX_DIRECT_PIXELS {
+        if pixels > self.max_direct_pixels() {
             return Err(too_large(format!(
                 "Embedded JPEG image {width}x{height} ({pixels} px) exceeds the {MAX_DIRECT_PIXELS} px ceiling"
             )));
@@ -737,7 +756,11 @@ impl Bands {
             let divisor = if 2 * coefficients <= limit {
                 1
             } else if self.budget.is_job() {
-                return Err(too_large("Progressive JPEG exceeds the picture budget"));
+                return Err(over_picture_memory(
+                    (width, height),
+                    2 * coefficients,
+                    limit,
+                ));
             } else {
                 [2, 4, 8]
                     .into_iter()
@@ -746,7 +769,7 @@ impl Bands {
                         let h = height.div_ceil(d).next_multiple_of(16);
                         coefficients + 9 * u64::from(w) * u64::from(h) <= limit
                     })
-                    .ok_or_else(|| too_large("Progressive JPEG exceeds the picture budget"))?
+                    .ok_or_else(|| over_picture_memory((width, height), 2 * coefficients, limit))?
             };
             layout.encoding = Encoding::Progressive(divisor);
         }
@@ -777,10 +800,8 @@ impl Bands {
         };
         let pixels = u64::from(layout.width) * u64::from(layout.height);
         if direct {
-            // Bound expanded-pixel work independently of packed storage and
-            // of a large host's aggregate byte allowance. Rows are read one at
-            // a time, so memory does not grow with the picture.
-            if pixels > MAX_DIRECT_PIXELS {
+            // Bound expanded-pixel work independently of packed storage.
+            if pixels > self.max_direct_pixels() {
                 return Err(too_large("Direct scan exceeds its expanded pixel budget"));
             }
         }
