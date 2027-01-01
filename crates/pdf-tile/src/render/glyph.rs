@@ -121,7 +121,7 @@ pub(super) fn outline_fill_run_misses_target(
     if !matches!(props.paint, Paint::Color(_)) {
         return false;
     }
-    let hint = !global.exact_placement && glyph_run.writing_mode() == WritingMode::Horizontal;
+    let hint = global.fitted_text && glyph_run.writing_mode() == WritingMode::Horizontal;
     let mut cache_ref = global.outline_cache.borrow();
     for glyph in glyph_run.glyphs() {
         let Glyph::Outline(outline) = &**glyph else {
@@ -220,7 +220,7 @@ impl Renderer<'_> {
     // TODO: Also hint stroked and clipping text, which can be off from hinted fills.
     // TODO: Don't hint text that is filled with a pattern.
     fn hint(&self, glyph_run: &GlyphRun<'_, '_>) -> bool {
-        !self.global.exact_placement && glyph_run.writing_mode() == WritingMode::Horizontal
+        self.global.fitted_text && glyph_run.writing_mode() == WritingMode::Horizontal
     }
 
     fn fill_outline(

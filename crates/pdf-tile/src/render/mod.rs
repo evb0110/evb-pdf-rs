@@ -124,6 +124,7 @@ pub(crate) struct GlobalState {
     force_image_interpolation: bool,
     aliasing_threshold: Option<u8>,
     exact_placement: bool,
+    fitted_text: bool,
     glyph_caching: bool,
 }
 
@@ -155,6 +156,7 @@ impl GlobalState {
             force_image_interpolation: settings.force_image_interpolation,
             aliasing_threshold: settings.aliasing_threshold,
             exact_placement: settings.exact_placement,
+            fitted_text: settings.fitted_text,
             glyph_caching: settings.glyph_caching,
         }
     }
@@ -346,8 +348,10 @@ pub(crate) struct RenderSettings {
     pub force_image_interpolation: bool,
     /// Coverage threshold above which pixels are painted, or `None` for anti-aliasing.
     pub aliasing_threshold: Option<u8>,
-    /// Keep glyphs and reduced scans at their exact display positions.
+    /// Keep reduced scans at their exact display positions.
     pub exact_placement: bool,
+    /// Fit glyphs and baselines to the pixel grid.
+    pub fitted_text: bool,
     /// Whether rasterized glyphs should be cached and reused.
     pub glyph_caching: bool,
 }
@@ -358,6 +362,7 @@ impl Default for RenderSettings {
             force_image_interpolation: false,
             aliasing_threshold: None,
             exact_placement: false,
+            fitted_text: true,
             glyph_caching: true,
         }
     }
