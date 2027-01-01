@@ -85,24 +85,21 @@ impl RasterImage<'_> {
         func: impl FnOnce(ImageData, Option<LumaData>),
         target_dimension: Option<(u32, u32)>,
     ) {
-        if let Some(decoded) = self.0.decoded_image(target_dimension, None) {
+        if let Some(decoded) = self.0.decoded_image(target_dimension) {
             func(decoded.image, decoded.alpha);
         }
     }
 
-    /// EVB: like [`Self::with_rgba`] for some of its [`Self::height`] rows. The
-    /// image has only the rows in the given range, out of the given height. A
-    /// decoder that cannot do less gives all of them, and no range.
-    pub fn with_rows(
-        &self,
-        func: impl FnOnce(ImageData, Option<LumaData>, Option<(Range<u32>, u32)>),
-        target_dimension: (u32, u32),
-        rows: Range<u32>,
-    ) {
-        if let Some(decoded) = self.0.decoded_image(Some(target_dimension), Some(rows)) {
-            let part = decoded.part.map(|part| (part.rows, part.height));
-            func(decoded.image, decoded.alpha, part);
-        }
+    /// EVB: let [`Self::with_rgba`] decode only these of the [`Self::height`]
+    /// rows. A mask has to match its picture row by row, so it needs them all.
+    pub fn want_rows(&self, rows: Range<u32>) {
+        *self.0.part.borrow_mut() = (!self.0.has_mask()).then_some((rows, 0));
+    }
+
+    /// EVB: the rows in the decoded image, and how many the whole one has.
+    /// `None` if the decoder gave all of them.
+    pub fn decoded_rows(&self) -> Option<(Range<u32>, u32)> {
+        self.0.part.take().filter(|(_, height)| *height != 0)
     }
 
     /// Return the underlying image stream.

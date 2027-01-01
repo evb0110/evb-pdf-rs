@@ -1,5 +1,5 @@
 use super::image_cache::{
-    DecodedRaster, DecodedStencil, DrawnImage, DrawnKey, DrawnPixels, ImageKey,
+    plane, DecodedRaster, DecodedStencil, DrawnImage, DrawnKey, DrawnPixels, ImageKey,
 };
 use super::resample::{
     resample_luma_hermite_region, resample_packed_bilevel_hermite_region,
@@ -588,13 +588,11 @@ impl Renderer<'_> {
             DecodedRaster::Standard { image, alpha, .. } => {
                 let image_data = RenderImageData::from(image);
                 let alpha_data = alpha.as_ref();
-                let plan = match self.plan_image(&image_data, alpha_data) {
-                    Some(mut plan) => {
-                        plan.whole &= decoded.is_whole();
-                        plan
-                    }
+                let mut plan = match self.plan_image(&image_data, alpha_data) {
+                    Some(plan) => plan,
                     None => return self.draw_image(image_data, alpha_data),
                 };
+                plan.whole &= decoded.is_whole();
                 if !plan.whole {
                     if plan.needs_resize && alpha_data.is_none() {
                         let image_transform = plan.cur_transform * plan.additional_transform;
@@ -1790,10 +1788,9 @@ pub(super) fn decoded_raster(
 ) -> Option<Rc<DecodedRaster>> {
     let all = 0..r.height();
     // A picture small enough to be kept as drawn is drawn whole.
-    let drawn_bytes = (target.0 as usize + 4) * (target.1 as usize + 4) * 3;
-    let whole = global.image_cache.borrow().fits(drawn_bytes);
+    let drawn = (target.0 as usize + 4) * (target.1 as usize + 4) * 3;
     let mut rows = visible_image_region_for(width, height, transform, r.width(), all.end)
-        .filter(|_| !whole)
+        .filter(|_| !global.image_cache.borrow().fits(drawn))
         .map_or(all.clone(), |(_, top, _, bottom)| {
             // The crop has two more pixels on each side, and the filter reads on.
             let margin = (4.0 / x_y_advances(&transform).1.length()).ceil() as u32 + 4;
@@ -1812,13 +1809,13 @@ pub(super) fn decoded_raster(
         }
     }
     let mut decoded = decode_raster_for_cache(global, r, target, rows)?;
-    let Some(key) = key else {
-        decoded.join(None);
-        return Some(Rc::new(decoded));
-    };
     let mut cache = global.image_cache.borrow_mut();
-    decoded.join(cache.take_decoded(key).map(Rc::unwrap_or_clone));
-    Some(cache.insert_decoded(key, decoded))
+    let old = key.and_then(|key| cache.take_decoded(key));
+    decoded.join(old.map(Rc::unwrap_or_clone));
+    Some(match key {
+        Some(key) => cache.insert_decoded(key, decoded),
+        None => Rc::new(decoded),
+    })
 }
 
 fn decode_raster_for_cache(
@@ -1834,19 +1831,13 @@ fn decode_raster_for_cache(
     let mut decoded = None;
     if global.image_cache.borrow().is_enabled() {
         let (st, w, h, interp) = (r.stream(), r.width(), r.height(), r.interpolate());
+        let (alpha, rows) = (None, 0..h);
+        let flate = |image| DecodedRaster::Standard { image, alpha, rows };
         decoded = try_decode_ccitt_raster_packed(st, w, h, interp, stop)
             .or_else(|| try_decode_jbig2_raster_packed(st, w, h, interp, stop))
             .or_else(|| try_decode_flate_raster_packed(st, w, h, interp, stop))
             .map(DecodedRaster::PackedGray)
-            .or_else(|| {
-                try_decode_flate_u8_raster(st, w, h, interp, stop).map(|image| {
-                    DecodedRaster::Standard {
-                        image,
-                        alpha: None,
-                        rows: 0..h,
-                    }
-                })
-            });
+            .or_else(|| try_decode_flate_u8_raster(st, w, h, interp, stop).map(flate));
     }
     if decoded.is_none() && !stop.wanted() {
         let target = match global.bands.jpx {
@@ -1855,18 +1846,15 @@ fn decode_raster_for_cache(
             }
             _ => target,
         };
-        r.with_rows(
-            |mut image, alpha, part| {
-                let height = match &mut image {
-                    ImageData::Rgb(rgb) => &mut rgb.height,
-                    ImageData::Luma(luma) => &mut luma.height,
-                };
-                let (rows, whole) = part.unwrap_or((0..*height, *height));
+        r.want_rows(rows);
+        r.with_rgba(
+            |mut image, alpha| {
+                let (_, height) = plane(&mut image);
+                let (rows, whole) = r.decoded_rows().unwrap_or((0..*height, *height));
                 *height = whole;
                 decoded = Some(DecodedRaster::Standard { image, alpha, rows });
             },
-            target,
-            rows,
+            Some(target),
         );
     }
     (!stop.wanted()).then_some(decoded).flatten()

@@ -3,8 +3,9 @@
 //! single-filter Flate (with predictors), and Flate-wrapped JPEG. Everything
 //! else is left to `hayro-syntax`.
 
+use super::PART_PIXELS;
 use super::jpeg_rows::JpegRows;
-use super::{PART_PIXELS, Part};
+use crate::x_object::image::Part;
 use crate::{Stop, fill_rows};
 use hayro_ccitt::{
     CancelHandle as CcittCancel, DecodeSettings as CcittSettings, Decoder as CcittDecoder,
@@ -36,7 +37,7 @@ pub(crate) fn decode<'a>(
     params: &ImageDecodeParams,
     stop: &Stop,
     cores: usize,
-    part: &mut Option<Part>,
+    part: &Part,
 ) -> Option<FilterResult<'a>> {
     if stop.wanted() {
         return None;
@@ -517,7 +518,7 @@ fn jpeg_on_cores(
     Some(out)
 }
 
-/// The public decoder decodes every row. The one in evb-viewer has a method of
+/// The public decoder gives every row. The one in evb-viewer has a method of
 /// this name, which Rust prefers to this one; the tests there cover it.
 trait WantRows {
     fn want_rows(&mut self, rows: Range<u32>) -> Range<u32>;
@@ -533,7 +534,7 @@ fn jpx(
     data: &[u8],
     params: &ImageDecodeParams,
     stop: &Stop,
-    part: &mut Option<Part>,
+    part: &Part,
 ) -> Option<FilterResult<'static>> {
     let settings = JpxSettings {
         resolve_palette_indices: false,
@@ -558,13 +559,14 @@ fn jpx(
     }
 
     let (width, mut height) = (image.width(), image.height());
-    if let Some(part) = part {
+    if let Some((rows, whole)) = part.borrow_mut().as_mut() {
         let scale = |row: u32| u64::from(row) * u64::from(height);
-        let rows = (scale(part.rows.start) / u64::from(params.height)) as u32
-            ..scale(part.rows.end).div_ceil(u64::from(params.height)) as u32;
-        part.rows = image.want_rows(rows);
-        part.height = height;
-        height = part.rows.len() as u32;
+        let stated = u64::from(params.height);
+        *rows = image.want_rows(
+            (scale(rows.start) / stated) as u32..scale(rows.end).div_ceil(stated) as u32,
+        );
+        *whole = height;
+        height = rows.len() as u32;
     }
     let bpc = if params.is_indexed {
         image.original_bit_depth()

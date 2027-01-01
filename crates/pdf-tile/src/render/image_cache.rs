@@ -72,7 +72,7 @@ pub(crate) enum DecodedRaster {
     Standard {
         image: ImageData,
         alpha: Option<LumaData>,
-        /// The rows that are decoded. The others are blank, and not all drawn yet.
+        /// The decoded rows. The others are blank.
         rows: Range<u32>,
     },
     PackedGray(PackedBilevel),
@@ -101,17 +101,12 @@ impl DecodedRaster {
 
     /// The decoded rows, counted in the `stated` height of the page's picture.
     pub(crate) fn rows(&self, stated: u32) -> Range<u32> {
-        match self {
-            Self::Standard { image, rows, .. } => {
-                let height = u64::from(match image {
-                    ImageData::Rgb(rgb) => rgb.height,
-                    ImageData::Luma(luma) => luma.height,
-                });
-                let scale = |row: u32| u64::from(row) * u64::from(stated);
-                scale(rows.start).div_ceil(height) as u32..(scale(rows.end) / height) as u32
-            }
-            Self::PackedGray(_) => 0..stated,
-        }
+        let Self::Standard { image, rows, .. } = self else {
+            return 0..stated;
+        };
+        let height = u64::from(image.height());
+        let scale = |row: u32| u64::from(row) * u64::from(stated);
+        scale(rows.start).div_ceil(height) as u32..(scale(rows.end) / height) as u32
     }
 
     pub(crate) fn is_whole(&self) -> bool {
@@ -124,29 +119,32 @@ impl DecodedRaster {
         let Self::Standard { image, rows, .. } = self else {
             return;
         };
-        let (data, height) = match image {
-            ImageData::Rgb(rgb) => (&mut rgb.data, rgb.height),
-            ImageData::Luma(luma) => (&mut luma.data, luma.height),
-        };
-        if *rows == (0..height) {
+        let (data, height) = plane(image);
+        if *rows == (0..*height) {
             return;
         }
-        let row = data.len() / rows.len();
-        let (mut whole, held) = match old {
+        let (row, top) = (data.len() / rows.len(), rows.start as usize);
+        let mut whole = match old {
             Some(Self::Standard {
-                image, rows: held, ..
-            }) if held.start <= rows.end && rows.start <= held.end => (
-                match image {
-                    ImageData::Rgb(rgb) => rgb.data,
-                    ImageData::Luma(luma) => luma.data,
-                },
-                held,
-            ),
-            _ => (vec![0; row * height as usize], rows.clone()),
+                mut image,
+                rows: held,
+                ..
+            }) if held.start <= rows.end && rows.start <= held.end => {
+                *rows = held.start.min(rows.start)..held.end.max(rows.end);
+                std::mem::take(plane(&mut image).0)
+            }
+            _ => vec![0; row * *height as usize],
         };
-        whole[rows.start as usize * row..][..data.len()].copy_from_slice(data);
+        whole[top * row..][..data.len()].copy_from_slice(data);
         *data = whole;
-        *rows = held.start.min(rows.start)..held.end.max(rows.end);
+    }
+}
+
+/// The samples of an image and its height.
+pub(crate) fn plane(image: &mut ImageData) -> (&mut Vec<u8>, &mut u32) {
+    match image {
+        ImageData::Rgb(rgb) => (&mut rgb.data, &mut rgb.height),
+        ImageData::Luma(luma) => (&mut luma.data, &mut luma.height),
     }
 }
 
