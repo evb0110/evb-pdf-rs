@@ -44,6 +44,7 @@ pub struct ImageBudget {
     pub(crate) cache_bytes: Option<usize>,
     pub(crate) content_bytes: usize,
     job: bool,
+    smaller_jpx: bool,
     /// Threads the caller lets a picture use. Without it, one for each core.
     cores: Option<usize>,
     /// Whether a picture of the job may lack detail.
@@ -63,6 +64,7 @@ impl ImageBudget {
             cache_bytes: None,
             content_bytes: 0,
             job: false,
+            smaller_jpx: true,
             cores: None,
             #[cfg(not(target_family = "wasm"))]
             less_detail: Arc::default(),
@@ -142,6 +144,7 @@ impl ImageBudget {
     pub fn for_job(picture_bytes: usize) -> Self {
         Self {
             job: true,
+            smaller_jpx: false,
             // One direct scan is read a row at a time, as on the desktop.
             // Keep `max_bytes` at 0 (the 0.2.0 value) so non-direct images
             // inside Forms keep their ordinary size limits in jobs.
@@ -149,6 +152,22 @@ impl ImageBudget {
             scan_work_bytes: picture_bytes.max(320 << 20),
             ..Self::default().with_content_bytes(256 << 20)
         }
+    }
+
+    /// Let a job read a JPEG 2000 picture beyond its memory at a smaller size,
+    /// as a screen does. Not for one that writes pictures back to the document:
+    /// it refuses such a page. [`crate::SinglePageSlice::may_lack_detail`]
+    /// tells whether the job drew the picture larger than that.
+    #[must_use]
+    pub fn with_smaller_jpx(mut self) -> Self {
+        self.smaller_jpx = true;
+        self
+    }
+
+    // The web modules read no such picture.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub(crate) fn takes_smaller_jpx(&self) -> bool {
+        self.smaller_jpx
     }
 
     /// Whether pictures are for a file that is written, where nobody sees what
