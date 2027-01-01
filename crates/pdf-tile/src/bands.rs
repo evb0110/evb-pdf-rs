@@ -164,6 +164,8 @@ impl ImageBudget {
         self
     }
 
+    // The web modules read no such picture.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) fn takes_smaller_jpx(&self) -> bool {
         self.smaller_jpx
     }
