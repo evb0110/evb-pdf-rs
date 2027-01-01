@@ -1260,7 +1260,7 @@ fn compute_vert_span_scalar(
 /// `[span + pad][4]` byte-interleaved layout (`interleaved[x * 4 + r] = src_r[x]`),
 /// zeroing the trailing `pad * 4` bytes so fixed-width SIMD multi-tap loads never
 /// cross bounds or read uninitialized lanes.
-#[inline]
+#[inline(always)]
 fn interleave_4rows_simd<S: Simd>(
     simd: S,
     src0: &[u8],
@@ -1462,7 +1462,7 @@ fn eval_horiz_4rows_general<S: Simd>(
     (acc >> (PRECISION as u32)).min(max_u8)
 }
 
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn run_horiz_4rows_ks<const KS: usize, S: Simd>(
     simd: S,
@@ -1583,6 +1583,7 @@ fn run_horiz_4rows_ks<const KS: usize, S: Simd>(
     }
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn convolve_horiz_u8_4rows_simd<S: Simd>(
     simd: S,
@@ -1883,6 +1884,7 @@ fn convolve_horiz_u8_row_range_offset(
 /// Branchless SIMD vertical pass for 1-bit packed bilevel rows with non-negative
 /// Hermite weights (`sum w_j == 32768`, so `sum(bit_j * w_j) <= 32768` fits in
 /// `u16` and distributes identically across `* 255`).
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn compute_bilevel_vert_row_simd<S: Simd>(
     simd: S,
