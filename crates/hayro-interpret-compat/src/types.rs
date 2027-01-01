@@ -7,6 +7,7 @@ use crate::x_object::soft_mask::SoftMask;
 use hayro_syntax::object::Stream;
 use kurbo::{Affine, BezPath, Cap, Join};
 use smallvec::{SmallVec, smallvec};
+use std::ops::Range;
 
 /// A clip path.
 #[derive(Debug, Clone)]
@@ -84,8 +85,23 @@ impl RasterImage<'_> {
         func: impl FnOnce(ImageData, Option<LumaData>),
         target_dimension: Option<(u32, u32)>,
     ) {
-        if let Some(decoded) = self.0.decoded_image(target_dimension) {
+        if let Some(decoded) = self.0.decoded_image(target_dimension, None) {
             func(decoded.image, decoded.alpha);
+        }
+    }
+
+    /// EVB: like [`Self::with_rgba`] for some of its [`Self::height`] rows. The
+    /// image has only the rows in the given range, out of the given height. A
+    /// decoder that cannot do less gives all of them, and no range.
+    pub fn with_rows(
+        &self,
+        func: impl FnOnce(ImageData, Option<LumaData>, Option<(Range<u32>, u32)>),
+        target_dimension: (u32, u32),
+        rows: Range<u32>,
+    ) {
+        if let Some(decoded) = self.0.decoded_image(Some(target_dimension), Some(rows)) {
+            let part = decoded.part.map(|part| (part.rows, part.height));
+            func(decoded.image, decoded.alpha, part);
         }
     }
 

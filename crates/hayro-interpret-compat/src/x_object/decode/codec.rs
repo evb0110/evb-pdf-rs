@@ -3,8 +3,8 @@
 //! single-filter Flate (with predictors), and Flate-wrapped JPEG. Everything
 //! else is left to `hayro-syntax`.
 
-use super::PART_PIXELS;
 use super::jpeg_rows::JpegRows;
+use super::{PART_PIXELS, Part};
 use crate::{Stop, fill_rows};
 use hayro_ccitt::{
     CancelHandle as CcittCancel, DecodeSettings as CcittSettings, Decoder as CcittDecoder,
@@ -20,6 +20,7 @@ use hayro_syntax::object::stream::{FilterResult, ImageColorSpace, ImageData, Ima
 use hayro_syntax::object::{Array, Dict, Name, Object, Stream};
 use std::borrow::Cow;
 use std::num::NonZeroU32;
+use std::ops::Range;
 use zlib_rs::{Inflate, InflateFlush, Status};
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -35,6 +36,7 @@ pub(crate) fn decode<'a>(
     params: &ImageDecodeParams,
     stop: &Stop,
     cores: usize,
+    part: &mut Option<Part>,
 ) -> Option<FilterResult<'a>> {
     if stop.wanted() {
         return None;
@@ -64,7 +66,7 @@ pub(crate) fn decode<'a>(
                 .then(|| jpeg(&inflated, &dp[1], params, stop, cores))
                 .flatten()
         }
-        [Filter::JpxDecode] => jpx(&raw, params, stop),
+        [Filter::JpxDecode] => jpx(&raw, params, stop, part),
         [Filter::Jbig2Decode] => jbig2(&raw, &dp[0], params, stop),
         [Filter::CcittFaxDecode] => ccitt(&raw, &dp[0], params, stop),
         [Filter::FlateDecode] => flate_decode(&raw, &dp[0], stop).map(|buf| FilterResult {
@@ -515,7 +517,24 @@ fn jpeg_on_cores(
     Some(out)
 }
 
-fn jpx(data: &[u8], params: &ImageDecodeParams, stop: &Stop) -> Option<FilterResult<'static>> {
+/// The public decoder decodes every row. The one in evb-viewer has a method of
+/// this name, which Rust prefers to this one; the tests there cover it.
+trait WantRows {
+    fn want_rows(&mut self, rows: Range<u32>) -> Range<u32>;
+}
+
+impl WantRows for hayro_jpeg2000::Image<'_> {
+    fn want_rows(&mut self, _: Range<u32>) -> Range<u32> {
+        0..self.height()
+    }
+}
+
+fn jpx(
+    data: &[u8],
+    params: &ImageDecodeParams,
+    stop: &Stop,
+    part: &mut Option<Part>,
+) -> Option<FilterResult<'static>> {
     let settings = JpxSettings {
         resolve_palette_indices: false,
         strict: false,
@@ -525,7 +544,7 @@ fn jpx(data: &[u8], params: &ImageDecodeParams, stop: &Stop) -> Option<FilterRes
             JpxCancel::new(move || cancel.wanted())
         }),
     };
-    let image = if let Some(channels) = params.num_components.filter(|_| !params.is_indexed) {
+    let mut image = if let Some(channels) = params.num_components.filter(|_| !params.is_indexed) {
         match hayro_jpeg2000::Image::from_codestream(data, channels, &settings) {
             Ok(img) => img,
             Err(_) if stop.happened() || stop.wanted() => return None,
@@ -538,7 +557,15 @@ fn jpx(data: &[u8], params: &ImageDecodeParams, stop: &Stop) -> Option<FilterRes
         return None;
     }
 
-    let (width, height) = (image.width(), image.height());
+    let (width, mut height) = (image.width(), image.height());
+    if let Some(part) = part {
+        let scale = |row: u32| u64::from(row) * u64::from(height);
+        let rows = (scale(part.rows.start) / u64::from(params.height)) as u32
+            ..scale(part.rows.end).div_ceil(u64::from(params.height)) as u32;
+        part.rows = image.want_rows(rows);
+        part.height = height;
+        height = part.rows.len() as u32;
+    }
     let bpc = if params.is_indexed {
         image.original_bit_depth()
     } else {

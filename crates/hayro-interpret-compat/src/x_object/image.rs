@@ -10,6 +10,7 @@ use crate::{BlendMode, CacheKey, Image, ImageDrawProps, RasterImage, StencilImag
 use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::{Name, Object, Stream};
 use kurbo::Affine;
+use std::ops::Range;
 
 #[derive(Clone)]
 pub(crate) struct ImageXObject<'a> {
@@ -232,12 +233,15 @@ impl<'a> ImageXObject<'a> {
     pub(crate) fn decoded_image(
         &self,
         target_dimension: Option<(u32, u32)>,
+        rows: Option<Range<u32>>,
     ) -> Option<DecodedImage> {
         if self.kind.is_mask() {
             return None;
         }
 
-        decode_image(self, target_dimension)
+        // A mask has to match the picture row by row.
+        let rows = rows.filter(|_| !self.has_mask());
+        decode_image(self, target_dimension, rows)
     }
 
     pub(crate) fn width(&self) -> u32 {

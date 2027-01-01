@@ -20,9 +20,17 @@ use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::stream::{FilterResult, ImageColorSpace, ImageDecodeParams};
 use smallvec::SmallVec;
 use std::iter;
+use std::ops::Range;
 
 /// Pixel chunk size between cooperative stop checks in post-decode passes.
 pub(super) const PART_PIXELS: usize = 1 << 16;
+
+/// The rows of a picture to decode, counted in its stated height. Afterwards
+/// the decoded rows, and how many the whole decoded picture has.
+pub(crate) struct Part {
+    pub(crate) rows: Range<u32>,
+    pub(crate) height: u32,
+}
 
 struct DecodeContext<'a> {
     decoded: FilterResult<'a>,
@@ -32,12 +40,16 @@ struct DecodeContext<'a> {
     color_space: ColorSpace,
     bits_per_component: u8,
     decode_arr: SmallVec<[(f32, f32); 4]>,
+    part: Option<Part>,
 }
 
 fn decode_context<'a>(
     obj: &ImageXObject<'a>,
     target_dimension: Option<(u32, u32)>,
+    rows: Option<Range<u32>>,
 ) -> Option<DecodeContext<'a>> {
+    // A decoder that does not know parts leaves the height at 0.
+    let mut part = rows.map(|rows| Part { rows, height: 0 });
     let dict = obj.stream.dict();
     let dict_bpc = dict
         .get::<u8>(BPC)
@@ -62,12 +74,13 @@ fn decode_context<'a>(
         obj.cores
     };
     #[cfg(not(target_family = "wasm"))]
-    let decoded = codec::decode(&obj.stream, &decode_params, &obj.stop, cores).or_else(|| {
-        if !obj.stop.happened() && !obj.stop.wanted() {
-            (obj.warning_sink)(InterpreterWarning::ImageDecodeFailure);
-        }
-        None
-    })?;
+    let decoded =
+        codec::decode(&obj.stream, &decode_params, &obj.stop, cores, &mut part).or_else(|| {
+            if !obj.stop.happened() && !obj.stop.wanted() {
+                (obj.warning_sink)(InterpreterWarning::ImageDecodeFailure);
+            }
+            None
+        })?;
     #[cfg(target_family = "wasm")]
     let decoded = obj
         .stream
@@ -78,6 +91,7 @@ fn decode_context<'a>(
         return None;
     }
 
+    part = part.filter(|part| part.height != 0);
     let (mut scale_x, mut scale_y) = (1.0, 1.0);
 
     let (width, height) = decoded
@@ -85,7 +99,8 @@ fn decode_context<'a>(
         .as_ref()
         .map(|d| {
             scale_x = obj.width() as f32 / d.width as f32;
-            scale_y = obj.height() as f32 / d.height as f32;
+            let whole = part.as_ref().map_or(d.height, |part| part.height);
+            scale_y = obj.height() as f32 / whole as f32;
 
             (d.width, d.height)
         })
@@ -141,6 +156,7 @@ fn decode_context<'a>(
         color_space,
         bits_per_component,
         decode_arr,
+        part,
     })
 }
 

@@ -6,6 +6,7 @@
 //! at the current zoom. The cache belongs to one `SinglePageSlice`: opening
 //! another slice drops it, so a changed source is never served stale.
 
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -66,10 +67,13 @@ impl DecodedStencil {
 }
 
 /// A raster image decoded by hayro or directly into compact 1-bit packed gray.
+#[derive(Clone)]
 pub(crate) enum DecodedRaster {
     Standard {
         image: ImageData,
         alpha: Option<LumaData>,
+        /// The rows that are decoded. The others are blank, and not all drawn yet.
+        rows: Range<u32>,
     },
     PackedGray(PackedBilevel),
 }
@@ -77,7 +81,7 @@ pub(crate) enum DecodedRaster {
 impl DecodedRaster {
     pub(crate) fn byte_len(&self) -> usize {
         match self {
-            Self::Standard { image, alpha } => {
+            Self::Standard { image, alpha, .. } => {
                 let image = match image {
                     ImageData::Rgb(rgb) => rgb.data.capacity(),
                     ImageData::Luma(luma) => luma.data.capacity(),
@@ -93,6 +97,56 @@ impl DecodedRaster {
             Self::Standard { image, .. } => image.scale_factors(),
             Self::PackedGray(p) => p.scale_factors,
         }
+    }
+
+    /// The decoded rows, counted in the `stated` height of the page's picture.
+    pub(crate) fn rows(&self, stated: u32) -> Range<u32> {
+        match self {
+            Self::Standard { image, rows, .. } => {
+                let height = u64::from(match image {
+                    ImageData::Rgb(rgb) => rgb.height,
+                    ImageData::Luma(luma) => luma.height,
+                });
+                let scale = |row: u32| u64::from(row) * u64::from(stated);
+                scale(rows.start).div_ceil(height) as u32..(scale(rows.end) / height) as u32
+            }
+            Self::PackedGray(_) => 0..stated,
+        }
+    }
+
+    pub(crate) fn is_whole(&self) -> bool {
+        self.rows(1) == (0..1)
+    }
+
+    /// Puts rows decoded alone in their place among those of `old`, which has
+    /// the same size, or among blank ones if there is a gap between them.
+    pub(crate) fn join(&mut self, old: Option<Self>) {
+        let Self::Standard { image, rows, .. } = self else {
+            return;
+        };
+        let (data, height) = match image {
+            ImageData::Rgb(rgb) => (&mut rgb.data, rgb.height),
+            ImageData::Luma(luma) => (&mut luma.data, luma.height),
+        };
+        if *rows == (0..height) {
+            return;
+        }
+        let row = data.len() / rows.len();
+        let (mut whole, held) = match old {
+            Some(Self::Standard {
+                image, rows: held, ..
+            }) if held.start <= rows.end && rows.start <= held.end => (
+                match image {
+                    ImageData::Rgb(rgb) => rgb.data,
+                    ImageData::Luma(luma) => luma.data,
+                },
+                held,
+            ),
+            _ => (vec![0; row * height as usize], rows.clone()),
+        };
+        whole[rows.start as usize * row..][..data.len()].copy_from_slice(data);
+        *data = whole;
+        *rows = held.start.min(rows.start)..held.end.max(rows.end);
     }
 }
 
@@ -370,6 +424,18 @@ impl ImageCache {
             return Some(held.clone());
         }
         None
+    }
+
+    /// Gives up a decoded image, to add rows to it.
+    pub(crate) fn take_decoded(&mut self, key: ImageKey) -> Option<Rc<DecodedRaster>> {
+        if let Some(entry) = self.decoded.remove(&key) {
+            self.bytes -= entry.bytes;
+            return Some(entry.value);
+        }
+        match self.held.take()? {
+            (held, Held::Raster(raster)) if held == key => Some(raster),
+            _ => None,
+        }
     }
 
     pub(crate) fn insert_decoded(
@@ -764,6 +830,7 @@ mod tests {
                 scale_factors: (1.0, 1.0),
             }),
             alpha: None,
+            rows: 0..1,
         }
     }
 
@@ -792,6 +859,7 @@ mod tests {
         let DecodedRaster::Standard {
             image: ImageData::Luma(gray),
             alpha: alpha_slot,
+            ..
         } = &mut raster
         else {
             unreachable!()

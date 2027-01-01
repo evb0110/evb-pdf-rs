@@ -38,10 +38,9 @@ use vello_cpu::{Mask, PixelMetadata, Pixmap, RenderContext, Resources};
 
 use super::glyph::outline_fill_run_misses_target;
 use super::image::{
-    decode_raster_for_cache, decode_stencil_for_cache, div_255, expand_luma_row,
-    expand_packed_to_luma, expand_rgb_row, plan_image_at, plan_packed_at,
-    release_decoded_if_needed, resize_planes_with, visible_image_region_for, ImagePlan,
-    ImagePlanes, Planes, RenderImageData, SolidColorImage,
+    decode_stencil_for_cache, decoded_raster, div_255, expand_luma_row, expand_packed_to_luma,
+    expand_rgb_row, plan_image_at, plan_packed_at, release_decoded_if_needed, resize_planes_with,
+    visible_image_region_for, ImagePlan, ImagePlanes, Planes, RenderImageData, SolidColorImage,
 };
 use super::image_cache::{DecodedRaster, DecodedStencil, DrawnImage, DrawnKey, DrawnPixels};
 use super::resample::{
@@ -997,25 +996,12 @@ impl<'a> TileDevice<'a> {
             return;
         }
 
-        let cached = key.and_then(|key| self.global.image_cache.borrow_mut().decoded(key));
-        let decoded = match cached {
-            Some(decoded) => decoded,
-            None => {
-                let Some(decoded) = decode_raster_for_cache(self.global, &r, target) else {
-                    if !self.global.bands.budget.stop.happened() {
-                        self.decode_failed = true;
-                    }
-                    return;
-                };
-                match key {
-                    Some(key) => self
-                        .global
-                        .image_cache
-                        .borrow_mut()
-                        .insert_decoded(key, decoded),
-                    None => Rc::new(decoded),
-                }
+        let size = (self.width, self.height);
+        let Some(decoded) = decoded_raster(self.global, &r, key, target, transform, size) else {
+            if !self.global.bands.budget.stop.happened() {
+                self.decode_failed = true;
             }
+            return;
         };
 
         let (sx, sy) = decoded.scale_factors();
@@ -1030,7 +1016,7 @@ impl<'a> TileDevice<'a> {
                 packed,
                 false,
             )),
-            DecodedRaster::Standard { image, alpha } => {
+            DecodedRaster::Standard { image, alpha, .. } => {
                 if alpha.is_some() {
                     None
                 } else {
@@ -1045,13 +1031,14 @@ impl<'a> TileDevice<'a> {
             }
         };
 
-        let Some(plan) = plan_opt else {
+        let Some(mut plan) = plan_opt else {
             self.with_renderer(|renderer| {
                 renderer.draw_already_decoded_raster(&props, decoded, drawn_key);
             });
             return;
         };
 
+        plan.whole &= decoded.is_whole();
         let image_transform = plan.cur_transform * plan.additional_transform;
         let full_img_rect = image_transform.transform_rect_bbox(Rect::new(
             0.0,

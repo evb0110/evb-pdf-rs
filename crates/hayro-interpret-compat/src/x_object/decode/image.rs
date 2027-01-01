@@ -1,6 +1,7 @@
 use super::mask::decode_mask;
 use super::{
-    DecodeContext, PART_PIXELS, decode_context, decode_u8_samples, fix_image_length, unpack_samples,
+    DecodeContext, PART_PIXELS, Part, decode_context, decode_u8_samples, fix_image_length,
+    unpack_samples,
 };
 use crate::color::{ColorComponents, ToLuma, ToRgb};
 use crate::fill_rows;
@@ -10,17 +11,20 @@ use crate::{ImageData, LumaData, RgbData, Stop};
 use hayro_syntax::object::Stream;
 use hayro_syntax::object::dict::keys::*;
 use smallvec::SmallVec;
+use std::ops::Range;
 
 pub(crate) struct DecodedImage {
     pub(crate) image: ImageData,
     pub(crate) alpha: Option<LumaData>,
+    pub(crate) part: Option<Part>,
 }
 
 pub(crate) fn decode_image(
     obj: &ImageXObject<'_>,
     target_dimension: Option<(u32, u32)>,
+    rows: Option<Range<u32>>,
 ) -> Option<DecodedImage> {
-    ImageDecoder::new(obj, target_dimension)?.decode()
+    ImageDecoder::new(obj, target_dimension, rows)?.decode()
 }
 
 struct ImageDecoder<'a, 'b> {
@@ -32,8 +36,12 @@ struct ImageDecoder<'a, 'b> {
 }
 
 impl<'a, 'b> ImageDecoder<'a, 'b> {
-    fn new(obj: &'a ImageXObject<'b>, target_dimension: Option<(u32, u32)>) -> Option<Self> {
-        let ctx = decode_context(obj, target_dimension)?;
+    fn new(
+        obj: &'a ImageXObject<'b>,
+        target_dimension: Option<(u32, u32)>,
+        rows: Option<Range<u32>>,
+    ) -> Option<Self> {
+        let ctx = decode_context(obj, target_dimension, rows)?;
         let color_key_mask = obj.stream.dict().get::<SmallVec<[u16; 4]>>(MASK);
 
         Some(Self {
@@ -55,7 +63,8 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             return None;
         }
 
-        Some(DecodedImage { image, alpha })
+        let part = self.ctx.part;
+        Some(DecodedImage { image, alpha, part })
     }
 
     fn decode_image(&mut self) -> Option<ImageData> {
