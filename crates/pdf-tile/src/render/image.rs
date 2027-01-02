@@ -1789,25 +1789,45 @@ pub(super) fn decoded_raster(
     let all = 0..r.height();
     // A picture small enough to be kept as drawn is drawn whole.
     let drawn = (target.0 as usize + 4) * (target.1 as usize + 4) * 3;
-    let mut rows = visible_image_region_for(width, height, transform, r.width(), all.end)
-        .filter(|_| !global.image_cache.borrow().fits(drawn))
-        .map_or(all.clone(), |(_, top, _, bottom)| {
-            // The crop has two more pixels on each side, and the filter reads on.
-            let margin = (4.0 / x_y_advances(&transform).1.length()).ceil() as u32 + 4;
-            top.saturating_sub(margin)..bottom.saturating_add(margin).min(all.end)
-        });
+    let small = global.image_cache.borrow().fits(drawn);
+    let rows_in = |transform: Affine, width, height| {
+        visible_image_region_for(width, height, transform, r.width(), all.end).map(
+            |(_, top, _, bottom)| {
+                // The crop has two more pixels on each side, and the filter reads on.
+                let margin = (4.0 / x_y_advances(&transform).1.length()).ceil() as u32 + 4;
+                top.saturating_sub(margin)..bottom.saturating_add(margin).min(all.end)
+            },
+        )
+    };
+    let mut rows = rows_in(transform, width, height)
+        .filter(|_| !small)
+        .unwrap_or(all.clone());
     let cached = key.and_then(|key| global.image_cache.borrow_mut().decoded(key));
-    if let Some(cached) = cached {
-        let old = cached.rows(all.end);
-        if old.start <= rows.start && rows.end <= old.end {
-            return Some(cached);
-        }
+    let old = cached.as_ref().map(|cached| cached.rows(all.end));
+    if old
+        .as_ref()
+        .is_some_and(|old| old.start <= rows.start && rows.end <= old.end)
+    {
+        return cached;
+    }
+    // Something must be decoded. The rows of the tiles to come go along, as every
+    // decode of a part begins with the same work.
+    let coming = key.and_then(|_| global.image_cache.borrow().coming());
+    if let Some(more) = coming.and_then(|area| {
+        let corner = Affine::translate((-f64::from(area.x), -f64::from(area.y)));
+        let side = |len: u32| len.min(u16::MAX.into()) as u16;
+        rows_in(corner * transform, side(area.width), side(area.height))
+    }) {
+        rows = rows.start.min(more.start)..rows.end.max(more.end);
+    }
+    if let Some(old) = old {
         if (old.start..=old.end).contains(&rows.start) {
             rows.start = old.end.saturating_sub(1);
         } else if (old.start..=old.end).contains(&rows.end) {
             rows.end = old.start + 1;
         }
     }
+    drop(cached);
     let mut decoded = decode_raster_for_cache(global, r, target, rows)?;
     let mut cache = global.image_cache.borrow_mut();
     let old = key.and_then(|key| cache.take_decoded(key));

@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use super::resample::PackedBilevel;
 use crate::bands::ImageBudget;
+use crate::view::ViewRect;
 use hayro_interpret::hayro_syntax::object::dict::keys::{COLORSPACE, CS, MASK, SMASK};
 use hayro_interpret::hayro_syntax::object::{Name, Object, Stream};
 use hayro_interpret::hayro_syntax::Filter;
@@ -284,6 +285,8 @@ pub(crate) struct ImageCache {
     /// Whether a picture larger than the whole budget stays for the next tile.
     hold: bool,
     held: Option<(ImageKey, Held)>,
+    /// The tiles to come, from the corner of the one being drawn.
+    coming: Option<ViewRect>,
     /// Transfer functions come from the graphics state at the draw, so a page
     /// that sets any decodes the same stream differently per draw.
     enabled: bool,
@@ -305,6 +308,7 @@ impl ImageCache {
             clock: 0,
             hold: false,
             held: None,
+            coming: None,
             enabled: !page_sets_transfer_functions,
         }
     }
@@ -641,6 +645,14 @@ impl ImageCache {
         if !hold {
             self.held = None;
         }
+    }
+
+    pub(crate) fn expect(&mut self, coming: Option<ViewRect>) {
+        self.coming = coming;
+    }
+
+    pub(crate) fn coming(&self) -> Option<ViewRect> {
+        self.coming
     }
 
     /// Called only after the ordinary cache missed. An unproved allocation

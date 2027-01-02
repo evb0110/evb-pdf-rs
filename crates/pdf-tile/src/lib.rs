@@ -637,6 +637,15 @@ impl SinglePageSlice {
         });
     }
 
+    /// Names the tiles that will follow the next one, from its corner. If the next one
+    /// has to decode rows of a picture, it decodes those of all of them, but draws only
+    /// itself. Its pixels are the same.
+    pub fn expect_tiles(&self, coming: Option<ViewRect>) {
+        self.pdf.with_dependent(|_, cache| {
+            cache.image_cache.borrow_mut().expect(coming);
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn pdf_data_ptr(&self) -> *const u8 {
         self.pdf.borrow_owner().data().as_ref().as_ptr()
