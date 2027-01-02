@@ -673,17 +673,6 @@ impl ImageCache {
             })
     }
 
-    /// The decoded rows of the only picture, which has `stated` ones.
-    #[cfg(test)]
-    pub(crate) fn decoded_rows(&self, stated: u32) -> Option<Range<u32>> {
-        let held = self.held.as_ref().and_then(|(_, held)| match held {
-            Held::Raster(raster) => Some(raster),
-            Held::Stencil(_) => None,
-        });
-        let kept = self.decoded.values().map(|entry| &entry.value);
-        kept.chain(held).next().map(|raster| raster.rows(stated))
-    }
-
     #[cfg(test)]
     pub(crate) fn entry_counts(&self) -> (usize, usize) {
         (
@@ -863,6 +852,26 @@ mod tests {
             scale: Affine::IDENTITY,
             additional: Affine::IDENTITY,
         }
+    }
+
+    #[test]
+    fn a_jpx_picture_is_kept_whole_as_large_as_it_is_decoded() {
+        let keeps = |max_bytes: usize, jpx| {
+            let budget = ImageBudget::new(0, || false).with_cache_bytes(max_bytes);
+            let key = ImageKey {
+                stream: 1,
+                jpx,
+                is_stencil: false,
+            };
+            ImageCache::new(false, &budget).keeps_jpx(key, 101, 50)
+        };
+        assert!(keeps(101 * 50 * 3, JpxKey::Levels(0, 0)));
+        assert!(!keeps(101 * 50 * 3 - 1, JpxKey::Levels(0, 0)));
+        assert!(keeps(51 * 25 * 3, JpxKey::Levels(1, 0)));
+        assert!(!keeps(51 * 25 * 3 - 1, JpxKey::Levels(1, 0)));
+        // Not JPEG 2000, or no telling how large it is decoded.
+        assert!(!keeps(usize::MAX, JpxKey::None));
+        assert!(!keeps(usize::MAX, JpxKey::Exact(101, 50)));
     }
 
     #[test]
