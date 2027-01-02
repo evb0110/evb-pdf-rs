@@ -593,13 +593,15 @@ impl Bands {
         }
     }
 
-    /// The interpreter leaves out a picture that it cannot decode or text that
-    /// it has no font for, and only tells it here.
+    /// The interpreter leaves out a picture that it cannot decode, a form past
+    /// the draw limit, or text that it has no font for, and only tells it here.
     pub fn warning_sink(&self) -> WarningSinkFn {
         let picture = self.lost_picture.clone();
         let text = self.lost_text.clone();
         Arc::new(move |warning| match warning {
-            InterpreterWarning::ImageDecodeFailure => picture.store(true, Ordering::Relaxed),
+            InterpreterWarning::ImageDecodeFailure | InterpreterWarning::FormDrawLimitExceeded => {
+                picture.store(true, Ordering::Relaxed)
+            }
             InterpreterWarning::TextNotDrawn => text.store(true, Ordering::Relaxed),
             _ => {}
         })

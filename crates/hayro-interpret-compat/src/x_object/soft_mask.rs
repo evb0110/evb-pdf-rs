@@ -1,6 +1,6 @@
 use super::form::FormXObject;
 use crate::color::{Color, ColorComponents, ColorSpace};
-use crate::context::{Context, InterpreterCache};
+use crate::context::{Context, InterpreterCache, Nesting, SOFT_MASK_DRAW_COST};
 use crate::device::Device;
 use crate::function::{Function, TransferFunction};
 use crate::interpret::state::State;
@@ -41,7 +41,7 @@ struct Repr<'a> {
     settings: InterpreterSettings,
     background: Color,
     xref: &'a XRef,
-    nesting_depth: u32,
+    nesting: Nesting,
 }
 
 impl Hash for Repr<'_> {
@@ -114,7 +114,7 @@ impl<'a> SoftMask<'a> {
             ),
             _ => return None,
         };
-        let nesting_depth = context.nesting_depth().saturating_add(1);
+        let nesting = context.nesting();
         let parent_resources_key = parent_resources.cache_key();
 
         Some(Self(Rc::new(Repr {
@@ -130,7 +130,7 @@ impl<'a> SoftMask<'a> {
             xref: context.xref,
             background,
             parent_resources,
-            nesting_depth,
+            nesting,
         })))
     }
 
@@ -144,11 +144,14 @@ impl<'a> SoftMask<'a> {
             self.0.xref,
             self.0.settings.clone(),
             state,
-            self.0.nesting_depth,
+            self.0.nesting.clone(),
         );
-        self.0
-            .group
-            .draw(&self.0.parent_resources, &mut ctx, device);
+        self.0.group.draw_with_cost(
+            &self.0.parent_resources,
+            &mut ctx,
+            device,
+            SOFT_MASK_DRAW_COST,
+        );
     }
 
     /// Return the underlying mask type.

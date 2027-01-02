@@ -1341,3 +1341,52 @@ fn a_page_takes_only_its_own_pictures_from_a_shared_list() {
     let mask = dictionary! { "SMask" => dictionary! { "S" => "Alpha" } };
     assert_eq!(slice_images(mask), 2);
 }
+
+#[test]
+fn viewer_slice_allows_deeply_nested_form_xobjects() {
+    let mut doc = Document::with_version("1.7");
+    let tree = doc.new_object_id();
+    let mut prev = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "Resources" => dictionary! {},
+        },
+        b"1 0 0 rg 0 0 10 10 re f".to_vec(),
+    ));
+    for _ in 1..30 {
+        prev = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "F" => prev },
+                },
+            },
+            b"/F Do".to_vec(),
+        ));
+    }
+    let content = doc.add_object(Stream::new(dictionary! {}, b"/F Do".to_vec()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => tree,
+        "Resources" => dictionary! { "XObject" => dictionary! { "F" => prev } },
+        "Contents" => content,
+        "MediaBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+    });
+    doc.objects.insert(
+        tree,
+        dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }.into(),
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    doc.trailer.set("Root", catalog);
+    let bytes = save_doc(&mut doc);
+    let mut session =
+        ViewerSourceSession::persistent(bytes.as_slice(), bytes.len() as u64).unwrap();
+    let slice = session
+        .read_viewer_slice_with_prefix(1, br#"{"intent":"display","box":"view"}"#, 0)
+        .unwrap();
+    assert!(!slice.is_empty());
+}
