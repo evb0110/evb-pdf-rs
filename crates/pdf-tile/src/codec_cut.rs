@@ -401,7 +401,7 @@ fn jpeg_is_cut(data: &[u8], width: u32, height: u32, budget: &ImageBudget) -> bo
     // A few rows at a time: a large picture does not fit in memory as a whole.
     let mut rows = decoder.scanline_output();
     let height = u16_at(&data, frame + 5).unwrap_or(0);
-    jpeg::skip_to(&mut rows, height, budget).is_err_and(|error| {
+    jpeg::skip_to(&mut rows, height, budget, None).is_err_and(|error| {
         error.code != NativeErrorCode::Timeout
             && (!has_end
                 || [

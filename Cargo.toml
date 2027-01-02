@@ -12,8 +12,8 @@ exclude = [
 ]
 resolver = "2"
 
-# zune-jpeg 0.5.15 loses chroma on valid sequential multi-scan JPEGs in Hayro.
-# Patch to 0.5.16-rc4 until a stable 0.5.16+ release ships on crates.io.
+# zune-jpeg 0.5.17 includes the sequential multi-scan repairs; keep a local
+# compat copy with baseline scanline checkpoints (`checkpoint` / `seek_to_checkpoint`).
 # hayro-interpret 0.10.0 keeps `StencilImage::paint` private and always
 # materializes invisible (`3 Tr`) glyphs before the device discards them;
 # expose `paint()`/`interpolate()` and a `Device::needs_invisible_text` opt-out

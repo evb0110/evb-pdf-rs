@@ -2,8 +2,8 @@
 //! Hermite has radius one. During reduction, a source row can contribute to
 //! at most two destination rows. Keep their sums at the original horizontal
 //! resolution, then apply the ordinary horizontal filter at the full phase.
-use evb_pdf_wasm_support::NativeError;
-use hayro_interpret::{hayro_syntax::object::Stream, RasterImage};
+use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
+use hayro_interpret::{hayro_syntax::object::Stream, CacheKey, RasterImage};
 use zune_jpeg::{JpegScale, ScanlineReadStatus};
 
 use super::{Axis, HermiteWeights, PRECISION, ROUNDING_CONST};
@@ -49,17 +49,56 @@ pub(in crate::render) fn render(
             }
         }
 
+        let cache_key = stream
+            .dict()
+            .obj_id()
+            .map(|_| (image.cache_key(), layout.samples == Samples::Rgb));
         let mut scanlines = decoder.scanline_output();
-        return resample(global, image, layout, size, region, |y, row, _| {
-            jpeg::skip_to(&mut scanlines, y, &bands.budget)?;
+        let mut sought = false;
+        let mut notes = Vec::new();
+        let mut next_note = jpeg::CHECKPOINT_STRIDE;
+        let res = resample(global, image, layout, size, region, |y, row, _| {
+            if !sought {
+                sought = true;
+                if let Some(cp) =
+                    cache_key.and_then(|k| global.image_cache.borrow_mut().jpeg_checkpoint(k, y))
+                {
+                    scanlines
+                        .seek_to_checkpoint(&cp)
+                        .map_err(|err| jpeg::map_error(err, &bands.budget.stop))?;
+                    next_note = cp.usable_from() + jpeg::CHECKPOINT_STRIDE;
+                }
+            }
+            jpeg::skip_to(
+                &mut scanlines,
+                y,
+                &bands.budget,
+                Some((&mut notes, &mut next_note)),
+            )?;
             match scanlines
                 .read_scanlines(row, row.len())
                 .map_err(|err| jpeg::map_error(err, &bands.budget.stop))?
             {
-                ScanlineReadStatus::RowsProcessed { rows: 1 } => Ok(()),
+                ScanlineReadStatus::RowsProcessed { rows: 1 } => {
+                    jpeg::note_checkpoint(&scanlines, &mut notes, &mut next_note);
+                    Ok(())
+                }
                 _ => Err(jpeg::decode_error("Missing JPEG row")),
             }
         });
+        if res.is_ok()
+            || res
+                .as_ref()
+                .is_err_and(|err| err.code == NativeErrorCode::Timeout)
+        {
+            if let Some(key) = cache_key {
+                global
+                    .image_cache
+                    .borrow_mut()
+                    .record_jpeg_checkpoints(key, &notes);
+            }
+        }
+        return res;
     }
 
     let mut input = bands.plane(stream);

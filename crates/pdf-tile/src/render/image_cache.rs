@@ -21,6 +21,7 @@ use kurbo::Affine;
 use rustc_hash::FxHashMap;
 use vello_cpu::peniko::ImageQuality;
 use vello_cpu::Pixmap;
+use zune_jpeg::ScanlineCheckpoint;
 
 /// Default byte budget for everything one page slice retains here.
 const DEFAULT_IMAGE_CACHE_BYTES: usize = 24 * 1024 * 1024;
@@ -275,6 +276,7 @@ pub(crate) struct ImageCache {
     decoded: FxHashMap<ImageKey, Entry<DecodedRaster>>,
     decoded_stencils: FxHashMap<ImageKey, Entry<DecodedStencil>>,
     drawn: FxHashMap<DrawnKey, Entry<DrawnImage>>,
+    jpeg_checkpoints: FxHashMap<(u128, bool), Entry<Vec<ScanlineCheckpoint>>>,
     /// Cached JPX codestream SIZ dimensions `(img_w, img_h)` per stream key so
     /// nearby zoom levels sharing the same `skipped_resolution_levels` hit cache.
     jpx_dims: FxHashMap<u128, Option<(u32, u32)>>,
@@ -299,6 +301,7 @@ impl ImageCache {
             decoded: FxHashMap::default(),
             decoded_stencils: FxHashMap::default(),
             drawn: FxHashMap::default(),
+            jpeg_checkpoints: FxHashMap::default(),
             jpx_dims: FxHashMap::default(),
             bytes: 0,
             max_bytes: cache_bytes.unwrap_or(DEFAULT_IMAGE_CACHE_BYTES),
@@ -585,50 +588,41 @@ impl ImageCache {
     /// Evict least recently used entries until `bytes` more fit. An entry
     /// larger than the whole budget is used once without being retained.
     fn make_room(&mut self, bytes: usize) -> bool {
+        fn oldest<K: Copy, V>(map: &FxHashMap<K, Entry<V>>) -> Option<(K, u64)> {
+            map.iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(&k, e)| (k, e.last_used))
+        }
         if bytes > self.max_bytes {
             return false;
         }
         while self.bytes + bytes > self.max_bytes {
-            let oldest_decoded = self
-                .decoded
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, entry)| (*key, entry.last_used));
-            let oldest_stencil = self
-                .decoded_stencils
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, entry)| (*key, entry.last_used));
-            let oldest_drawn = self
-                .drawn
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, entry)| (*key, entry.last_used));
-
-            let mut best_used = u64::MAX;
-            let mut which = 0u8;
-            if let Some((_, u)) = oldest_decoded {
-                if u <= best_used {
-                    best_used = u;
-                    which = 1;
-                }
-            }
-            if let Some((_, u)) = oldest_stencil {
-                if u <= best_used {
-                    best_used = u;
-                    which = 2;
-                }
-            }
-            if let Some((_, u)) = oldest_drawn {
-                if u < best_used {
-                    which = 3;
-                }
-            }
-            let freed = match which {
-                1 => oldest_decoded.and_then(|(k, _)| self.decoded.remove(&k).map(|e| e.bytes)),
-                2 => oldest_stencil
-                    .and_then(|(k, _)| self.decoded_stencils.remove(&k).map(|e| e.bytes)),
-                3 => oldest_drawn.and_then(|(k, _)| self.drawn.remove(&k).map(|e| e.bytes)),
+            let dec = oldest(&self.decoded);
+            let stn = oldest(&self.decoded_stencils);
+            let drw = oldest(&self.drawn);
+            let cps = oldest(&self.jpeg_checkpoints);
+            let victim = [
+                dec.map(|(_, u)| (0u8, u)),
+                stn.map(|(_, u)| (1, u)),
+                drw.map(|(_, u)| (2, u)),
+                cps.map(|(_, u)| (3, u)),
+            ]
+            .into_iter()
+            .flatten()
+            .min_by_key(|&(_, u)| u);
+            let freed = match victim.map(|(i, _)| i) {
+                Some(0) => dec
+                    .and_then(|(k, _)| self.decoded.remove(&k))
+                    .map(|e| e.bytes),
+                Some(1) => stn
+                    .and_then(|(k, _)| self.decoded_stencils.remove(&k))
+                    .map(|e| e.bytes),
+                Some(2) => drw
+                    .and_then(|(k, _)| self.drawn.remove(&k))
+                    .map(|e| e.bytes),
+                Some(3) => cps
+                    .and_then(|(k, _)| self.jpeg_checkpoints.remove(&k))
+                    .map(|e| e.bytes),
                 _ => None,
             };
             let Some(freed) = freed else {
@@ -637,6 +631,52 @@ impl ImageCache {
             self.bytes -= freed;
         }
         true
+    }
+
+    pub(crate) fn jpeg_checkpoint(
+        &mut self,
+        key: (u128, bool),
+        row: usize,
+    ) -> Option<ScanlineCheckpoint> {
+        self.clock += 1;
+        let entry = self.jpeg_checkpoints.get_mut(&key)?;
+        entry.last_used = self.clock;
+        let idx = entry.value.partition_point(|cp| cp.usable_from() <= row);
+        idx.checked_sub(1).map(|i| entry.value[i])
+    }
+
+    pub(crate) fn record_jpeg_checkpoints(
+        &mut self,
+        key: (u128, bool),
+        added: &[ScanlineCheckpoint],
+    ) {
+        if added.is_empty() {
+            return;
+        }
+        let mut items = match self.jpeg_checkpoints.remove(&key) {
+            Some(prev) => {
+                self.bytes -= prev.bytes;
+                Rc::try_unwrap(prev.value).unwrap_or_else(|rc| (*rc).clone())
+            }
+            None => Vec::new(),
+        };
+        items.extend_from_slice(added);
+        items.sort_unstable_by_key(ScanlineCheckpoint::usable_from);
+        items.dedup_by_key(|cp| cp.usable_from());
+        items.shrink_to_fit();
+        let bytes = items.capacity() * std::mem::size_of::<ScanlineCheckpoint>();
+        if self.make_room(bytes) {
+            self.clock += 1;
+            self.jpeg_checkpoints.insert(
+                key,
+                Entry {
+                    value: Rc::new(items),
+                    bytes,
+                    last_used: self.clock,
+                },
+            );
+            self.bytes += bytes;
+        }
     }
 
     /// Keeps the last oversized picture decoded until `hold` is false.
@@ -661,6 +701,7 @@ impl ImageCache {
         self.decoded.clear();
         self.decoded_stencils.clear();
         self.drawn.clear();
+        self.jpeg_checkpoints.clear();
         self.bytes = 0;
         self.max_bytes = max_bytes;
     }

@@ -5,7 +5,7 @@ use hayro_interpret::hayro_syntax::object::Stream;
 use hayro_interpret::Stop;
 use zune_jpeg::errors::DecodeErrors;
 use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
-use zune_jpeg::{JpegDecoder, ScanlineDecodeSession, ScanlineReadStatus};
+use zune_jpeg::{JpegDecoder, ScanlineCheckpoint, ScanlineDecodeSession, ScanlineReadStatus};
 
 use super::{cancelled, ImageBudget, Layout, Samples};
 use crate::validate::too_large;
@@ -97,6 +97,26 @@ pub(crate) fn stop_with(decoder: &mut JpegDecoder<ZCursor<&[u8]>>, stop: &Stop) 
     }
 }
 
+pub(crate) const CHECKPOINT_STRIDE: usize = 64;
+
+pub(crate) fn note_checkpoint(
+    rows: &ScanlineDecodeSession<'_, ZCursor<&[u8]>>,
+    notes: &mut Vec<ScanlineCheckpoint>,
+    next_note: &mut usize,
+) {
+    if rows.output_scanline() >= *next_note {
+        if let Some(cp) = rows.checkpoint() {
+            if notes
+                .last()
+                .is_none_or(|last| last.usable_from() < cp.usable_from())
+            {
+                notes.push(cp);
+            }
+            *next_note = rows.output_scanline() + CHECKPOINT_STRIDE;
+        }
+    }
+}
+
 /// Decodes the rows before `end` without keeping them.
 // One copy: the web modules are close to their size limit.
 #[inline(never)]
@@ -104,6 +124,7 @@ pub(crate) fn skip_to(
     rows: &mut ScanlineDecodeSession<'_, ZCursor<&[u8]>>,
     end: usize,
     budget: &ImageBudget,
+    mut notes: Option<(&mut Vec<ScanlineCheckpoint>, &mut usize)>,
 ) -> Result<(), NativeError> {
     rows.start().map_err(|err| map_error(err, &budget.stop))?;
     while rows.output_scanline() < end {
@@ -115,6 +136,9 @@ pub(crate) fn skip_to(
             ScanlineReadStatus::RowsProcessed { rows: 1.. }
         ) {
             return Err(decode_error("Missing JPEG rows"));
+        }
+        if let Some((list, next)) = notes.as_mut() {
+            note_checkpoint(rows, list, next);
         }
     }
     Ok(())
