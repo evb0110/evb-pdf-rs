@@ -407,6 +407,16 @@ impl ImageCache {
         bytes <= self.max_bytes.min(MAX_WHOLE_PIXMAP_BYTES)
     }
 
+    /// Whether a JPEG 2000 picture stays here whole, as large as it is decoded.
+    pub(crate) fn keeps_jpx(&self, key: ImageKey, width: u32, height: u32) -> bool {
+        let JpxKey::Levels(level, _) = key.jpx else {
+            return false;
+        };
+        let side = |full: u32| u64::from(full).div_ceil(1 << level);
+        let bytes = side(width).saturating_mul(side(height)).saturating_mul(3);
+        bytes <= self.max_bytes as u64
+    }
+
     /// Whether page-level transfer functions allow caching and direct bilevel decoding.
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled
@@ -842,6 +852,26 @@ mod tests {
             scale: Affine::IDENTITY,
             additional: Affine::IDENTITY,
         }
+    }
+
+    #[test]
+    fn a_jpx_picture_is_kept_whole_as_large_as_it_is_decoded() {
+        let keeps = |max_bytes: usize, jpx| {
+            let budget = ImageBudget::new(0, || false).with_cache_bytes(max_bytes);
+            let key = ImageKey {
+                stream: 1,
+                jpx,
+                is_stencil: false,
+            };
+            ImageCache::new(false, &budget).keeps_jpx(key, 101, 50)
+        };
+        assert!(keeps(101 * 50 * 3, JpxKey::Levels(0, 0)));
+        assert!(!keeps(101 * 50 * 3 - 1, JpxKey::Levels(0, 0)));
+        assert!(keeps(51 * 25 * 3, JpxKey::Levels(1, 0)));
+        assert!(!keeps(51 * 25 * 3 - 1, JpxKey::Levels(1, 0)));
+        // Not JPEG 2000, or no telling how large it is decoded.
+        assert!(!keeps(usize::MAX, JpxKey::None));
+        assert!(!keeps(usize::MAX, JpxKey::Exact(101, 50)));
     }
 
     #[test]
