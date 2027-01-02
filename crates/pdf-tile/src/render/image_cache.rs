@@ -407,6 +407,16 @@ impl ImageCache {
         bytes <= self.max_bytes.min(MAX_WHOLE_PIXMAP_BYTES)
     }
 
+    /// Whether a JPEG 2000 picture stays here whole, as large as it is decoded.
+    pub(crate) fn keeps_jpx(&self, key: ImageKey, width: u32, height: u32) -> bool {
+        let JpxKey::Levels(level, _) = key.jpx else {
+            return false;
+        };
+        let side = |full: u32| u64::from(full).div_ceil(1 << level);
+        let bytes = side(width).saturating_mul(side(height)).saturating_mul(3);
+        bytes <= self.max_bytes as u64
+    }
+
     /// Whether page-level transfer functions allow caching and direct bilevel decoding.
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled
@@ -661,6 +671,17 @@ impl ImageCache {
                 Held::Raster(raster) => raster.byte_len(),
                 Held::Stencil(stencil) => stencil.byte_len(),
             })
+    }
+
+    /// The decoded rows of the only picture, which has `stated` ones.
+    #[cfg(test)]
+    pub(crate) fn decoded_rows(&self, stated: u32) -> Option<Range<u32>> {
+        let held = self.held.as_ref().and_then(|(_, held)| match held {
+            Held::Raster(raster) => Some(raster),
+            Held::Stencil(_) => None,
+        });
+        let kept = self.decoded.values().map(|entry| &entry.value);
+        kept.chain(held).next().map(|raster| raster.rows(stated))
     }
 
     #[cfg(test)]
