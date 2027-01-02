@@ -9,23 +9,13 @@ use vello_cpu::color::AlphaColor;
 const MIN_HINTING_PPEM: f64 = 4.0;
 const MAX_HINTING_PPEM: f64 = 128.0;
 
-/// Snaps a hinted horizontal baseline to an integer pixel row identically for
-/// every integer strip origin.
-///
-/// Quantizing to `2^-30` px removes 1-ULP `f64` drift from subtracting a strip
-/// offset before rounding half toward `+infinity`, so
-/// `snap(f - y) == snap(f) - y` holds for every integer `y`, including when a
-/// baseline crosses zero at a strip boundary.
+/// Snaps a hinted horizontal baseline identically across integer strip origins,
+/// quantizing to `2^-30` px before rounding half toward `+infinity`.
 #[inline]
 fn snap_baseline(transform: Affine) -> Affine {
     const SCALE: f64 = (1u64 << 30) as f64;
-    const LIMIT: f64 = (1u64 << 22) as f64;
     let [a, b, c, d, e, f] = transform.as_coeffs();
-    let snapped = if f.abs() < LIMIT {
-        ((f * SCALE).round_ties_even() / SCALE + 0.5).floor()
-    } else {
-        (f + 0.5).floor()
-    };
+    let snapped = ((f * SCALE).round_ties_even() / SCALE + 0.5).floor();
     Affine::new([a, b, c, d, e, snapped])
 }
 
