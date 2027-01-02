@@ -24,9 +24,8 @@ use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use vello_cpu::color::palette::css::TRANSPARENT;
 use vello_cpu::peniko::{Compose, Fill, Mix};
-use vello_cpu::{peniko, Mask, Pixmap, RenderContext, Resources, TargetInit};
+use vello_cpu::{peniko, Mask, Pixmap, RenderContext, Resources};
 
 pub(crate) mod ccitt_fast;
 mod clip;
@@ -197,10 +196,11 @@ impl<'r> Renderer<'r> {
 
     /// EVB: paints this whole scene, which belongs to another one.
     fn paint_child(&mut self, pixmap: &mut Pixmap) {
-        crate::paint_bands(
+        crate::paint(
             self.ctx,
-            pixmap,
-            TargetInit::Clear(TRANSPARENT),
+            pixmap.data_as_u8_slice_mut(),
+            false,
+            crate::TileBackground::Transparent,
             &mut Resources::default(),
             self.global.load.bands(),
             &self.global.bands.budget.stop,

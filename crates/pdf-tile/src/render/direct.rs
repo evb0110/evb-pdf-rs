@@ -51,16 +51,16 @@ use super::{convert_blend_mode, GlobalState, RenderCache, RenderSettings, Render
 use crate::TileBackground;
 
 pub(crate) enum TileRenderOutput {
-    /// Tile pixels produced directly without touching `vello_cpu`.
-    Direct(Vec<u8>),
+    /// Tile pixels drawn directly without touching `vello_cpu`.
+    Direct,
     /// Scene recorded into the acquired `vello_cpu::RenderContext`.
     Vello {
         /// False if the tile holds more than one scene may.
         complete: bool,
         /// In how many bands to paint it.
         bands: u16,
-        /// What earlier scenes of this tile already painted.
-        painted: Option<Pixmap>,
+        /// Whether earlier scenes of this tile were already painted.
+        painted: bool,
     },
 }
 
@@ -426,8 +426,10 @@ struct TileDevice<'a> {
     /// User clip paths/rects pushed while in `DirectState::Vello`, each keeping
     /// the accumulated proved whole-pixel clip at its stack depth.
     clips: Vec<ClipLevel>,
-    /// The tile so far, if it took more than one scene.
-    painted: Option<Pixmap>,
+    /// The tile's pixels.
+    target: &'a mut [u8],
+    /// Whether they hold earlier scenes of this tile.
+    painted: bool,
     /// Set if the page blends with its backdrop. See [`RenderCache::blends`].
     blends: &'a Cell<bool>,
     /// Stack of transparency groups pushed while in `DirectState::Vello`:
@@ -444,6 +446,7 @@ impl<'a> TileDevice<'a> {
     fn new(
         global: &'a GlobalState,
         ctx_slot: &'a mut Option<RenderContext>,
+        target: &'a mut [u8],
         width: u16,
         height: u16,
         background: TileBackground,
@@ -473,14 +476,14 @@ impl<'a> TileDevice<'a> {
             (None, None, true)
         };
 
-        let target = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+        let area = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
         let base_integral_clip = match crop_box_clip {
-            None => Some(target),
+            None => Some(area),
             Some((clip_transform, rect)) => {
                 let [ca, cb, cc, cd, _, _] = clip_transform.as_coeffs();
                 let mapped = clip_transform.transform_rect_bbox(rect);
                 if ((cb == 0.0 && cc == 0.0) || (ca == 0.0 && cd == 0.0)) && integral_rect(mapped) {
-                    Some(target.intersect(mapped))
+                    Some(area.intersect(mapped))
                 } else {
                     None
                 }
@@ -499,7 +502,8 @@ impl<'a> TileDevice<'a> {
             direct_crop_rect,
             direct_allowed,
             clips: Vec::new(),
-            painted: None,
+            target,
+            painted: false,
             blends,
             vello_groups: Vec::new(),
             decode_failed: false,
@@ -525,7 +529,7 @@ impl<'a> TileDevice<'a> {
         }
         let prev = std::mem::replace(&mut self.state, DirectState::Vello);
         self.clips.clear();
-        self.painted = None;
+        self.painted = false;
         self.global.load.painted();
         self.vello_groups.clear();
         let ctx = crate::acquire_context(self.ctx_slot, self.width, self.height);
@@ -755,7 +759,7 @@ impl<'a> TileDevice<'a> {
     fn note_blend(&self, blend_mode: BlendMode) {
         if blend_mode != BlendMode::Normal && self.vello_groups.is_empty() {
             self.blends.set(true);
-            if self.painted.is_some() {
+            if self.painted {
                 self.global.load.give_up();
             }
         }
@@ -788,12 +792,14 @@ impl<'a> TileDevice<'a> {
         let ctx = self.ctx_slot.as_mut().expect("vello context initialized");
         crate::paint(
             ctx,
-            &mut self.painted,
+            self.target,
+            self.painted,
             self.background,
             &mut Resources::default(),
             self.global.load.bands(),
             &self.global.bands.budget.stop,
         );
+        self.painted = true;
         let state = ctx.save_current_state();
         ctx.reset();
         ctx.set_aliasing_threshold(self.global.aliasing_threshold);
@@ -1740,39 +1746,38 @@ impl<'a> TileDevice<'a> {
 
     fn finish(self) -> TileRenderOutput {
         if self.global.bands.budget.stop.happened() || self.global.bands.budget.stop.wanted() {
-            return TileRenderOutput::Direct(Vec::new());
+            return TileRenderOutput::Direct;
         }
         match self.state {
             DirectState::Clean { .. } => {
-                let fill = match self.background {
+                self.target.fill(match self.background {
                     TileBackground::Transparent => 0u8,
                     TileBackground::OpaqueWhite => 255u8,
-                };
-                TileRenderOutput::Direct(vec![
-                    fill;
-                    usize::from(self.width) * usize::from(self.height) * 4
-                ])
+                });
+                TileRenderOutput::Direct
             }
             DirectState::Captured { image, .. } => {
-                let bytes = if image.rot90 {
+                if image.rot90 {
                     blit_direct_nn_rot90(
                         &image,
+                        self.target,
                         self.width,
                         self.height,
                         self.background,
                         self.direct_crop_rect,
-                    )
+                    );
                 } else {
                     blit_direct_nn(
                         self.global.level,
                         &image,
+                        self.target,
                         self.width,
                         self.height,
                         self.background,
                         self.direct_crop_rect,
-                    )
-                };
-                TileRenderOutput::Direct(bytes)
+                    );
+                }
+                TileRenderOutput::Direct
             }
             DirectState::Vello => {
                 if self.crop_box_clip.is_some() {
@@ -2239,6 +2244,7 @@ pub(crate) fn render_tile_into<'a>(
     interpreter_settings: &InterpreterSettings,
     render_settings: &RenderSettings,
     ctx_slot: &mut Option<RenderContext>,
+    target: &mut [u8],
     width: u16,
     height: u16,
     background: TileBackground,
@@ -2259,14 +2265,14 @@ pub(crate) fn render_tile_into<'a>(
         return TileRenderOutput::Vello {
             complete,
             bands,
-            painted: None,
+            painted: false,
         };
     }
 
-    let target = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+    let area = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
     let mut state = Context::new(
         transform,
-        target,
+        area,
         &cache.interpreter_cache,
         page.xref(),
         interpreter_settings.clone(),
@@ -2279,7 +2285,7 @@ pub(crate) fn render_tile_into<'a>(
     let mapped_crop_box = transform
         .transform_rect_bbox(crop_box)
         .inflate(1.0 / 256.0, 1.0 / 256.0);
-    let clip_crop_box = !axis_aligned || !mapped_crop_box.contains_rect(target);
+    let clip_crop_box = !axis_aligned || !mapped_crop_box.contains_rect(area);
 
     let cover = if interpreter_settings
         .render_content
@@ -2306,6 +2312,7 @@ pub(crate) fn render_tile_into<'a>(
             let mut device = TileDevice::new(
                 &global,
                 ctx_slot,
+                target,
                 width,
                 height,
                 background,
@@ -2334,7 +2341,7 @@ pub(crate) fn render_tile_into<'a>(
             }
             state = Context::new(
                 transform,
-                target,
+                area,
                 &cache.interpreter_cache,
                 page.xref(),
                 interpreter_settings.clone(),
@@ -2345,6 +2352,7 @@ pub(crate) fn render_tile_into<'a>(
     let mut device = TileDevice::new(
         &global,
         ctx_slot,
+        target,
         width,
         height,
         background,
@@ -2514,11 +2522,12 @@ fn build_stencil_white_lut(color: [u8; 3]) -> [[u8; 4]; 256] {
 fn blit_direct_nn(
     level: Level,
     captured: &CapturedImage,
+    out: &mut [u8],
     width: u16,
     height: u16,
     background: TileBackground,
     crop_rect: Option<Rect>,
-) -> Vec<u8> {
+) {
     let w = usize::from(width);
     let h = usize::from(height);
     let (src_w, src_h) = captured.source.dimensions();
@@ -2603,7 +2612,8 @@ fn blit_direct_nn(
         && sy_table.iter().enumerate().all(|(i, &v)| v == i as u32)
     {
         if let DirectSource::Pixmap(ref pixmap) = captured.source {
-            return pixmap.data_as_u8_slice().to_vec();
+            out.copy_from_slice(pixmap.data_as_u8_slice());
+            return;
         }
     }
 
@@ -2645,11 +2655,10 @@ fn blit_direct_nn(
     };
 
     let row_bytes = w * 4;
-    let mut out = match background {
+    if background == TileBackground::Transparent {
         // Rows outside the picture are left as they are.
-        TileBackground::Transparent => vec![0u8; row_bytes * h],
-        TileBackground::OpaqueWhite => crate::buffers::take(row_bytes * h),
-    };
+        out.fill(0);
+    }
     let mut prev_interior_sy: Option<u32> = None;
 
     for (y, &sy) in sy_table.iter().enumerate() {
@@ -2760,8 +2769,6 @@ fn blit_direct_nn(
             };
         }
     }
-
-    out
 }
 
 /// Build the column-to-source-Y sample table for 90°/270° rotated scans,
@@ -2829,11 +2836,12 @@ fn build_rot90_sy_table(
 /// (`a == 0 && d == 0`), tiled in 16x16 blocks for L1 cache locality.
 fn blit_direct_nn_rot90(
     captured: &CapturedImage,
+    out: &mut [u8],
     width: u16,
     height: u16,
     background: TileBackground,
     crop_rect: Option<Rect>,
-) -> Vec<u8> {
+) {
     let w = usize::from(width);
     let h = usize::from(height);
     let (src_w, src_h) = captured.source.dimensions();
@@ -2911,11 +2919,10 @@ fn blit_direct_nn_rot90(
     };
 
     let row_bytes = w * 4;
-    let mut out = match background {
+    if background == TileBackground::Transparent {
         // Rows outside the picture are left as they are.
-        TileBackground::Transparent => vec![0u8; row_bytes * h],
-        TileBackground::OpaqueWhite => crate::buffers::take(row_bytes * h),
-    };
+        out.fill(0);
+    }
     let sw = src_w as usize;
 
     // 16x16 blocked transpose keeps transposed source reads warm in L1.
@@ -2990,8 +2997,6 @@ fn blit_direct_nn_rot90(
         }
         by = by_end;
     }
-
-    out
 }
 
 #[inline]
