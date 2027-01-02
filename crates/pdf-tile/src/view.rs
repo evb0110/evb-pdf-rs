@@ -238,6 +238,7 @@ impl SinglePageSlice {
             .min(MAX_TILE_PIXELS / width)
             .max(1);
         let count = height.div_ceil(rows) as usize;
+        self.before_drawing();
         let row_bytes = width as usize * 4;
         let mut pixels = crate::buffers::take(row_bytes * height as usize);
         let strips = Mutex::new(pixels.chunks_mut(row_bytes * rows as usize).enumerate());
@@ -323,6 +324,7 @@ impl SinglePageSlice {
         }
         // Only this page knows that it lost instructions.
         let partial = self.pdf.with_dependent(|_, cache| cache.bands.page_partial);
+        self.after_drawing();
         Ok(Some(Rendered::new(pixels, partial | cut.into_inner())))
     }
 
@@ -349,6 +351,7 @@ impl SinglePageSlice {
             cached_linear_transforms: Vec::with_capacity(MAX_CACHED_LINEAR_TRANSFORMS),
             scratch: RenderScratch::default(),
             reuse_context: true,
+            drawn: false,
             _large_page_turn: None,
         }
     }

@@ -249,6 +249,8 @@ pub struct SinglePageSlice {
     cached_linear_transforms: Vec<[f64; 4]>,
     scratch: RenderScratch,
     reuse_context: bool,
+    /// Whether a tile was drawn, so that the page's pictures are decoded.
+    drawn: bool,
     _large_page_turn: Option<MutexGuard<'static, ()>>,
 }
 
@@ -327,6 +329,7 @@ impl SinglePageSlice {
         let resources = resources?;
 
         Ok(Self {
+            drawn: false,
             // Avoid pinning cropped pixmaps or large decoded sources across tiles.
             reuse_context: resources.bands.is_empty()
                 && resources.max_image_pixels <= 4 * u64::from(MAX_TILE_PIXELS),
@@ -377,9 +380,22 @@ impl SinglePageSlice {
         options: impl Into<TileOptions>,
         pdf_to_target: [f64; 6],
     ) -> Result<Rendered, NativeError> {
+        self.before_drawing();
         let mut pixels = tile_buffer(width, height)?;
         let partial = self.draw_tile(&mut pixels, width, height, options.into(), pdf_to_target)?;
+        self.after_drawing();
         Ok(Rendered::new(pixels, partial))
+    }
+
+    fn before_drawing(&self) {
+        if !self.drawn {
+            buffers::release();
+        }
+    }
+
+    fn after_drawing(&mut self) {
+        self.drawn = true;
+        buffers::accept();
     }
 
     /// Draws [`Self::render_tile`] into `target` and tells whether it is partial.

@@ -2864,6 +2864,11 @@ fn a_request_can_stop_anywhere_and_leaves_nothing_behind() {
     }
 }
 
+fn hold_other_pixels(len: usize) {
+    super::buffers::accept();
+    super::buffers::give(vec![0x5A; len]);
+}
+
 /// The view is drawn in strips by several threads, into a buffer that held
 /// another page. Stopped anywhere, it never shows a strip that is not done.
 #[test]
@@ -2882,7 +2887,10 @@ fn a_view_that_is_stopped_never_shows_what_was_in_the_buffer() {
                 .is_err()
         });
         let mut page = SinglePageSlice::open_with_image_budget(pdf.clone(), budget).unwrap();
-        super::buffers::give(vec![0x5A; (width * height * 4) as usize]);
+        // A page takes no used buffer for its first tile.
+        let small = [0.5, 0., 0., -0.5, 0., 100.];
+        let _ = page.render_tile(100, 100, TileBackground::OpaqueWhite, small);
+        hold_other_pixels((width * height * 4) as usize);
         left.store(points, Ordering::Relaxed);
         let view = super::ViewRect {
             x: 0,
@@ -2933,11 +2941,11 @@ fn a_used_buffer_leaves_nothing_in_the_next_tile() {
         for bg in [TileBackground::OpaqueWhite, TileBackground::Transparent] {
             let mut page = SinglePageSlice::open(pdf.clone()).unwrap();
             for zoom in [1., 1.28, 2.3] {
-                super::buffers::give(vec![0x5A; 1 << 20]);
+                hold_other_pixels(1 << 20);
                 assert_tiles_match_stock(&mut page, pdf, (200., 200.), zoom, (1, 2), bg);
             }
             if index == 0 {
-                super::buffers::give(vec![0x5A; 1 << 20]);
+                hold_other_pixels(1 << 20);
                 let (blank, _) = (page.render_tile(99, 99, bg, [1., 0., 0., -1., 0., 99.]))
                     .unwrap()
                     .shown();
