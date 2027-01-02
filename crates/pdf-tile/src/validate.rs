@@ -1311,11 +1311,11 @@ fn scan_xobject_stream(
                 validate_stream_decompression(stream, budget.content_limit, false, budget)?;
             budget.charge_content(decoded_len)?;
             if let Some(res) = dict.get::<Dict<'_>>(b"Resources") {
-                validate_resources_dict(&res, depth + 1, budget)?;
+                validate_resources_dict(&res, depth, budget)?;
             }
             if let Some(group) = dict.get::<Dict<'_>>(b"Group") {
                 if let Some(res) = group.get::<Dict<'_>>(b"Resources") {
-                    validate_resources_dict(&res, depth + 1, budget)?;
+                    validate_resources_dict(&res, depth, budget)?;
                 }
                 if let Some(cs) = group.get::<Object<'_>>(b"CS") {
                     scan_color_space_object(&cs, depth + 1, budget)?;
@@ -1453,7 +1453,7 @@ fn scan_font_dict(
         }
     }
     if let Some(res) = font.get::<Dict<'_>>(b"Resources") {
-        validate_resources_dict(&res, depth + 1, budget)?;
+        validate_resources_dict(&res, depth, budget)?;
     }
 
     Ok(())

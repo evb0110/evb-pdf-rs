@@ -63,7 +63,7 @@ impl<'a> FormXObject<'a> {
             return;
         }
 
-        if !context.begin_nested_interpretation() {
+        if !context.begin_form(&self.dict) {
             return;
         }
 
@@ -72,7 +72,7 @@ impl<'a> FormXObject<'a> {
             if has_oc {
                 context.ocg_state.end_marked_content();
             }
-            context.end_nested_interpretation();
+            context.end_form();
             return;
         }
 
@@ -138,6 +138,6 @@ impl<'a> FormXObject<'a> {
             context.ocg_state.end_marked_content();
         }
 
-        context.end_nested_interpretation();
+        context.end_form();
     }
 }

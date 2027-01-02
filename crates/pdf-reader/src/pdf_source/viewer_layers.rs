@@ -1171,7 +1171,7 @@ fn inspect_container_dict(
                 };
                 if let Some(child_role) = child_role {
                     match value {
-                        Object::Reference(id) => stack.push((*id, child_role, depth + 1)),
+                        Object::Reference(id) => stack.push((*id, child_role, depth)),
                         Object::Dictionary(child_dict) => {
                             path.push(key.clone());
                             inspect_container_dict(
@@ -1180,7 +1180,7 @@ fn inspect_container_dict(
                                 path,
                                 child_dict,
                                 child_role,
-                                depth + 1,
+                                depth,
                                 resolved,
                                 stack,
                                 indirect_ocmds,
@@ -1282,7 +1282,7 @@ fn inspect_container_dict(
                     }
                     b"Resources" => match value {
                         Object::Reference(id) => {
-                            stack.push((*id, ContainerRole::Resources, depth + 1));
+                            stack.push((*id, ContainerRole::Resources, depth));
                         }
                         Object::Dictionary(res_dict) => {
                             path.push(key.clone());
@@ -1292,7 +1292,7 @@ fn inspect_container_dict(
                                 path,
                                 res_dict,
                                 ContainerRole::Resources,
-                                depth + 1,
+                                depth,
                                 resolved,
                                 stack,
                                 indirect_ocmds,

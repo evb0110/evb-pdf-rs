@@ -17,6 +17,7 @@ use crate::{
 use hayro_syntax::content::ops::Transform;
 use hayro_syntax::object::Dict;
 use hayro_syntax::object::Name;
+use hayro_syntax::object::ObjectIdentifier;
 use hayro_syntax::page::Resources;
 use hayro_syntax::xref::XRef;
 use kurbo::Vec2;
@@ -24,6 +25,12 @@ use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
 use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormKey {
+    Indirect(ObjectIdentifier),
+    Direct(usize),
+}
 
 pub(crate) const MAX_NESTED_INTERPRETATION_DEPTH: u32 = 50;
 
@@ -175,6 +182,7 @@ pub struct Context<'a> {
     pub(crate) xref: &'a XRef,
     pub(crate) ocg_state: OcgState,
     nesting_depth: u32,
+    active_forms: Vec<FormKey>,
     outer_resources: Vec<Resources<'a>>,
     pub(crate) shape_paints: Option<(Paint<'a>, Paint<'a>)>,
     pub(crate) glyph_scratch: Vec<PositionedGlyph<'a>>,
@@ -223,6 +231,7 @@ impl<'a> Context<'a> {
             interpreter_cache: cache.clone(),
             ocg_state,
             nesting_depth,
+            active_forms: Vec::new(),
             outer_resources: Vec::new(),
             shape_paints: None,
             glyph_scratch: Vec::new(),
@@ -500,17 +509,25 @@ impl<'a> Context<'a> {
         self.nesting_depth
     }
 
-    pub(crate) fn begin_nested_interpretation(&mut self) -> bool {
+    pub(crate) fn begin_form(&mut self, dict: &Dict<'_>) -> bool {
         if self.nesting_depth >= MAX_NESTED_INTERPRETATION_DEPTH {
             return false;
         }
-
+        let key = dict.obj_id().map_or(
+            FormKey::Direct(dict.data().as_ptr().addr()),
+            FormKey::Indirect,
+        );
+        if self.active_forms.contains(&key) {
+            return false;
+        }
+        self.active_forms.push(key);
         self.nesting_depth += 1;
 
         true
     }
 
-    pub(crate) fn end_nested_interpretation(&mut self) {
+    pub(crate) fn end_form(&mut self) {
+        self.active_forms.pop();
         self.nesting_depth = self.nesting_depth.saturating_sub(1);
     }
 

@@ -1067,14 +1067,14 @@ fn decompression_and_resource_work_caps_reject_bombs_before_decode() {
         assert_eq!(err.code, NativeErrorCode::InvalidRequest);
     }
 
-    // 8. Excessive Form XObject nesting depth (>16) rejected
+    // 8. Excessive Form XObject nesting depth (>MAX_RESOURCE_DEPTH) rejected
     {
         let mut b = MiniPdfBuilder::new();
         let mut prev_id = b.add_obj(stream_obj(
             "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >>",
             b"",
         ));
-        for _ in 0..18 {
+        for _ in 0..evb_pdf_tile::MAX_RESOURCE_DEPTH as usize + 1 {
             let dict = format!(
                 "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /F {prev_id} 0 R >> >>"
             );
@@ -4133,5 +4133,136 @@ fn fitted_text_rows_match_whole_page_across_strip_origins() {
                 "scale={scale} {label}: pixel diff {worst} exceeds 2"
             );
         }
+    }
+}
+
+#[test]
+fn nested_form_xobjects_render_and_cycles_are_refused() {
+    let render = |pdf: Vec<u8>| {
+        let mut slice = SinglePageSlice::open(pdf).unwrap();
+        slice
+            .render_tile(
+                100,
+                100,
+                TileBackground::OpaqueWhite,
+                [1.0, 0.0, 0.0, -1.0, 0.0, 100.0],
+            )
+            .and_then(Rendered::complete)
+            .unwrap()
+    };
+
+    // 1. Nested Form XObjects at 8, 9, 12, and 30 levels all open and draw the leaf shape.
+    for depth in [8usize, 9, 12, 30] {
+        let mut b = MiniPdfBuilder::new();
+        let mut prev = b.add_obj(stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >>",
+            b"1 0 0 rg 10 10 80 80 re f",
+        ));
+        for _ in 1..depth {
+            let dict = format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F {prev} 0 R >> >>"
+            );
+            prev = b.add_obj(stream_obj(&dict, b"/F Do"));
+        }
+        let c_id = b.add_obj(stream_obj("", b"/F Do"));
+        let pages_id = prev + 3;
+        let p_id = b.add_obj(format!(
+            "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 100 100] \
+             /Resources << /XObject << /F {prev} 0 R >> >> /Contents {c_id} 0 R >>"
+        ));
+        let ps_id = b.add_obj(format!("<< /Type /Pages /Kids [{p_id} 0 R] /Count 1 >>"));
+        assert_eq!(ps_id, pages_id);
+        let cat_id = b.add_obj(format!("<< /Type /Catalog /Pages {ps_id} 0 R >>"));
+        let tile = render(b.finish(cat_id));
+        assert_eq!(
+            pixel_at(&tile, 100, 50, 50),
+            [255, 0, 0, 255],
+            "nested form depth={depth} failed to paint leaf"
+        );
+    }
+
+    // 2. Direct self-referential Form (/F Do inside F) draws once (alpha 0.5 stays pink, not opaque red).
+    {
+        let mut b = MiniPdfBuilder::new();
+        let form_id = 1;
+        let actual = b.add_obj(stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                 /Resources << /ExtGState << /G << /ca 0.5 >> >> /XObject << /F {form_id} 0 R >> >>"
+            ),
+            b"/G gs 1 0 0 rg 10 10 80 80 re f /F Do",
+        ));
+        assert_eq!(actual, form_id);
+        let c_id = b.add_obj(stream_obj("", b"/F Do"));
+        let p_id = b.add_obj(format!(
+            "<< /Type /Page /Parent 4 0 R /MediaBox [0 0 100 100] \
+             /Resources << /XObject << /F {form_id} 0 R >> >> /Contents {c_id} 0 R >>"
+        ));
+        let ps_id = b.add_obj(format!("<< /Type /Pages /Kids [{p_id} 0 R] /Count 1 >>"));
+        let cat_id = b.add_obj(format!("<< /Type /Catalog /Pages {ps_id} 0 R >>"));
+        let tile = render(b.finish(cat_id));
+        let px = pixel_at(&tile, 100, 50, 50);
+        assert!(
+            px[0] == 255 && (120..=135).contains(&px[1]) && (120..=135).contains(&px[2]),
+            "self-cycle should draw once at 50% alpha, got {px:?}"
+        );
+    }
+
+    // 3. Branching self-cycle (/F Do /F Do) and inherited-resources branching cycle do not hang.
+    for own_resources in [true, false] {
+        let mut b = MiniPdfBuilder::new();
+        let form_id = 1;
+        let dict = if own_resources {
+            format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                 /Resources << /XObject << /F {form_id} 0 R >> >>"
+            )
+        } else {
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100]".to_string()
+        };
+        let actual = b.add_obj(stream_obj(&dict, b"0 0 1 rg 10 10 80 80 re f /F Do /F Do"));
+        assert_eq!(actual, form_id);
+        let c_id = b.add_obj(stream_obj("", b"/F Do"));
+        let p_id = b.add_obj(format!(
+            "<< /Type /Page /Parent 4 0 R /MediaBox [0 0 100 100] \
+             /Resources << /XObject << /F {form_id} 0 R >> >> /Contents {c_id} 0 R >>"
+        ));
+        let ps_id = b.add_obj(format!("<< /Type /Pages /Kids [{p_id} 0 R] /Count 1 >>"));
+        let cat_id = b.add_obj(format!("<< /Type /Catalog /Pages {ps_id} 0 R >>"));
+        let tile = render(b.finish(cat_id));
+        assert_eq!(pixel_at(&tile, 100, 50, 50), [0, 0, 255, 255]);
+    }
+
+    // 4. Valid DAG reusing a shared child Form across two siblings renders both branches.
+    {
+        let mut b = MiniPdfBuilder::new();
+        let leaf = b.add_obj(stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 20 20] /Resources << >>",
+            b"0 1 0 rg 0 0 20 20 re f",
+        ));
+        let left = b.add_obj(stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                 /Resources << /XObject << /L {leaf} 0 R >> >>"
+            ),
+            b"q 1 0 0 1 10 40 cm /L Do Q",
+        ));
+        let right = b.add_obj(stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                 /Resources << /XObject << /L {leaf} 0 R >> >>"
+            ),
+            b"q 1 0 0 1 70 40 cm /L Do Q",
+        ));
+        let c_id = b.add_obj(stream_obj("", b"/A Do /B Do"));
+        let p_id = b.add_obj(format!(
+            "<< /Type /Page /Parent 6 0 R /MediaBox [0 0 100 100] \
+             /Resources << /XObject << /A {left} 0 R /B {right} 0 R >> >> /Contents {c_id} 0 R >>"
+        ));
+        let ps_id = b.add_obj(format!("<< /Type /Pages /Kids [{p_id} 0 R] /Count 1 >>"));
+        let cat_id = b.add_obj(format!("<< /Type /Catalog /Pages {ps_id} 0 R >>"));
+        let tile = render(b.finish(cat_id));
+        assert_eq!(pixel_at(&tile, 100, 20, 50), [0, 255, 0, 255]);
+        assert_eq!(pixel_at(&tile, 100, 80, 50), [0, 255, 0, 255]);
     }
 }
