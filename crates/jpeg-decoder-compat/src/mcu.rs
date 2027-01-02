@@ -477,6 +477,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             resume_col = 0;
             let mut has_delayed_rows =
                 all_components_in_first_scan && scan_start_row > 0 && scan_start_row < mcu_height;
+            let scaled_mcu_end = if all_components_in_first_scan {
+                match output {
+                    McuDecodeOutput::Scaled(sink) if sink.output.ranged => {
+                        Some(sink.output.mcu_end.min(scan_mcu_height))
+                    }
+                    _ => None
+                }
+            } else {
+                None
+            };
 
             let mut cancel = self.cancel_debounced(mcu_width);
             for i in scan_start_row..scan_mcu_height {
@@ -597,7 +607,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         progressive: &mut *progressive_mcus,
                         is_last_row: i + 1 >= scan_mcu_height,
                         scaled: match output {
-                            McuDecodeOutput::Scaled(scaled) => Some(&mut **scaled),
+                            McuDecodeOutput::Scaled(sink) => Some(&mut *sink.output),
                             _ => None,
                         },
                     };
@@ -808,7 +818,43 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     }
 
                     match output {
-                        McuDecodeOutput::Scaled(_) => {},
+                        McuDecodeOutput::Scaled(sink) => {
+                            if let Some(notes) = sink.notes.as_deref_mut() {
+                                let next_mcu = i + 1;
+                                if next_mcu < scan_mcu_height
+                                    && next_mcu >= sink.next_note_mcu
+                                    && B::supports_mcu_checkpoint()
+                                    && !self.is_arithmetic
+                                    && !self.expects_dnl
+                                    && self.pending_dnl_height.is_none()
+                                    && stream.overread_by() == 0
+                                    && matches!(terminate, McuContinuation::Ok)
+                                {
+                                    let bs = stream.snapshot_state();
+                                    if Self::is_clean_checkpoint_bitstream(bs) {
+                                        let pos = self.stream_position()?;
+                                        let dc_predictions = core::array::from_fn(|idx| {
+                                            self.components
+                                                .get(idx)
+                                                .map_or((0, 0), |c| (c.dc_pred, c.dc_diff))
+                                        });
+                                        let emitted = self.emitted_scanlines_after_mcu_row(next_mcu);
+                                        if let Some(cp) = self.make_scanline_checkpoint(
+                                            pos,
+                                            next_mcu,
+                                            self.todo,
+                                            0,
+                                            dc_predictions,
+                                            bs,
+                                            emitted
+                                        ) {
+                                            notes.push(cp);
+                                            sink.next_note_mcu = next_mcu + sink.note_stride_mcu;
+                                        }
+                                    }
+                                }
+                            }
+                        },
                         McuDecodeOutput::Pixels(pixels) => {
                             let output_stride =
                                 width * self.options.jpeg_get_out_colorspace().num_components();
@@ -867,6 +913,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                 match terminate {
                     McuContinuation::Ok => {
+                        if scaled_mcu_end == Some(i + 1) && i + 1 < scan_mcu_height {
+                            return Ok(());
+                        }
                         if all_components_in_first_scan && !self.is_interleaved
                             && !self.dnl_image && stream.remaining_mcus_are_neutral()
                         {
@@ -1334,8 +1383,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             DecodeErrors::FormatStatic("Component buffer too small")
                         )?;
                         coefficients.copy_from_slice(source);
-                        if let McuDecodeOutput::Scaled(scaled) = output {
-                            scaled.write_block(position, col, i * blocks_high + row, &coefficients)?;
+                        if let McuDecodeOutput::Scaled(sink) = output {
+                            sink.output.write_block(position, col, i * blocks_high + row, &coefficients)?;
                             continue;
                         }
                         let offset = row * 8 * component.width_stride + col * 8;
@@ -1705,6 +1754,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             return self.check_stream_marker_after_mcu_width(stream, is_last_row, mcu_row);
         }
 
+        let skip_scaled_idct = context
+            .scaled
+            .as_ref()
+            .is_some_and(|scaled| !scaled.wants_mcu_row(mcu_row));
         for j in start_col..scan_du_width {
             stream.begin_mcu();
             if !PROGRESSIVE
@@ -1856,7 +1909,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 continue;
                             }
                             if let Some(scaled) = context.scaled.as_deref_mut() {
-                                scaled.write_block(k, block_x, block_y, tmp)?;
+                                if !skip_scaled_idct {
+                                    scaled.write_block(k, block_x, block_y, tmp)?;
+                                }
                                 continue;
                             }
 

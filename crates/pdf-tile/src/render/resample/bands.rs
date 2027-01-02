@@ -2,9 +2,13 @@
 //! Hermite has radius one. During reduction, a source row can contribute to
 //! at most two destination rows. Keep their sums at the original horizontal
 //! resolution, then apply the ordinary horizontal filter at the full phase.
+use std::ops::Range;
+use std::sync::Arc;
+
 use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::{hayro_syntax::object::Stream, CacheKey, RasterImage};
-use zune_jpeg::{JpegScale, ScanlineReadStatus};
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::{JpegDecoder, JpegScale, ScanlineCheckpoint, ScanlineReadStatus};
 
 use super::{Axis, HermiteWeights, PRECISION, ROUNDING_CONST};
 use crate::bands::{jpeg, Layout, Samples};
@@ -23,36 +27,99 @@ pub(in crate::render) fn render(
     if layout.is_jpeg() {
         let data = jpeg::data(stream, layout);
         let mut decoder = jpeg::decoder(&data, layout, &bands.budget.stop)?;
-        for scale in [JpegScale::Eighth, JpegScale::Quarter, JpegScale::Half] {
-            let (width, height) = decoder
-                .scaled_dimensions(scale)
-                .ok_or_else(|| too_large("Invalid scaled JPEG dimensions"))?;
-            // The codec holds up to three padded i16 planes alongside the
-            // packed RGB output. Use rows if that would exceed about 180 MB.
-            if width >= size.0.pixels() as usize
-                && height >= size.1.pixels() as usize
-                && (layout.max_size() != (layout.width, layout.height)
-                    || width.next_multiple_of(16) * height.next_multiple_of(16) <= 20_000_000)
-            {
-                let reduced = layout.resized(width as u32, height as u32);
-                let stride = reduced.row();
-                let mut pixels = vec![0; stride * height];
-                decoder
-                    .decode_scaled_into(scale, &mut pixels)
-                    .map_err(|err| jpeg::map_error(err, &bands.budget.stop))?;
-                bands.budget.check()?;
-                drop(decoder);
-                return resample(global, image, reduced, size, region, |y, row, _| {
-                    row.copy_from_slice(&pixels[y * stride..][..stride]);
-                    Ok(())
-                });
-            }
-        }
-
         let cache_key = stream
             .dict()
             .obj_id()
             .map(|_| (image.cache_key(), layout.samples == Samples::Rgb));
+        let ranged = decoder.can_range_scaled();
+        for scale in [JpegScale::Eighth, JpegScale::Quarter, JpegScale::Half] {
+            let (width, height) = decoder
+                .scaled_dimensions(scale)
+                .ok_or_else(|| too_large("Invalid scaled JPEG dimensions"))?;
+            if width < size.0.pixels() as usize || height < size.1.pixels() as usize {
+                continue;
+            }
+            // Progressive and multi-scan frames decode whole planes; keep the whole-plane cap.
+            if !ranged
+                && layout.max_size() == (layout.width, layout.height)
+                && width.next_multiple_of(16) * height.next_multiple_of(16) > 20_000_000
+            {
+                continue;
+            }
+            let reduced = layout.resized(width as u32, height as u32);
+            let vw = hermite_weights(global, reduced.height, size.1)?;
+            let (top, bottom) = axis_support(vw.as_deref(), region.1 as usize, region.3 as usize);
+            let stride = reduced.row();
+            // Baseline scaled decoding allocates planes only for the requested
+            // range plus up to 2 neighbor MCU rows; chunk tall ranges to keep
+            // peak memory under ~180 MB without switching paths inside one zoom.
+            let max_rows = if ranged {
+                (20_000_000 / width.next_multiple_of(16))
+                    .saturating_sub(32)
+                    .max(1)
+            } else {
+                bottom - top
+            };
+            let mut notes = Vec::new();
+            let save_notes = |err: Option<&NativeError>, notes: &[ScanlineCheckpoint]| {
+                if ranged && err.is_none_or(|err| err.code == NativeErrorCode::Timeout) {
+                    if let Some(key) = cache_key {
+                        global
+                            .image_cache
+                            .borrow_mut()
+                            .record_jpeg_checkpoints(key, notes);
+                    }
+                }
+            };
+            if bottom - top <= max_rows {
+                let mut pixels = vec![0; stride * (bottom - top)];
+                let res = decode_scaled_band(
+                    global,
+                    &mut decoder,
+                    scale,
+                    top..bottom,
+                    ranged.then_some(cache_key).flatten(),
+                    ranged.then_some(&mut notes),
+                    &mut pixels,
+                );
+                save_notes(res.as_ref().err(), &notes);
+                res?;
+                bands.budget.check()?;
+                drop(decoder);
+                return resample(global, image, reduced, size, region, |y, row, _| {
+                    row.copy_from_slice(&pixels[(y - top) * stride..][..stride]);
+                    Ok(())
+                });
+            }
+            let mut pixels = Vec::new();
+            let mut chunk_start = top;
+            let mut chunk_end = top;
+            let mut decoder = Some(decoder);
+            let res = resample(global, image, reduced, size, region, |y, row, _| {
+                if y >= chunk_end {
+                    chunk_start = y;
+                    chunk_end = (y + max_rows).min(bottom);
+                    pixels.resize(stride * (chunk_end - chunk_start), 0);
+                    let dec = decoder.as_mut().expect("scaled decoder active");
+                    decode_scaled_band(
+                        global,
+                        dec,
+                        scale,
+                        chunk_start..chunk_end,
+                        cache_key,
+                        Some(&mut notes),
+                        &mut pixels,
+                    )?;
+                    if chunk_end == bottom {
+                        decoder = None;
+                    }
+                }
+                row.copy_from_slice(&pixels[(y - chunk_start) * stride..][..stride]);
+                Ok(())
+            });
+            save_notes(res.as_ref().err(), &notes);
+            return res;
+        }
         let mut scanlines = decoder.scanline_output();
         let mut sought = false;
         let mut notes = Vec::new();
@@ -121,6 +188,60 @@ pub(in crate::render) fn render(
     })
 }
 
+fn hermite_weights(
+    global: &GlobalState,
+    input: u32,
+    output: Axis,
+) -> Result<Option<Arc<HermiteWeights>>, NativeError> {
+    if Axis::from(input) == output {
+        return Ok(None);
+    }
+    global
+        .hermite_cache
+        .borrow_mut()
+        .get_or_build(input as usize, output, false)
+        .map(Some)
+        .ok_or_else(|| too_large("Invalid image reduction"))
+}
+
+fn axis_support(weights: Option<&HermiteWeights>, lo: usize, hi: usize) -> (usize, usize) {
+    weights.map_or((lo, hi), |w| {
+        let last = w.bounds[hi - 1];
+        (w.bounds[lo].start, last.start + last.size)
+    })
+}
+
+fn decode_scaled_band(
+    global: &GlobalState,
+    decoder: &mut JpegDecoder<ZCursor<&[u8]>>,
+    scale: JpegScale,
+    rows: Range<usize>,
+    cache_key: Option<(u128, bool)>,
+    notes: Option<&mut Vec<ScanlineCheckpoint>>,
+    pixels: &mut [u8],
+) -> Result<(), NativeError> {
+    let note = decoder
+        .scaled_start_mcu_row(scale, rows.start)
+        .and_then(|mcu| {
+            let from_notes = notes
+                .as_deref()
+                .and_then(|list| list.iter().rev().find(|cp| cp.mcu_row() <= mcu).copied());
+            let from_cache = cache_key.and_then(|k| {
+                global
+                    .image_cache
+                    .borrow_mut()
+                    .jpeg_checkpoint_for_mcu(k, mcu)
+            });
+            match (from_notes, from_cache) {
+                (Some(a), Some(b)) => Some(if a.mcu_row() >= b.mcu_row() { a } else { b }),
+                (a, b) => a.or(b),
+            }
+        });
+    decoder
+        .decode_scaled_rows(scale, rows, note.as_ref(), notes, pixels)
+        .map_err(|err| jpeg::map_error(err, &global.bands.budget.stop))
+}
+
 fn resample(
     global: &GlobalState,
     image: &RasterImage<'_>,
@@ -130,19 +251,8 @@ fn resample(
     mut read: impl FnMut(usize, &mut [u8], &mut [u8]) -> Result<(), NativeError>,
 ) -> Result<Vec<u8>, NativeError> {
     let bands = &global.bands;
-    let weights = |input: u32, output: Axis| {
-        if Axis::from(input) == output {
-            return Ok(None);
-        }
-        global
-            .hermite_cache
-            .borrow_mut()
-            .get_or_build(input as usize, output, false)
-            .map(Some)
-            .ok_or_else(|| too_large("Invalid image reduction"))
-    };
-    let hw = weights(layout.width, size.0)?;
-    let vw = weights(layout.height, size.1)?;
+    let hw = hermite_weights(global, layout.width, size.0)?;
+    let vw = hermite_weights(global, layout.height, size.1)?;
     let (x0, y0, x1, y1) = (
         region.0 as usize,
         region.1 as usize,
@@ -156,14 +266,8 @@ fn resample(
     bands.reserve_pixmap(len)?;
     let mut out = vec![0; len];
 
-    let support = |weights: Option<&HermiteWeights>, lo: usize, hi: usize| {
-        weights.map_or((lo, hi), |w| {
-            let last = w.bounds[hi - 1];
-            (w.bounds[lo].start, last.start + last.size)
-        })
-    };
-    let (left, right) = support(hw.as_deref(), x0, x1);
-    let (top, bottom) = support(vw.as_deref(), y0, y1);
+    let (left, right) = axis_support(hw.as_deref(), x0, x1);
+    let (top, bottom) = axis_support(vw.as_deref(), y0, y1);
     let mut samples = vec![0; layout.row()];
     let mut converted = Vec::new();
     let mut mask = vec![0; layout.width as usize];

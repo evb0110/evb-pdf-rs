@@ -1412,8 +1412,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         if let Some(smoothing) = &smoothing {
                             smoothing.apply(j, i * component.vertical_sample + k, &mut tmp);
                         }
-                        if let McuDecodeOutput::Scaled(scaled) = output {
-                            scaled.write_block(
+                        if let McuDecodeOutput::Scaled(sink) = output {
+                            sink.output.write_block(
                                 position, j, i * component.vertical_sample + k, &tmp,
                             )?;
                             continue;

@@ -645,6 +645,18 @@ impl ImageCache {
         idx.checked_sub(1).map(|i| entry.value[i])
     }
 
+    pub(crate) fn jpeg_checkpoint_for_mcu(
+        &mut self,
+        key: (u128, bool),
+        mcu_row: usize,
+    ) -> Option<ScanlineCheckpoint> {
+        self.clock += 1;
+        let entry = self.jpeg_checkpoints.get_mut(&key)?;
+        entry.last_used = self.clock;
+        let idx = entry.value.partition_point(|cp| cp.mcu_row() <= mcu_row);
+        idx.checked_sub(1).map(|i| entry.value[i])
+    }
+
     pub(crate) fn record_jpeg_checkpoints(
         &mut self,
         key: (u128, bool),
@@ -661,8 +673,8 @@ impl ImageCache {
             None => Vec::new(),
         };
         items.extend_from_slice(added);
-        items.sort_unstable_by_key(ScanlineCheckpoint::usable_from);
-        items.dedup_by_key(|cp| cp.usable_from());
+        items.sort_unstable_by_key(ScanlineCheckpoint::mcu_row);
+        items.dedup_by_key(|cp| cp.mcu_row());
         items.shrink_to_fit();
         let bytes = items.capacity() * std::mem::size_of::<ScanlineCheckpoint>();
         if self.make_room(bytes) {

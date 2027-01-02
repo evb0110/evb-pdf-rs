@@ -510,7 +510,7 @@ pub(crate) enum McuDecodeOutput<'planes, 'buf> {
     Pixels(&'planes mut [u8]),
     RawPlanes(RawPlanesSink<'planes, 'buf>),
     Scanlines(ConvertedScanlineSink<'planes>),
-    Scaled(&'planes mut crate::scaled::ScaledOutput)
+    Scaled(crate::scaled::ScaledSink<'planes, 'buf>)
 }
 
 impl McuDecodeOutput<'_, '_> {
@@ -615,20 +615,25 @@ pub enum ScanlineStatus {
 /// Entropy checkpoint captured at an MCU-row boundary during streaming baseline decode.
 #[derive(Clone, Copy)]
 pub struct ScanlineCheckpoint {
-    stream_position: usize,
-    mcu_row:         usize,
-    todo:            usize,
-    pixels_written:  usize,
-    dc_predictions:  [(i32, i32); MAX_COMPONENTS],
-    bitstream_state: BitstreamStateSnapshot,
-    output_scanline: usize,
-    usable_from:     usize
+    pub(crate) stream_position: usize,
+    pub(crate) mcu_row:         usize,
+    pub(crate) todo:            usize,
+    pub(crate) pixels_written:  usize,
+    pub(crate) dc_predictions:  [(i32, i32); MAX_COMPONENTS],
+    pub(crate) bitstream_state: BitstreamStateSnapshot,
+    pub(crate) output_scanline: usize,
+    pub(crate) usable_from:     usize
 }
 
 impl ScanlineCheckpoint {
     #[must_use]
     pub const fn usable_from(&self) -> usize {
         self.usable_from
+    }
+
+    #[must_use]
+    pub const fn mcu_row(&self) -> usize {
+        self.mcu_row
     }
 }
 
@@ -848,46 +853,17 @@ where
         if cp.mcu_col != 0 || cp.mcu_row != d.scanline_state.next_mcu_stripe {
             return None;
         }
-        match cp.bitstream_state {
-            BitstreamStateSnapshot::Huffman(hs) => {
-                if hs.seen_eoi
-                    || hs.exhausted
-                    || hs.overread_by > 0
-                    || hs.zeros_past_end > 0
-                    || hs.stuffed_past_end
-                    || hs.marker_padding_consumed
-                    || hs.insufficient_data
-                    || hs.skip_mcu
-                    || !matches!(hs.marker, None | Some(Marker::RST(_)))
-                {
-                    return None;
-                }
-            }
-            BitstreamStateSnapshot::None => {}
-            #[cfg(feature = "arith")]
-            BitstreamStateSnapshot::Arithmetic(_) => return None
-        }
-        let height = usize::from(d.height());
         let emitted = d.scanline_state.output_scanline
             + (d.scanline_state.staged_rows - d.scanline_state.staged_row);
-        let vert = d.is_interleaved
-            && d.components
-                .iter()
-                .any(|c| matches!(c.sample_ratio, SampleRatios::HV | SampleRatios::V | SampleRatios::Generic(_, 2..)));
-        let usable_from = emitted + if vert { 8 * d.coeff * d.v_max } else { 0 };
-        if emitted >= height || usable_from >= height {
-            return None;
-        }
-        Some(ScanlineCheckpoint {
-            stream_position: cp.stream_position,
-            mcu_row: cp.mcu_row,
-            todo: cp.todo,
-            pixels_written: cp.pixels_written,
-            dc_predictions: cp.dc_predictions,
-            bitstream_state: cp.bitstream_state,
-            output_scanline: emitted,
-            usable_from
-        })
+        d.make_scanline_checkpoint(
+            cp.stream_position,
+            cp.mcu_row,
+            cp.todo,
+            cp.pixels_written,
+            cp.dc_predictions,
+            cp.bitstream_state,
+            emitted
+        )
     }
 
     /// Position a baseline scanline session at `cp`; rows before `cp.usable_from()` warm up upsampling.
@@ -908,25 +884,7 @@ where
                 "checkpoint seek requires single-scan baseline JPEG"
             ));
         }
-        let state = d
-            .scan_state
-            .as_mut()
-            .ok_or(DecodeErrors::FormatStatic("missing scan state for checkpoint seek"))?;
-        let snapshot = ScanCheckpoint {
-            stream_position: cp.stream_position,
-            mcu_row: cp.mcu_row,
-            mcu_col: 0,
-            todo: cp.todo,
-            pixels_written: cp.pixels_written,
-            sos_snapshot: state.sos_snapshot,
-            append_snapshot: state.append_snapshot,
-            dc_predictions: cp.dc_predictions,
-            bitstream_state: cp.bitstream_state
-        };
-        match &mut state.scan_checkpoint {
-            Some(existing) => **existing = snapshot,
-            None => state.scan_checkpoint = Some(Box::new(snapshot))
-        }
+        d.install_scanline_checkpoint(cp)?;
         d.scanline_state.phase = ScanlinePhase::StreamingBaseline;
         d.scanline_state.next_mcu_stripe = cp.mcu_row;
         d.scanline_state.output_scanline = cp.output_scanline;
@@ -1965,7 +1923,7 @@ where
     // Mark the current stream position as a safe resume point at a marker
     // boundary; on a future retry decode_headers_internal will seek here
     // instead of restarting from SOI.
-    fn stream_position(&mut self) -> Result<usize, DecodeErrors> {
+    pub(crate) fn stream_position(&mut self) -> Result<usize, DecodeErrors> {
         let position = self.stream.position()?;
         usize::try_from(position)
             .map_err(|_| DecodeErrors::FormatStatic("Stream position does not fit in usize"))
@@ -2279,6 +2237,109 @@ where
         if let Some(state) = self.scan_state.as_mut() {
             state.scan_checkpoint = None;
         }
+    }
+
+    pub(crate) fn is_clean_checkpoint_bitstream(state: BitstreamStateSnapshot) -> bool {
+        match state {
+            BitstreamStateSnapshot::Huffman(hs) => {
+                !hs.seen_eoi
+                    && !hs.exhausted
+                    && hs.overread_by == 0
+                    && hs.zeros_past_end == 0
+                    && !hs.stuffed_past_end
+                    && !hs.marker_padding_consumed
+                    && !hs.insufficient_data
+                    && !hs.skip_mcu
+                    && matches!(hs.marker, None | Some(Marker::RST(_)))
+            }
+            BitstreamStateSnapshot::None => true,
+            #[cfg(feature = "arith")]
+            BitstreamStateSnapshot::Arithmetic(_) => false
+        }
+    }
+
+    pub(crate) fn make_scanline_checkpoint(
+        &self, stream_position: usize, mcu_row: usize, todo: usize, pixels_written: usize,
+        dc_predictions: [(i32, i32); MAX_COMPONENTS], bitstream_state: BitstreamStateSnapshot,
+        emitted: usize
+    ) -> Option<ScanlineCheckpoint> {
+        if !Self::is_clean_checkpoint_bitstream(bitstream_state) {
+            return None;
+        }
+        let height = usize::from(self.height());
+        let vert = self.is_interleaved
+            && self.options.jpeg_get_out_colorspace() != ColorSpace::Luma
+            && self.components.iter().any(|c| {
+                matches!(
+                    c.sample_ratio,
+                    SampleRatios::HV | SampleRatios::V | SampleRatios::Generic(_, 2..)
+                )
+            });
+        let usable_from = emitted + if vert { 8 * self.coeff * self.v_max } else { 0 };
+        if emitted >= height || usable_from >= height {
+            return None;
+        }
+        Some(ScanlineCheckpoint {
+            stream_position,
+            mcu_row,
+            todo,
+            pixels_written,
+            dc_predictions,
+            bitstream_state,
+            output_scanline: emitted,
+            usable_from
+        })
+    }
+
+    pub(crate) fn emitted_scanlines_after_mcu_row(&self, mcu_row: usize) -> usize {
+        if mcu_row == 0 {
+            return 0;
+        }
+        let out_is_luma = self.options.jpeg_get_out_colorspace() == ColorSpace::Luma;
+        if self.is_interleaved && !out_is_luma {
+            let is_vertically_sampled = self
+                .components
+                .iter()
+                .any(|c| matches!(c.sample_ratio, SampleRatios::HV | SampleRatios::V));
+            let base = mcu_row * 8 * self.coeff * self.v_max;
+            if is_vertically_sampled {
+                base.saturating_sub(self.coeff * self.v_max)
+            } else {
+                base
+            }
+        } else if let SampleRatios::Generic(_, v) = self.info.sample_ratio {
+            mcu_row * 8 * v * self.coeff
+        } else {
+            mcu_row * 8 * self.coeff
+        }
+    }
+
+    pub(crate) fn install_scanline_checkpoint(
+        &mut self, cp: &ScanlineCheckpoint
+    ) -> Result<(), DecodeErrors> {
+        if !Self::is_clean_checkpoint_bitstream(cp.bitstream_state) {
+            return Err(DecodeErrors::FormatStatic("invalid scanline checkpoint state"));
+        }
+        let state = self
+            .scan_state
+            .as_mut()
+            .ok_or(DecodeErrors::FormatStatic("missing scan state for checkpoint seek"))?;
+        let snapshot = ScanCheckpoint {
+            stream_position: cp.stream_position,
+            mcu_row:         cp.mcu_row,
+            mcu_col:         0,
+            todo:            cp.todo,
+            pixels_written:  cp.pixels_written,
+            sos_snapshot:    state.sos_snapshot,
+            append_snapshot: state.append_snapshot,
+            dc_predictions:  cp.dc_predictions,
+            bitstream_state: cp.bitstream_state
+        };
+        match &mut state.scan_checkpoint {
+            Some(existing) => **existing = snapshot,
+            None => state.scan_checkpoint = Some(Box::new(snapshot))
+        }
+        Ok(())
     }
 
     // Refresh block and row conversion together, including the RGB intermediate used by YCCK.

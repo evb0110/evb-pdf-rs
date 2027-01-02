@@ -3398,3 +3398,180 @@ fn damaged_or_truncated_large_jpeg_matches_uncached_strips_and_caches_nothing_on
         }
     }
 }
+
+#[test]
+fn scaled_jpeg_rows_match_full_across_all_scales_and_fixtures() {
+    use zune_jpeg::zune_core::bytestream::ZCursor;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+    use zune_jpeg::{JpegDecoder, JpegScale};
+
+    let fixtures: &[(&str, &[u8])] = &[
+        (
+            "interleaved",
+            include_bytes!("../tests/fixtures/red-blue-interleaved.jpg"),
+        ),
+        (
+            "mixed",
+            include_bytes!("../tests/fixtures/red-blue-mixed.jpg"),
+        ),
+        (
+            "restart",
+            include_bytes!("../tests/fixtures/red-blue-restart.jpg"),
+        ),
+        (
+            "planar",
+            include_bytes!("../tests/fixtures/red-blue-planar.jpg"),
+        ),
+    ];
+    let scales = [
+        JpegScale::Eighth,
+        JpegScale::Quarter,
+        JpegScale::ThreeEighths,
+        JpegScale::Half,
+        JpegScale::FiveEighths,
+        JpegScale::ThreeQuarters,
+        JpegScale::SevenEighths,
+    ];
+    for &(name, data) in fixtures {
+        for scale in scales {
+            let opts = || {
+                DecoderOptions::default()
+                    .jpeg_set_out_colorspace(ColorSpace::RGB)
+                    .set_strict_mode(true)
+            };
+            let mut dref = JpegDecoder::new_with_options(ZCursor::new(data), opts());
+            dref.decode_headers().unwrap();
+            let (sw, sh) = dref.scaled_dimensions(scale).unwrap();
+            let stride = sw * 3;
+            let mut full = vec![0u8; sh * stride];
+            dref.decode_scaled_into(scale, &mut full).unwrap();
+
+            let mut notes = Vec::new();
+            let mut dfull = JpegDecoder::new_with_options(ZCursor::new(data), opts());
+            let mut got = vec![0u8; sh * stride];
+            dfull
+                .decode_scaled_rows(scale, 0..sh, None, Some(&mut notes), &mut got)
+                .unwrap();
+            assert_eq!(got, full, "{name} {scale:?}: full mismatch");
+
+            for r in [
+                0..1,
+                (sh / 2)..(sh / 2 + 1).min(sh),
+                (sh / 3)..sh,
+                0..(sh * 2 / 3).max(1),
+            ] {
+                let mut d = JpegDecoder::new_with_options(ZCursor::new(data), opts());
+                d.decode_headers().unwrap();
+                let note = d
+                    .scaled_start_mcu_row(scale, r.start)
+                    .and_then(|mcu| notes.iter().rev().find(|cp| cp.mcu_row() <= mcu));
+                let mut sub = vec![0u8; r.len() * stride];
+                d.decode_scaled_rows(scale, r.clone(), note, None, &mut sub)
+                    .unwrap();
+                assert_eq!(
+                    sub,
+                    full[r.start * stride..r.end * stride],
+                    "{name} {scale:?} {r:?}: sub-range mismatch"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn scaled_jpeg_band_reuses_checkpoints_and_keeps_them_on_cancel() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let jpeg = miniz_oxide::inflate::decompress_to_vec_zlib(include_bytes!(
+        "../tests/fixtures/large-red-blue.jpg.zlib"
+    ))
+    .unwrap();
+    // 10000x16000 photo drawn at 2000x3200 -> Quarter scaled decode (2500x4000).
+    let pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 10000 /Height 16000 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+            &jpeg,
+        )],
+        (2000.0, 3200.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 2000 0 0 3200 0 0 cm /Im Do Q",
+    );
+
+    let left = Arc::new(AtomicUsize::new(usize::MAX));
+    let budget = || {
+        let left = left.clone();
+        super::ImageBudget::new(128 << 20, move || {
+            left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            })
+            .unwrap()
+                <= 1
+        })
+    };
+    let asked = || usize::MAX - left.swap(usize::MAX, Ordering::Relaxed);
+    // 32x32 tile near y=2400 of the 3200px tall scaled page (source ~row 12000).
+    let matrix_scaled = [1.0, 0.0, 0.0, -1.0, -1000.0, 800.0];
+
+    let mut cold = SinglePageSlice::open_with_image_budget(pdf.clone(), budget()).unwrap();
+    asked();
+    let expected = cold
+        .render_tile(32, 32, TileBackground::OpaqueWhite, matrix_scaled)
+        .and_then(crate::Rendered::complete)
+        .unwrap();
+    let cold_calls = asked();
+    assert!(
+        cold_calls > 10,
+        "expected stop checks on scaled skip: {cold_calls}"
+    );
+
+    // Cancel halfway through skipping to row 12000 on the scaled path.
+    let mut page = SinglePageSlice::open_with_image_budget(pdf.clone(), budget()).unwrap();
+    let base_bytes = page.retained_bytes();
+    left.store((cold_calls / 2).max(2), Ordering::Relaxed);
+    let err = page
+        .render_tile(32, 32, TileBackground::OpaqueWhite, matrix_scaled)
+        .unwrap_err();
+    assert_eq!(err.code, NativeErrorCode::Timeout);
+    assert!(
+        page.retained_bytes() > base_bytes,
+        "scaled path must keep checkpoints captured before cancel"
+    );
+
+    // Retry resumes from checkpoint with fewer stop checks and identical pixels.
+    left.store(usize::MAX, Ordering::Relaxed);
+    assert!(page.reuse_with_image_budget(&budget()));
+    asked();
+    let resumed = page
+        .render_tile(32, 32, TileBackground::OpaqueWhite, matrix_scaled)
+        .and_then(crate::Rendered::complete)
+        .unwrap();
+    let resumed_calls = asked();
+    assert_eq!(resumed, expected);
+    assert!(
+        resumed_calls < cold_calls,
+        "expected scaled resume from checkpoint: resumed={resumed_calls}, cold={cold_calls}"
+    );
+
+    // Checkpoints captured at Quarter scale also accelerate full-res streaming zoom (5x -> 10000x16000).
+    let matrix_full = [5.0, 0.0, 0.0, -5.0, -5000.0, 4000.0];
+    let mut cold_full = SinglePageSlice::open_with_image_budget(pdf, budget()).unwrap();
+    asked();
+    let want_full = cold_full
+        .render_tile(32, 32, TileBackground::OpaqueWhite, matrix_full)
+        .and_then(crate::Rendered::complete)
+        .unwrap();
+    let cold_full_calls = asked();
+    asked();
+    let got_full = page
+        .render_tile(32, 32, TileBackground::OpaqueWhite, matrix_full)
+        .and_then(crate::Rendered::complete)
+        .unwrap();
+    let warm_full_calls = asked();
+    assert_eq!(got_full, want_full);
+    assert!(
+        warm_full_calls < cold_full_calls / 2,
+        "expected scaled checkpoints to accelerate full-res streaming: warm={warm_full_calls}, cold={cold_full_calls}"
+    );
+}
