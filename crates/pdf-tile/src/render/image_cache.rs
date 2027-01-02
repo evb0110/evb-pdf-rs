@@ -443,9 +443,6 @@ impl ImageCache {
     ) -> Rc<DecodedRaster> {
         let bytes = value.byte_len();
         let value = Rc::new(value);
-        if self.stop.happened() || self.stop.wanted() {
-            return value;
-        }
         if self.make_room(bytes) {
             self.clock += 1;
             let entry = Entry {
@@ -480,9 +477,6 @@ impl ImageCache {
     ) -> Rc<DecodedStencil> {
         let bytes = value.byte_len();
         let value = Rc::new(value);
-        if self.stop.happened() || self.stop.wanted() {
-            return value;
-        }
         if self.make_room(bytes) {
             self.clock += 1;
             let entry = Entry {
@@ -951,5 +945,54 @@ mod tests {
         assert!(cache.drawn(large_zoom).is_some());
         assert!(cache.retained_bytes() <= 1000);
         assert_eq!(cache.retained_bytes(), 800);
+    }
+
+    #[test]
+    fn cancel_between_decode_and_insert_keeps_existing_and_completed_rows() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let budget =
+            ImageBudget::new(1000, move || flag.load(Ordering::Relaxed)).with_cache_bytes(1000);
+        let mut cache = ImageCache::new(false, &budget);
+
+        let slice = |rows: Range<u32>, fill: u8| DecodedRaster::Standard {
+            image: ImageData::Luma(LumaData {
+                data: vec![fill; rows.len() * 10],
+                width: 10,
+                height: 4,
+                interpolate: false,
+                scale_factors: (1.0, 1.0),
+            }),
+            alpha: None,
+            rows,
+        };
+
+        let mut top = slice(0..2, 1);
+        top.join(None);
+        cache.insert_decoded(key(1), top);
+        assert_eq!(cache.decoded(key(1)).unwrap().rows(4), 0..2);
+
+        // Next tile finishes decoding rows 2..4, then cancel arrives before insert.
+        let mut bottom = slice(2..4, 2);
+        cancel.store(true, Ordering::Relaxed);
+        let old = cache.take_decoded(key(1));
+        bottom.join(old.map(Rc::unwrap_or_clone));
+        cache.insert_decoded(key(1), bottom);
+
+        let kept = cache
+            .decoded(key(1))
+            .expect("old and newly completed rows stay cached");
+        assert_eq!(kept.rows(4), 0..4);
+        let DecodedRaster::Standard {
+            image: ImageData::Luma(luma),
+            ..
+        } = &*kept
+        else {
+            unreachable!()
+        };
+        assert_eq!(&luma.data[..20], &[1; 20]);
+        assert_eq!(&luma.data[20..], &[2; 20]);
     }
 }
