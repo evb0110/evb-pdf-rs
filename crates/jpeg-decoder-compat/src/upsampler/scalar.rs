@@ -7,13 +7,18 @@
  */
 
 pub fn upsample_horizontal(
-    input: &[i16], _ref: &[i16], _in_near: &[i16], _scratch: &mut [i16], output: &mut [i16]
+    input: &[i16],
+    _ref: &[i16],
+    _in_near: &[i16],
+    _scratch: &mut [i16],
+    output: &mut [i16],
 ) {
     upsample_horizontal_filtered::<2, 1, 2>(input, output);
 }
 
 pub(super) fn upsample_horizontal_filtered<const SHIFT: i32, const EVEN: i16, const ODD: i16>(
-    input: &[i16], output: &mut [i16]
+    input: &[i16],
+    output: &mut [i16],
 ) {
     assert_eq!(input.len() * 2, output.len());
     assert!(input.len() > 2);
@@ -31,13 +36,20 @@ pub(super) fn upsample_horizontal_filtered<const SHIFT: i32, const EVEN: i16, co
 }
 
 pub fn upsample_vertical(
-    input: &[i16], in_near: &[i16], in_far: &[i16], _scratch_space: &mut [i16], output: &mut [i16]
+    input: &[i16],
+    in_near: &[i16],
+    in_far: &[i16],
+    _scratch_space: &mut [i16],
+    output: &mut [i16],
 ) {
     upsample_vertical_filtered::<true>(input, in_near, in_far, output);
 }
 
 pub(super) fn upsample_vertical_filtered<const ROUND: bool>(
-    input: &[i16], in_near: &[i16], in_far: &[i16], output: &mut [i16]
+    input: &[i16],
+    in_near: &[i16],
+    in_far: &[i16],
+    output: &mut [i16],
 ) {
     assert_eq!(input.len() * 2, output.len());
     assert_eq!(in_near.len(), input.len());
@@ -58,13 +70,16 @@ pub(super) fn upsample_vertical_filtered<const ROUND: bool>(
 }
 
 pub fn upsample_hv(
-    input: &[i16], in_near: &[i16], in_far: &[i16], scratch_space: &mut [i16], output: &mut [i16]
+    input: &[i16],
+    in_near: &[i16],
+    in_far: &[i16],
+    scratch_space: &mut [i16],
+    output: &mut [i16],
 ) {
     assert_eq!(input.len() * 4, output.len());
 
     assert!(input.len() * 2 <= scratch_space.len());
     let scratch_space = &mut scratch_space[..input.len() * 2];
-
 
     // Keep vertical sums unrounded until the combined 2-D filter is complete.
     upsample_vertical_filtered::<false>(input, in_near, in_far, scratch_space);
@@ -74,24 +89,29 @@ pub fn upsample_hv(
 
     upsample_horizontal_filtered::<4, 8, 7>(
         &scratch_space[..scratch_half],
-        &mut output[..output_half]
+        &mut output[..output_half],
     );
     upsample_horizontal_filtered::<4, 8, 7>(
         &scratch_space[scratch_half..],
-        &mut output[output_half..]
+        &mut output[output_half..],
     );
 }
 
 pub fn upsample_generic(
-    input: &[i16], _in_near: &[i16], _in_far: &[i16], _scratch_space: &mut [i16],
-    output: &mut [i16]
+    input: &[i16],
+    _in_near: &[i16],
+    _in_far: &[i16],
+    _scratch_space: &mut [i16],
+    output: &mut [i16],
 ) {
     // use nearest sample
     let difference = output.len() / input.len();
     if difference > 0 {
         // nearest neighbour
         for (input, chunk_output) in input.iter().zip(output.chunks_exact_mut(difference)) {
-            for x in chunk_output.iter_mut() { *x = *input; }
+            for x in chunk_output.iter_mut() {
+                *x = *input;
+            }
         }
     }
 }

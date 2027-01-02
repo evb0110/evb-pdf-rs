@@ -28,7 +28,10 @@
 //!
 //! O and ~~subscribe to my youtube channel~~
 
-#![cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+#![cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+))]
 #![cfg(feature = "x86")]
 #![allow(
     clippy::wildcard_imports,
@@ -48,7 +51,7 @@ pub union YmmRegister {
     // both are 32 when using std::mem::size_of
     mm256: __m256i,
     // for avx color conversion
-    array: [i16; 16]
+    array: [i16; 16],
 }
 
 // Match native 16-bit fixed-point YCbCr -> RGB conversion bit-for-bit:
@@ -67,13 +70,19 @@ const G_COEF_PACKED: i32 = i32::from_ne_bytes([
     C_G_CB.to_ne_bytes()[0],
     C_G_CB.to_ne_bytes()[1],
     C_G_CR.to_ne_bytes()[0],
-    C_G_CR.to_ne_bytes()[1]
+    C_G_CR.to_ne_bytes()[1],
 ]);
 
 #[inline(always)]
 unsafe fn ycbcr_to_rgb_16_vecs_avx2(
-    y_c: __m256i, cb_c: __m256i, cr_c: __m256i, uv_bias: __m256i, r_cr_coeff: __m256i,
-    b_cb_coeff: __m256i, g_coeff: __m256i, g_rnd: __m256i
+    y_c: __m256i,
+    cb_c: __m256i,
+    cr_c: __m256i,
+    uv_bias: __m256i,
+    r_cr_coeff: __m256i,
+    b_cb_coeff: __m256i,
+    g_coeff: __m256i,
+    g_rnd: __m256i,
 ) -> (__m256i, __m256i, __m256i) {
     let cb = _mm256_sub_epi16(cb_c, uv_bias);
     let cr = _mm256_sub_epi16(cr_c, uv_bias);
@@ -85,11 +94,11 @@ unsafe fn ycbcr_to_rgb_16_vecs_avx2(
     let cb_cr_hi = _mm256_unpackhi_epi16(cb, cr);
     let g_lo = _mm256_srai_epi32::<15>(_mm256_add_epi32(
         _mm256_madd_epi16(cb_cr_lo, g_coeff),
-        g_rnd
+        g_rnd,
     ));
     let g_hi = _mm256_srai_epi32::<15>(_mm256_add_epi32(
         _mm256_madd_epi16(cb_cr_hi, g_coeff),
-        g_rnd
+        g_rnd,
     ));
     let g_sub_y = _mm256_packs_epi32(g_lo, g_hi);
 
@@ -101,7 +110,11 @@ unsafe fn ycbcr_to_rgb_16_vecs_avx2(
 
 #[inline(always)]
 unsafe fn store_rgba_16_avx2<const BGRA: bool>(
-    mut r: __m256i, g: __m256i, mut b: __m256i, alpha16: __m256i, dst: *mut u8
+    mut r: __m256i,
+    g: __m256i,
+    mut b: __m256i,
+    alpha16: __m256i,
+    dst: *mut u8,
 ) {
     if BGRA {
         core::mem::swap(&mut r, &mut b);
@@ -120,8 +133,15 @@ unsafe fn store_rgba_16_avx2<const BGRA: bool>(
 
 #[inline(always)]
 unsafe fn store_rgb_16_avx2<const BGR: bool>(
-    mut r: __m256i, mut g: __m256i, mut b: __m256i, sh_r: __m256i, sh_g: __m256i, sh_b: __m256i,
-    m0: __m256i, m1: __m256i, dst: *mut u8
+    mut r: __m256i,
+    mut g: __m256i,
+    mut b: __m256i,
+    sh_r: __m256i,
+    sh_g: __m256i,
+    sh_b: __m256i,
+    m0: __m256i,
+    m1: __m256i,
+    dst: *mut u8,
 ) {
     let zero = _mm256_setzero_si256();
     r = _mm256_packus_epi16(r, zero);
@@ -153,8 +173,18 @@ unsafe fn store_rgb_16_avx2<const BGR: bool>(
 
 #[inline(always)]
 unsafe fn store_rgb_32_avx2<const BGR: bool>(
-    mut r0: __m256i, g0: __m256i, mut b0: __m256i, mut r1: __m256i, g1: __m256i, mut b1: __m256i,
-    sh_r: __m256i, sh_g: __m256i, sh_b: __m256i, m0: __m256i, m1: __m256i, dst: *mut u8
+    mut r0: __m256i,
+    g0: __m256i,
+    mut b0: __m256i,
+    mut r1: __m256i,
+    g1: __m256i,
+    mut b1: __m256i,
+    sh_r: __m256i,
+    sh_g: __m256i,
+    sh_b: __m256i,
+    m0: __m256i,
+    m1: __m256i,
+    dst: *mut u8,
 ) {
     if BGR {
         core::mem::swap(&mut r0, &mut b0);
@@ -186,23 +216,23 @@ unsafe fn store_rgb_32_avx2<const BGR: bool>(
 unsafe fn rgb_pack_consts() -> (__m256i, __m256i, __m256i, __m256i, __m256i) {
     let sh_r = _mm256_setr_epi8(
         0, 11, 6, 1, 12, 7, 2, 13, 8, 3, 14, 9, 4, 15, 10, 5, 0, 11, 6, 1, 12, 7, 2, 13, 8, 3, 14,
-        9, 4, 15, 10, 5
+        9, 4, 15, 10, 5,
     );
     let sh_g = _mm256_setr_epi8(
         5, 0, 11, 6, 1, 12, 7, 2, 13, 8, 3, 14, 9, 4, 15, 10, 5, 0, 11, 6, 1, 12, 7, 2, 13, 8, 3,
-        14, 9, 4, 15, 10
+        14, 9, 4, 15, 10,
     );
     let sh_b = _mm256_setr_epi8(
         10, 5, 0, 11, 6, 1, 12, 7, 2, 13, 8, 3, 14, 9, 4, 15, 10, 5, 0, 11, 6, 1, 12, 7, 2, 13, 8,
-        3, 14, 9, 4, 15
+        3, 14, 9, 4, 15,
     );
     let m0 = _mm256_setr_epi8(
         0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1,
-        0, 0, -1, 0, 0
+        0, 0, -1, 0, 0,
     );
     let m1 = _mm256_setr_epi8(
         0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0,
-        -1, 0, 0, -1, 0
+        -1, 0, 0, -1, 0,
     );
     (sh_r, sh_g, sh_b, m0, m1)
 }
@@ -213,7 +243,11 @@ unsafe fn rgb_pack_consts() -> (__m256i, __m256i, __m256i, __m256i, __m256i) {
 /// Caller guarantees AVX2 availability and all input samples in `0..=255`.
 #[target_feature(enable = "avx2")]
 pub unsafe fn ycbcr_to_rgba_row_avx2<const BGRA: bool>(
-    y: &[i16], cb: &[i16], cr: &[i16], out: &mut [u8], width: usize
+    y: &[i16],
+    cb: &[i16],
+    cr: &[i16],
+    out: &mut [u8],
+    width: usize,
 ) {
     assert!(
         width >= 16
@@ -244,7 +278,7 @@ pub unsafe fn ycbcr_to_rgba_row_avx2<const BGRA: bool>(
             r_cr_coeff,
             b_cb_coeff,
             g_coeff,
-            g_rnd
+            g_rnd,
         );
         store_rgba_16_avx2::<BGRA>(r, g, b, alpha16, out_ptr.add(x * 4));
         x += 16;
@@ -259,7 +293,7 @@ pub unsafe fn ycbcr_to_rgba_row_avx2<const BGRA: bool>(
             r_cr_coeff,
             b_cb_coeff,
             g_coeff,
-            g_rnd
+            g_rnd,
         );
         store_rgba_16_avx2::<BGRA>(r, g, b, alpha16, out_ptr.add(tail * 4));
     }
@@ -271,7 +305,11 @@ pub unsafe fn ycbcr_to_rgba_row_avx2<const BGRA: bool>(
 /// Caller guarantees AVX2 availability and all input samples in `0..=255`.
 #[target_feature(enable = "avx2")]
 pub unsafe fn ycbcr_to_rgb_row_avx2<const BGR: bool>(
-    y: &[i16], cb: &[i16], cr: &[i16], out: &mut [u8], width: usize
+    y: &[i16],
+    cb: &[i16],
+    cr: &[i16],
+    out: &mut [u8],
+    width: usize,
 ) {
     assert!(
         width >= 16
@@ -302,7 +340,7 @@ pub unsafe fn ycbcr_to_rgb_row_avx2<const BGR: bool>(
             r_cr_coeff,
             b_cb_coeff,
             g_coeff,
-            g_rnd
+            g_rnd,
         );
         let (r1, g1, b1) = ycbcr_to_rgb_16_vecs_avx2(
             _mm256_loadu_si256(y_ptr.add(x + 16).cast()),
@@ -312,7 +350,7 @@ pub unsafe fn ycbcr_to_rgb_row_avx2<const BGR: bool>(
             r_cr_coeff,
             b_cb_coeff,
             g_coeff,
-            g_rnd
+            g_rnd,
         );
         store_rgb_32_avx2::<BGR>(
             r0,
@@ -326,7 +364,7 @@ pub unsafe fn ycbcr_to_rgb_row_avx2<const BGR: bool>(
             sh_b,
             m0,
             m1,
-            out_ptr.add(x * 3)
+            out_ptr.add(x * 3),
         );
         x += 32;
     }
@@ -339,7 +377,7 @@ pub unsafe fn ycbcr_to_rgb_row_avx2<const BGR: bool>(
             r_cr_coeff,
             b_cb_coeff,
             g_coeff,
-            g_rnd
+            g_rnd,
         );
         store_rgb_16_avx2::<BGR>(r, g, b, sh_r, sh_g, sh_b, m0, m1, out_ptr.add(x * 3));
         x += 16;
@@ -354,7 +392,7 @@ pub unsafe fn ycbcr_to_rgb_row_avx2<const BGR: bool>(
             r_cr_coeff,
             b_cb_coeff,
             g_coeff,
-            g_rnd
+            g_rnd,
         );
         store_rgb_16_avx2::<BGR>(r, g, b, sh_r, sh_g, sh_b, m0, m1, out_ptr.add(tail * 3));
     }
@@ -369,8 +407,17 @@ pub unsafe fn ycbcr_to_rgb_row_avx2<const BGR: bool>(
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_lines)]
 pub unsafe fn ycbcr_h1v2_pair_avx2<const CHANNELS: usize, const SWAP_RB: bool>(
-    y_top: &[i16], y_bot: &[i16], cb_in: &[i16], cb_near: &[i16], cb_far: &[i16], cr_in: &[i16],
-    cr_near: &[i16], cr_far: &[i16], out_top: &mut [u8], out_bot: Option<&mut [u8]>, width: usize
+    y_top: &[i16],
+    y_bot: &[i16],
+    cb_in: &[i16],
+    cb_near: &[i16],
+    cb_far: &[i16],
+    cr_in: &[i16],
+    cr_near: &[i16],
+    cr_far: &[i16],
+    out_top: &mut [u8],
+    out_bot: Option<&mut [u8]>,
+    width: usize,
 ) {
     assert!(
         width >= 16
@@ -416,19 +463,15 @@ pub unsafe fn ycbcr_h1v2_pair_avx2<const CHANNELS: usize, const SWAP_RB: bool>(
             let cb_n = _mm256_loadu_si256(cb_near_ptr.add(x).cast());
             let cb_f = _mm256_loadu_si256(cb_far_ptr.add(x).cast());
             let cb3 = _mm256_add_epi16(cb_i, _mm256_slli_epi16::<1>(cb_i));
-            let cb_t =
-                _mm256_srai_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(cb3, cb_n), v_one));
-            let cb_b =
-                _mm256_srai_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(cb3, cb_f), v_two));
+            let cb_t = _mm256_srai_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(cb3, cb_n), v_one));
+            let cb_b = _mm256_srai_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(cb3, cb_f), v_two));
 
             let cr_i = _mm256_loadu_si256(cr_in_ptr.add(x).cast());
             let cr_n = _mm256_loadu_si256(cr_near_ptr.add(x).cast());
             let cr_f = _mm256_loadu_si256(cr_far_ptr.add(x).cast());
             let cr3 = _mm256_add_epi16(cr_i, _mm256_slli_epi16::<1>(cr_i));
-            let cr_t =
-                _mm256_srai_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(cr3, cr_n), v_one));
-            let cr_b =
-                _mm256_srai_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(cr3, cr_f), v_two));
+            let cr_t = _mm256_srai_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(cr3, cr_n), v_one));
+            let cr_b = _mm256_srai_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(cr3, cr_f), v_two));
             (cb_t, cb_b, cr_t, cr_b)
         }};
     }
@@ -439,25 +482,41 @@ pub unsafe fn ycbcr_h1v2_pair_avx2<const CHANNELS: usize, const SWAP_RB: bool>(
             let (cb_t, cb_b, cr_t, cr_b) = upsample_v_16!(x);
             let yt = _mm256_loadu_si256(y_top_ptr.add(x).cast());
             let (rt, gt, bt) = ycbcr_to_rgb_16_vecs_avx2(
-                yt, cb_t, cr_t, uv_bias, r_cr_coeff, b_cb_coeff, g_coeff, g_rnd
+                yt, cb_t, cr_t, uv_bias, r_cr_coeff, b_cb_coeff, g_coeff, g_rnd,
             );
             if CHANNELS == 4 {
                 store_rgba_16_avx2::<SWAP_RB>(rt, gt, bt, alpha16, out_top_ptr.add(x * 4));
             } else {
                 store_rgb_16_avx2::<SWAP_RB>(
-                    rt, gt, bt, sh_r, sh_g, sh_b, m0, m1, out_top_ptr.add(x * 3)
+                    rt,
+                    gt,
+                    bt,
+                    sh_r,
+                    sh_g,
+                    sh_b,
+                    m0,
+                    m1,
+                    out_top_ptr.add(x * 3),
                 );
             }
             if let Some(bot_ptr) = $bot_opt {
                 let yb = _mm256_loadu_si256(y_bot_ptr.add(x).cast());
                 let (rb, gb, bb) = ycbcr_to_rgb_16_vecs_avx2(
-                    yb, cb_b, cr_b, uv_bias, r_cr_coeff, b_cb_coeff, g_coeff, g_rnd
+                    yb, cb_b, cr_b, uv_bias, r_cr_coeff, b_cb_coeff, g_coeff, g_rnd,
                 );
                 if CHANNELS == 4 {
                     store_rgba_16_avx2::<SWAP_RB>(rb, gb, bb, alpha16, bot_ptr.add(x * 4));
                 } else {
                     store_rgb_16_avx2::<SWAP_RB>(
-                        rb, gb, bb, sh_r, sh_g, sh_b, m0, m1, bot_ptr.add(x * 3)
+                        rb,
+                        gb,
+                        bb,
+                        sh_r,
+                        sh_g,
+                        sh_b,
+                        m0,
+                        m1,
+                        bot_ptr.add(x * 3),
                     );
                 }
             }
@@ -472,25 +531,47 @@ pub unsafe fn ycbcr_h1v2_pair_avx2<const CHANNELS: usize, const SWAP_RB: bool>(
             let yt0 = _mm256_loadu_si256(y_top_ptr.add(x).cast());
             let yt1 = _mm256_loadu_si256(y_top_ptr.add(x + 16).cast());
             let (rt0, gt0, bt0) = ycbcr_to_rgb_16_vecs_avx2(
-                yt0, cb_t0, cr_t0, uv_bias, r_cr_coeff, b_cb_coeff, g_coeff, g_rnd
+                yt0, cb_t0, cr_t0, uv_bias, r_cr_coeff, b_cb_coeff, g_coeff, g_rnd,
             );
             let (rt1, gt1, bt1) = ycbcr_to_rgb_16_vecs_avx2(
-                yt1, cb_t1, cr_t1, uv_bias, r_cr_coeff, b_cb_coeff, g_coeff, g_rnd
+                yt1, cb_t1, cr_t1, uv_bias, r_cr_coeff, b_cb_coeff, g_coeff, g_rnd,
             );
             store_rgb_32_avx2::<SWAP_RB>(
-                rt0, gt0, bt0, rt1, gt1, bt1, sh_r, sh_g, sh_b, m0, m1, out_top_ptr.add(x * 3)
+                rt0,
+                gt0,
+                bt0,
+                rt1,
+                gt1,
+                bt1,
+                sh_r,
+                sh_g,
+                sh_b,
+                m0,
+                m1,
+                out_top_ptr.add(x * 3),
             );
             if let Some(bot_ptr) = $bot_opt {
                 let yb0 = _mm256_loadu_si256(y_bot_ptr.add(x).cast());
                 let yb1 = _mm256_loadu_si256(y_bot_ptr.add(x + 16).cast());
                 let (rb0, gb0, bb0) = ycbcr_to_rgb_16_vecs_avx2(
-                    yb0, cb_b0, cr_b0, uv_bias, r_cr_coeff, b_cb_coeff, g_coeff, g_rnd
+                    yb0, cb_b0, cr_b0, uv_bias, r_cr_coeff, b_cb_coeff, g_coeff, g_rnd,
                 );
                 let (rb1, gb1, bb1) = ycbcr_to_rgb_16_vecs_avx2(
-                    yb1, cb_b1, cr_b1, uv_bias, r_cr_coeff, b_cb_coeff, g_coeff, g_rnd
+                    yb1, cb_b1, cr_b1, uv_bias, r_cr_coeff, b_cb_coeff, g_coeff, g_rnd,
                 );
                 store_rgb_32_avx2::<SWAP_RB>(
-                    rb0, gb0, bb0, rb1, gb1, bb1, sh_r, sh_g, sh_b, m0, m1, bot_ptr.add(x * 3)
+                    rb0,
+                    gb0,
+                    bb0,
+                    rb1,
+                    gb1,
+                    bb1,
+                    sh_r,
+                    sh_g,
+                    sh_b,
+                    m0,
+                    m1,
+                    bot_ptr.add(x * 3),
                 );
             }
         }};
@@ -550,7 +631,11 @@ pub unsafe fn ycbcr_h1v2_pair_avx2<const CHANNELS: usize, const SWAP_RB: bool>(
 /// - `offset`: The position from 0 where we write these RGB values
 #[inline(always)]
 pub fn ycbcr_to_rgb_avx2(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8], offset: &mut usize
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
+    out: &mut [u8],
+    offset: &mut usize,
 ) {
     // call this in another function to tell RUST to vectorize this
     // storing
@@ -563,7 +648,11 @@ pub fn ycbcr_to_rgb_avx2(
 
 #[inline(always)]
 pub fn ycbcr_to_bgr_avx2(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8], offset: &mut usize
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
+    out: &mut [u8],
+    offset: &mut usize,
 ) {
     // SAFETY: Runtime dispatch selects this converter only when AVX2 is available.
     // Direct test calls perform the same feature check.
@@ -575,7 +664,11 @@ pub fn ycbcr_to_bgr_avx2(
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn ycbcr_to_rgb_avx2_1<const BGR: bool>(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8], offset: &mut usize
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
+    out: &mut [u8],
+    offset: &mut usize,
 ) {
     // check if we have enough space to write.
     let out: &mut [u8; 48] = out
@@ -600,7 +693,9 @@ unsafe fn ycbcr_to_rgb_avx2_1<const BGR: bool>(
 /// This is used by the `ycbcr_to_rgba_avx` and `ycbcr_to_rgbx` conversion
 /// routines
 unsafe fn ycbcr_to_rgb_baseline_no_clamp(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16]
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
 ) -> (__m256i, __m256i, __m256i) {
     ycbcr_to_rgb_16_vecs_avx2(
         _mm256_loadu_si256(y.as_ptr().cast()),
@@ -610,13 +705,17 @@ unsafe fn ycbcr_to_rgb_baseline_no_clamp(
         _mm256_set1_epi16(C_R_CR),
         _mm256_set1_epi16(C_B_CB),
         _mm256_set1_epi32(G_COEF_PACKED),
-        _mm256_set1_epi32(1 << 14)
+        _mm256_set1_epi32(1 << 14),
     )
 }
 
 #[inline(always)]
 pub fn ycbcr_to_rgba_avx2(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8], offset: &mut usize
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
+    out: &mut [u8],
+    offset: &mut usize,
 ) {
     // SAFETY: Runtime dispatch selects this converter only when AVX2 is available.
     // Direct test calls perform the same feature check.
@@ -627,7 +726,11 @@ pub fn ycbcr_to_rgba_avx2(
 
 #[inline(always)]
 pub fn ycbcr_to_bgra_avx2(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8], offset: &mut usize
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
+    out: &mut [u8],
+    offset: &mut usize,
 ) {
     // SAFETY: Runtime dispatch selects this converter only when AVX2 is available.
     // Direct test calls perform the same feature check.
@@ -639,7 +742,11 @@ pub fn ycbcr_to_bgra_avx2(
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn ycbcr_to_rgba_unsafe<const BGRA: bool>(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8], offset: &mut usize
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
+    out: &mut [u8],
+    offset: &mut usize,
 ) {
     // check if we have enough space to write.
     let tmp: &mut [u8; 64] = out
@@ -697,5 +804,4 @@ mod safety_tests {
             "function did NOT write at offset=50 as the API implies"
         );
     }
-
 }

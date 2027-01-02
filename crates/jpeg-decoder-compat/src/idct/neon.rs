@@ -24,13 +24,11 @@ use crate::unsafe_utils::{transpose, YmmRegister};
 struct AlignedConsts([i16; 16]);
 
 static SPARSE_CONSTS: AlignedConsts = AlignedConsts([
-    4433, -10704, 10703, 9633, 2260, -6436, -11363, 6437,
-    -11362, 2261, -2259, 11363, 0, 0, 0, 0
+    4433, -10704, 10703, 9633, 2260, -6436, -11363, 6437, -11362, 2261, -2259, 11363, 0, 0, 0, 0,
 ]);
 
 static FULL_CONSTS: AlignedConsts = AlignedConsts([
-    4433, -10704, 10703, 9633, -6436, 6437, -7373, -20995,
-    -4927, 4926, -4176, 4177, 0, 0, 0, 0
+    4433, -10704, 10703, 9633, -6436, 6437, -7373, -20995, -4927, 4926, -4176, 4177, 0, 0, 0, 0,
 ]);
 
 #[inline(always)]
@@ -67,7 +65,7 @@ unsafe fn fits_fast_4x4(v0: int32x4_t, v1: int32x4_t, v2: int32x4_t, v3: int32x4
         let ac_bias = vdupq_n_s32(1024);
         let ac_or = vorrq_s32(
             vorrq_s32(vaddq_s32(v1, ac_bias), vaddq_s32(v2, ac_bias)),
-            vaddq_s32(v3, ac_bias)
+            vaddq_s32(v3, ac_bias),
         );
         let dc_shifted = vshrq_n_u32::<2>(vreinterpretq_u32_s32(vaddq_s32(v0, vdupq_n_s32(4096))));
         let combined = vorrq_u32(vreinterpretq_u32_s32(ac_or), dc_shifted);
@@ -84,9 +82,15 @@ unsafe fn fits_fast_4x4(v0: int32x4_t, v1: int32x4_t, v2: int32x4_t, v3: int32x4
 #[allow(clippy::too_many_arguments)]
 unsafe fn fits_fast_8x8(
     dc: i32,
-    r0_ac_lo: int32x4_t, r0_hi: int32x4_t,
-    r1: int32x4x2_t, r2: int32x4x2_t, r3: int32x4x2_t,
-    r4: int32x4x2_t, r5: int32x4x2_t, r6: int32x4x2_t, r7: int32x4x2_t
+    r0_ac_lo: int32x4_t,
+    r0_hi: int32x4_t,
+    r1: int32x4x2_t,
+    r2: int32x4x2_t,
+    r3: int32x4x2_t,
+    r4: int32x4x2_t,
+    r5: int32x4x2_t,
+    r6: int32x4x2_t,
+    r7: int32x4x2_t,
 ) -> bool {
     if (dc.wrapping_add(4096) as u32) >= 8192 {
         return false;
@@ -103,7 +107,7 @@ unsafe fn fits_fast_8x8(
         let o7 = vorrq_s32(vaddq_s32(r7.0, ac_bias), vaddq_s32(r7.1, ac_bias));
         let ac_or = vorrq_s32(
             vorrq_s32(vorrq_s32(o0, o1), vorrq_s32(o2, o3)),
-            vorrq_s32(vorrq_s32(o4, o5), vorrq_s32(o6, o7))
+            vorrq_s32(vorrq_s32(o4, o5), vorrq_s32(o6, o7)),
         );
         vmaxvq_u32(vreinterpretq_u32_s32(ac_or)) < 1024
     }
@@ -112,8 +116,14 @@ unsafe fn fits_fast_8x8(
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn transpose_8x8_s16(
-    r0: int16x8_t, r1: int16x8_t, r2: int16x8_t, r3: int16x8_t,
-    r4: int16x8_t, r5: int16x8_t, r6: int16x8_t, r7: int16x8_t
+    r0: int16x8_t,
+    r1: int16x8_t,
+    r2: int16x8_t,
+    r3: int16x8_t,
+    r4: int16x8_t,
+    r5: int16x8_t,
+    r6: int16x8_t,
+    r7: int16x8_t,
 ) -> [int16x8_t; 8] {
     unsafe {
         let a0 = vtrn1q_s16(r0, r1);
@@ -125,23 +135,71 @@ unsafe fn transpose_8x8_s16(
         let a6 = vtrn1q_s16(r6, r7);
         let a7 = vtrn2q_s16(r6, r7);
 
-        let b0 = vreinterpretq_s16_s32(vtrn1q_s32(vreinterpretq_s32_s16(a0), vreinterpretq_s32_s16(a2)));
-        let b1 = vreinterpretq_s16_s32(vtrn1q_s32(vreinterpretq_s32_s16(a1), vreinterpretq_s32_s16(a3)));
-        let b2 = vreinterpretq_s16_s32(vtrn2q_s32(vreinterpretq_s32_s16(a0), vreinterpretq_s32_s16(a2)));
-        let b3 = vreinterpretq_s16_s32(vtrn2q_s32(vreinterpretq_s32_s16(a1), vreinterpretq_s32_s16(a3)));
-        let b4 = vreinterpretq_s16_s32(vtrn1q_s32(vreinterpretq_s32_s16(a4), vreinterpretq_s32_s16(a6)));
-        let b5 = vreinterpretq_s16_s32(vtrn1q_s32(vreinterpretq_s32_s16(a5), vreinterpretq_s32_s16(a7)));
-        let b6 = vreinterpretq_s16_s32(vtrn2q_s32(vreinterpretq_s32_s16(a4), vreinterpretq_s32_s16(a6)));
-        let b7 = vreinterpretq_s16_s32(vtrn2q_s32(vreinterpretq_s32_s16(a5), vreinterpretq_s32_s16(a7)));
+        let b0 = vreinterpretq_s16_s32(vtrn1q_s32(
+            vreinterpretq_s32_s16(a0),
+            vreinterpretq_s32_s16(a2),
+        ));
+        let b1 = vreinterpretq_s16_s32(vtrn1q_s32(
+            vreinterpretq_s32_s16(a1),
+            vreinterpretq_s32_s16(a3),
+        ));
+        let b2 = vreinterpretq_s16_s32(vtrn2q_s32(
+            vreinterpretq_s32_s16(a0),
+            vreinterpretq_s32_s16(a2),
+        ));
+        let b3 = vreinterpretq_s16_s32(vtrn2q_s32(
+            vreinterpretq_s32_s16(a1),
+            vreinterpretq_s32_s16(a3),
+        ));
+        let b4 = vreinterpretq_s16_s32(vtrn1q_s32(
+            vreinterpretq_s32_s16(a4),
+            vreinterpretq_s32_s16(a6),
+        ));
+        let b5 = vreinterpretq_s16_s32(vtrn1q_s32(
+            vreinterpretq_s32_s16(a5),
+            vreinterpretq_s32_s16(a7),
+        ));
+        let b6 = vreinterpretq_s16_s32(vtrn2q_s32(
+            vreinterpretq_s32_s16(a4),
+            vreinterpretq_s32_s16(a6),
+        ));
+        let b7 = vreinterpretq_s16_s32(vtrn2q_s32(
+            vreinterpretq_s32_s16(a5),
+            vreinterpretq_s32_s16(a7),
+        ));
 
-        let c0 = vreinterpretq_s16_s64(vtrn1q_s64(vreinterpretq_s64_s16(b0), vreinterpretq_s64_s16(b4)));
-        let c1 = vreinterpretq_s16_s64(vtrn1q_s64(vreinterpretq_s64_s16(b1), vreinterpretq_s64_s16(b5)));
-        let c2 = vreinterpretq_s16_s64(vtrn1q_s64(vreinterpretq_s64_s16(b2), vreinterpretq_s64_s16(b6)));
-        let c3 = vreinterpretq_s16_s64(vtrn1q_s64(vreinterpretq_s64_s16(b3), vreinterpretq_s64_s16(b7)));
-        let c4 = vreinterpretq_s16_s64(vtrn2q_s64(vreinterpretq_s64_s16(b0), vreinterpretq_s64_s16(b4)));
-        let c5 = vreinterpretq_s16_s64(vtrn2q_s64(vreinterpretq_s64_s16(b1), vreinterpretq_s64_s16(b5)));
-        let c6 = vreinterpretq_s16_s64(vtrn2q_s64(vreinterpretq_s64_s16(b2), vreinterpretq_s64_s16(b6)));
-        let c7 = vreinterpretq_s16_s64(vtrn2q_s64(vreinterpretq_s64_s16(b3), vreinterpretq_s64_s16(b7)));
+        let c0 = vreinterpretq_s16_s64(vtrn1q_s64(
+            vreinterpretq_s64_s16(b0),
+            vreinterpretq_s64_s16(b4),
+        ));
+        let c1 = vreinterpretq_s16_s64(vtrn1q_s64(
+            vreinterpretq_s64_s16(b1),
+            vreinterpretq_s64_s16(b5),
+        ));
+        let c2 = vreinterpretq_s16_s64(vtrn1q_s64(
+            vreinterpretq_s64_s16(b2),
+            vreinterpretq_s64_s16(b6),
+        ));
+        let c3 = vreinterpretq_s16_s64(vtrn1q_s64(
+            vreinterpretq_s64_s16(b3),
+            vreinterpretq_s64_s16(b7),
+        ));
+        let c4 = vreinterpretq_s16_s64(vtrn2q_s64(
+            vreinterpretq_s64_s16(b0),
+            vreinterpretq_s64_s16(b4),
+        ));
+        let c5 = vreinterpretq_s16_s64(vtrn2q_s64(
+            vreinterpretq_s64_s16(b1),
+            vreinterpretq_s64_s16(b5),
+        ));
+        let c6 = vreinterpretq_s16_s64(vtrn2q_s64(
+            vreinterpretq_s64_s16(b2),
+            vreinterpretq_s64_s16(b6),
+        ));
+        let c7 = vreinterpretq_s16_s64(vtrn2q_s64(
+            vreinterpretq_s64_s16(b3),
+            vreinterpretq_s64_s16(b7),
+        ));
 
         [c0, c1, c2, c3, c4, c5, c6, c7]
     }
@@ -152,9 +210,16 @@ unsafe fn transpose_8x8_s16(
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn idct_pass1_4_factored(
-    r0: int16x4_t, r1: int16x4_t, r2: int16x4_t, r3: int16x4_t,
-    r4: int16x4_t, r5: int16x4_t, r6: int16x4_t, r7: int16x4_t,
-    c0: int16x8_t, c1: int16x8_t
+    r0: int16x4_t,
+    r1: int16x4_t,
+    r2: int16x4_t,
+    r3: int16x4_t,
+    r4: int16x4_t,
+    r5: int16x4_t,
+    r6: int16x4_t,
+    r7: int16x4_t,
+    c0: int16x8_t,
+    c1: int16x8_t,
 ) -> [int16x4_t; 8] {
     unsafe {
         let even_t2 = vmlal_laneq_s16::<1>(vmull_laneq_s16::<0>(r2, c0), r6, c0);
@@ -186,7 +251,7 @@ unsafe fn idct_pass1_4_factored(
             vrshrn_n_s32::<PASS1_SHIFT>(vsubq_s32(x3, t0)),
             vrshrn_n_s32::<PASS1_SHIFT>(vsubq_s32(x2, t1)),
             vrshrn_n_s32::<PASS1_SHIFT>(vsubq_s32(x1, t2)),
-            vrshrn_n_s32::<PASS1_SHIFT>(vsubq_s32(x0, t3))
+            vrshrn_n_s32::<PASS1_SHIFT>(vsubq_s32(x0, t3)),
         ]
     }
 }
@@ -196,9 +261,16 @@ unsafe fn idct_pass1_4_factored(
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn descale_transpose_store_4rows(
-    x0: int32x4_t, x1: int32x4_t, x2: int32x4_t, x3: int32x4_t,
-    t0: int32x4_t, t1: int32x4_t, t2: int32x4_t, t3: int32x4_t,
-    out_ptr: *mut i16, stride: usize
+    x0: int32x4_t,
+    x1: int32x4_t,
+    x2: int32x4_t,
+    x3: int32x4_t,
+    t0: int32x4_t,
+    t1: int32x4_t,
+    t2: int32x4_t,
+    t3: int32x4_t,
+    out_ptr: *mut i16,
+    stride: usize,
 ) {
     unsafe {
         let cols_02 = vcombine_s16(vaddhn_s32(x0, t3), vaddhn_s32(x2, t1));
@@ -238,9 +310,18 @@ unsafe fn descale_transpose_store_4rows(
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn idct_pass2_4_factored_store(
-    r0: int16x4_t, r1: int16x4_t, r2: int16x4_t, r3: int16x4_t,
-    r4: int16x4_t, r5: int16x4_t, r6: int16x4_t, r7: int16x4_t,
-    c0: int16x8_t, c1: int16x8_t, out_ptr: *mut i16, stride: usize
+    r0: int16x4_t,
+    r1: int16x4_t,
+    r2: int16x4_t,
+    r3: int16x4_t,
+    r4: int16x4_t,
+    r5: int16x4_t,
+    r6: int16x4_t,
+    r7: int16x4_t,
+    c0: int16x8_t,
+    c1: int16x8_t,
+    out_ptr: *mut i16,
+    stride: usize,
 ) {
     unsafe {
         let even_t2 = vmlal_laneq_s16::<1>(vmull_laneq_s16::<0>(r2, c0), r6, c0);
@@ -272,8 +353,12 @@ unsafe fn idct_pass2_4_factored_store(
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn idct_pass1_4_sparse_s16(
-    r0: int16x4_t, r1: int16x4_t, r2: int16x4_t, r3: int16x4_t,
-    c0: int16x8_t, c1: int16x8_t
+    r0: int16x4_t,
+    r1: int16x4_t,
+    r2: int16x4_t,
+    r3: int16x4_t,
+    c0: int16x8_t,
+    c1: int16x8_t,
 ) -> [int16x4_t; 8] {
     unsafe {
         let even_t2 = vmull_laneq_s16::<0>(r2, c0);
@@ -298,7 +383,7 @@ unsafe fn idct_pass1_4_sparse_s16(
             vrshrn_n_s32::<PASS1_SHIFT>(vsubq_s32(x3, t0)),
             vrshrn_n_s32::<PASS1_SHIFT>(vsubq_s32(x2, t1)),
             vrshrn_n_s32::<PASS1_SHIFT>(vsubq_s32(x1, t2)),
-            vrshrn_n_s32::<PASS1_SHIFT>(vsubq_s32(x0, t3))
+            vrshrn_n_s32::<PASS1_SHIFT>(vsubq_s32(x0, t3)),
         ]
     }
 }
@@ -307,8 +392,14 @@ unsafe fn idct_pass1_4_sparse_s16(
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn idct_pass2_4_sparse_store(
-    r0: int16x4_t, r1: int16x4_t, r2: int16x4_t, r3: int16x4_t,
-    c0: int16x8_t, c1: int16x8_t, out_ptr: *mut i16, stride: usize
+    r0: int16x4_t,
+    r1: int16x4_t,
+    r2: int16x4_t,
+    r3: int16x4_t,
+    c0: int16x8_t,
+    c1: int16x8_t,
+    out_ptr: *mut i16,
+    stride: usize,
 ) {
     unsafe {
         let even_t2 = vmull_laneq_s16::<0>(r2, c0);
@@ -331,7 +422,11 @@ unsafe fn idct_pass2_4_sparse_store(
 
 #[inline(always)]
 unsafe fn finish_right_zero_pass2(
-    p_lo: [int16x4_t; 8], sc0: int16x8_t, sc1: int16x8_t, out_ptr: *mut i16, stride: usize
+    p_lo: [int16x4_t; 8],
+    sc0: int16x8_t,
+    sc1: int16x8_t,
+    out_ptr: *mut i16,
+    stride: usize,
 ) {
     unsafe {
         let a0 = vcombine_s16(p_lo[0], p_lo[4]);
@@ -344,10 +439,22 @@ unsafe fn finish_right_zero_pass2(
         let t2 = vtrn1q_s16(a2, a3);
         let t3 = vtrn2q_s16(a2, a3);
 
-        let q0 = vreinterpretq_s16_s32(vtrn1q_s32(vreinterpretq_s32_s16(t0), vreinterpretq_s32_s16(t2)));
-        let q1 = vreinterpretq_s16_s32(vtrn1q_s32(vreinterpretq_s32_s16(t1), vreinterpretq_s32_s16(t3)));
-        let q2 = vreinterpretq_s16_s32(vtrn2q_s32(vreinterpretq_s32_s16(t0), vreinterpretq_s32_s16(t2)));
-        let q3 = vreinterpretq_s16_s32(vtrn2q_s32(vreinterpretq_s32_s16(t1), vreinterpretq_s32_s16(t3)));
+        let q0 = vreinterpretq_s16_s32(vtrn1q_s32(
+            vreinterpretq_s32_s16(t0),
+            vreinterpretq_s32_s16(t2),
+        ));
+        let q1 = vreinterpretq_s16_s32(vtrn1q_s32(
+            vreinterpretq_s32_s16(t1),
+            vreinterpretq_s32_s16(t3),
+        ));
+        let q2 = vreinterpretq_s16_s32(vtrn2q_s32(
+            vreinterpretq_s32_s16(t0),
+            vreinterpretq_s32_s16(t2),
+        ));
+        let q3 = vreinterpretq_s16_s32(vtrn2q_s32(
+            vreinterpretq_s32_s16(t1),
+            vreinterpretq_s32_s16(t3),
+        ));
 
         idct_pass2_4_sparse_store(
             vget_low_s16(q0),
@@ -357,7 +464,7 @@ unsafe fn finish_right_zero_pass2(
             sc0,
             sc1,
             out_ptr,
-            stride
+            stride,
         );
         idct_pass2_4_sparse_store(
             vget_high_s16(q0),
@@ -367,7 +474,7 @@ unsafe fn finish_right_zero_pass2(
             sc0,
             sc1,
             out_ptr.add(4 * stride),
-            stride
+            stride,
         );
     }
 }
@@ -411,7 +518,7 @@ pub unsafe fn idct_neon_4x4(in_vector: &mut [i32; 64], out_vector: &mut [i16], s
             vmovn_s32(v2),
             vmovn_s32(v3),
             sc0,
-            sc1
+            sc1,
         );
         finish_right_zero_pass2(p, sc0, sc1, out_ptr, stride);
     }
@@ -420,7 +527,9 @@ pub unsafe fn idct_neon_4x4(in_vector: &mut [i32; 64], out_vector: &mut [i16], s
 #[inline]
 #[target_feature(enable = "neon")]
 unsafe fn idct_neon_impl<const CHECK_DC: bool>(
-    in_vector: &[i32; 64], out_ptr: *mut i16, stride: usize
+    in_vector: &[i32; 64],
+    out_ptr: *mut i16,
+    stride: usize,
 ) {
     unsafe {
         let ptr = in_vector.as_ptr();
@@ -436,12 +545,12 @@ unsafe fn idct_neon_impl<const CHECK_DC: bool>(
         let r0_ac_lo = vsetq_lane_s32::<0>(0, r0.0);
         let bot_or = vorrq_s32(
             vorrq_s32(vorrq_s32(r4.0, r4.1), vorrq_s32(r5.0, r5.1)),
-            vorrq_s32(vorrq_s32(r6.0, r6.1), vorrq_s32(r7.0, r7.1))
+            vorrq_s32(vorrq_s32(r6.0, r6.1), vorrq_s32(r7.0, r7.1)),
         );
         if CHECK_DC {
             let top_ac_or = vorrq_s32(
                 vorrq_s32(vorrq_s32(r0_ac_lo, r0.1), vorrq_s32(r1.0, r1.1)),
-                vorrq_s32(vorrq_s32(r2.0, r2.1), vorrq_s32(r3.0, r3.1))
+                vorrq_s32(vorrq_s32(r2.0, r2.1), vorrq_s32(r3.0, r3.1)),
             );
             if vmaxvq_u32(vreinterpretq_u32_s32(vorrq_s32(bot_or, top_ac_or))) == 0 {
                 let coeff = ((in_vector[0].wrapping_add(1028)) >> 3).clamp(0, 255) as i16;
@@ -479,8 +588,8 @@ unsafe fn idct_neon_impl<const CHECK_DC: bool>(
         let bot_lo_zero = vget_lane_u64::<0>(vreinterpret_u64_s16(vget_low_s16(bot_or_16))) == 0;
         let left_ac_zero = vget_lane_u64::<0>(vreinterpret_u64_s16(vget_low_s16(all_ac_16))) == 0;
         let right_ac_zero = vget_lane_u64::<0>(vreinterpret_u64_s16(vget_high_s16(all_ac_16))) == 0;
-        let right_zero = right_ac_zero
-            && vget_lane_u64::<0>(vreinterpret_u64_s16(vget_high_s16(m0))) == 0;
+        let right_zero =
+            right_ac_zero && vget_lane_u64::<0>(vreinterpret_u64_s16(vget_high_s16(m0))) == 0;
 
         let (fc0, fc1) = load_full_consts();
 
@@ -495,7 +604,7 @@ unsafe fn idct_neon_impl<const CHECK_DC: bool>(
                 vget_low_s16(m2),
                 vget_low_s16(m3),
                 sc0,
-                sc1
+                sc1,
             )
         } else {
             idct_pass1_4_factored(
@@ -508,7 +617,7 @@ unsafe fn idct_neon_impl<const CHECK_DC: bool>(
                 vget_low_s16(m6),
                 vget_low_s16(m7),
                 fc0,
-                fc1
+                fc1,
             )
         };
 
@@ -530,7 +639,7 @@ unsafe fn idct_neon_impl<const CHECK_DC: bool>(
                 vget_high_s16(m2),
                 vget_high_s16(m3),
                 sc0,
-                sc1
+                sc1,
             )
         } else {
             idct_pass1_4_factored(
@@ -543,7 +652,7 @@ unsafe fn idct_neon_impl<const CHECK_DC: bool>(
                 vget_high_s16(m6),
                 vget_high_s16(m7),
                 fc0,
-                fc1
+                fc1,
             )
         };
 
@@ -555,7 +664,7 @@ unsafe fn idct_neon_impl<const CHECK_DC: bool>(
             vcombine_s16(p_lo[4], p_hi[4]),
             vcombine_s16(p_lo[5], p_hi[5]),
             vcombine_s16(p_lo[6], p_hi[6]),
-            vcombine_s16(p_lo[7], p_hi[7])
+            vcombine_s16(p_lo[7], p_hi[7]),
         );
 
         idct_pass2_4_factored_store(
@@ -570,7 +679,7 @@ unsafe fn idct_neon_impl<const CHECK_DC: bool>(
             fc0,
             fc1,
             out_ptr,
-            stride
+            stride,
         );
         idct_pass2_4_factored_store(
             vget_high_s16(q[0]),
@@ -584,7 +693,7 @@ unsafe fn idct_neon_impl<const CHECK_DC: bool>(
             fc0,
             fc1,
             out_ptr.add(4 * stride),
-            stride
+            stride,
         );
     }
 }

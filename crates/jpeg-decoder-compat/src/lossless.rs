@@ -24,30 +24,31 @@ use crate::marker::Marker;
 
 // Unlike the DCT lookahead reader, this reader never synthesizes entropy bits.
 struct LosslessBits {
-    byte:      u8,
-    remaining: u8
+    byte: u8,
+    remaining: u8,
 }
 
 struct History {
-    previous:    Vec<u16>,
-    current:     Vec<u16>,
-    differences: Vec<i32>
+    previous: Vec<u16>,
+    current: Vec<u16>,
+    differences: Vec<i32>,
 }
 
 enum Entropy {
     Huffman(LosslessBits),
     #[cfg(feature = "arith")]
-    Arithmetic(Box<crate::lossless_arith::LosslessArithmetic>)
+    Arithmetic(Box<crate::lossless_arith::LosslessArithmetic>),
 }
 
 impl Entropy {
     fn marker<T: ZByteReaderTrait>(
-        &mut self, reader: &mut ZReader<T>
+        &mut self,
+        reader: &mut ZReader<T>,
     ) -> Result<Marker, DecodeErrors> {
         match self {
             Self::Huffman(bits) => bits.marker(reader),
             #[cfg(feature = "arith")]
-            Self::Arithmetic(bits) => bits.marker(reader)
+            Self::Arithmetic(bits) => bits.marker(reader),
         }
     }
 
@@ -55,13 +56,17 @@ impl Entropy {
         match self {
             Self::Huffman(_) => {}
             #[cfg(feature = "arith")]
-            Self::Arithmetic(bits) => bits.restart()
+            Self::Arithmetic(bits) => bits.restart(),
         }
     }
 
     fn difference<T: ZByteReaderTrait>(
-        &mut self, reader: &mut ZReader<T>, tables: &EntropyTables, selector: usize, left: i32,
-        above: i32
+        &mut self,
+        reader: &mut ZReader<T>,
+        tables: &EntropyTables,
+        selector: usize,
+        left: i32,
+        above: i32,
     ) -> Result<i32, DecodeErrors> {
         match self {
             Self::Huffman(bits) => {
@@ -70,7 +75,7 @@ impl Entropy {
                     .get(selector)
                     .and_then(Option::as_ref)
                     .ok_or(DecodeErrors::FormatStatic(
-                        "Missing lossless JPEG Huffman table"
+                        "Missing lossless JPEG Huffman table",
                     ))?;
                 let _ = (left, above);
                 bits.difference(reader, table)
@@ -82,7 +87,7 @@ impl Entropy {
                         .dc_arithmetic
                         .get(selector)
                         .ok_or(DecodeErrors::FormatStatic(
-                            "Invalid lossless arithmetic conditioning selector"
+                            "Invalid lossless arithmetic conditioning selector",
                         ))?;
                 bits.difference(reader, selector, table, left, above)
             }
@@ -108,7 +113,11 @@ fn prediction_allocation_overflow_is_an_error() {
 
 fn predict(history: &History, x: usize, first_row: bool, initial: i32, selector: u8) -> i32 {
     if first_row {
-        return if x == 0 { initial } else { i32::from(history.current[x - 1]) };
+        return if x == 0 {
+            initial
+        } else {
+            i32::from(history.current[x - 1])
+        };
     }
     let b = i32::from(history.previous[x]);
     if x == 0 {
@@ -124,7 +133,7 @@ fn predict(history: &History, x: usize, first_row: bool, initial: i32, selector:
         5 => a + ((b - c) >> 1),
         6 => b + ((a - c) >> 1),
         7 => (a + b) >> 1,
-        _ => unreachable!("SOS validates the predictor")
+        _ => unreachable!("SOS validates the predictor"),
     }
 }
 
@@ -134,7 +143,7 @@ impl LosslessBits {
             self.byte = reader.read_u8_err()?;
             if self.byte == 0xff && reader.read_u8_err()? != 0 {
                 return Err(DecodeErrors::FormatStatic(
-                    "Premature marker in lossless JPEG scan"
+                    "Premature marker in lossless JPEG scan",
                 ));
             }
             self.remaining = 8;
@@ -144,7 +153,9 @@ impl LosslessBits {
     }
 
     fn difference<T: ZByteReaderTrait>(
-        &mut self, reader: &mut ZReader<T>, table: &HuffmanTable
+        &mut self,
+        reader: &mut ZReader<T>,
+        table: &HuffmanTable,
     ) -> Result<i32, DecodeErrors> {
         let mut code = 0;
         for length in 1..=16 {
@@ -170,17 +181,18 @@ impl LosslessBits {
             }
         }
         Err(DecodeErrors::HuffmanDecode(
-            "Invalid lossless Huffman code".to_string()
+            "Invalid lossless Huffman code".to_string(),
         ))
     }
 
     fn marker<T: ZByteReaderTrait>(
-        &mut self, reader: &mut ZReader<T>
+        &mut self,
+        reader: &mut ZReader<T>,
     ) -> Result<Marker, DecodeErrors> {
         self.remaining = 0;
         if reader.read_u8_err()? != 0xff {
             return Err(DecodeErrors::FormatStatic(
-                "Expected marker after lossless JPEG entropy"
+                "Expected marker after lossless JPEG entropy",
             ));
         }
         let mut byte = reader.read_u8_err()?;
@@ -190,7 +202,7 @@ impl LosslessBits {
         Marker::from_u8(byte)
             .filter(|marker| !matches!(marker, Marker::UNKNOWN(_)))
             .ok_or(DecodeErrors::FormatStatic(
-                "Invalid marker after lossless JPEG entropy"
+                "Invalid marker after lossless JPEG entropy",
             ))
     }
 }
@@ -216,31 +228,31 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
         if self.info.height == 0 || self.dnl_image {
             return Err(DecodeErrors::FormatStatic(
-                "Lossless JPEG with DNL is not supported"
+                "Lossless JPEG with DNL is not supported",
             ));
         }
         for component in &self.components {
             if component.quantization_table_number != 0 || component.ac_huff_table != 0 {
                 return Err(DecodeErrors::FormatStatic(
-                    "Lossless JPEG requires zero quantization and AC table selectors"
+                    "Lossless JPEG requires zero quantization and AC table selectors",
                 ));
             }
             if component.dc_huff_table >= 4 {
                 return Err(DecodeErrors::FormatStatic(
-                    "Invalid lossless entropy table selector"
+                    "Invalid lossless entropy table selector",
                 ));
             }
             if !self.is_arithmetic
                 && self.entropy_tables.dc_huffman[component.dc_huff_table].is_none()
             {
                 return Err(DecodeErrors::FormatStatic(
-                    "Missing lossless JPEG Huffman table"
+                    "Missing lossless JPEG Huffman table",
                 ));
             }
         }
         if self.restart_interval % usize::from(self.info.width) != 0 {
             return Err(DecodeErrors::FormatStatic(
-                "Lossless JPEG restart interval must contain whole rows"
+                "Lossless JPEG restart interval must contain whole rows",
             ));
         }
         if self.input_colorspace == ColorSpace::RGB
@@ -250,7 +262,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             )
         {
             return Err(DecodeErrors::FormatStatic(
-                "Unsupported lossless RGB output colorspace"
+                "Unsupported lossless RGB output colorspace",
             ));
         }
         if !((count == 3 && self.options.jpeg_get_out_colorspace() == ColorSpace::YCbCr)
@@ -265,7 +277,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             ))
         {
             return Err(DecodeErrors::FormatStatic(
-                "Unsupported lossless JPEG output colorspace"
+                "Unsupported lossless JPEG output colorspace",
             ));
         }
         Ok(())
@@ -325,7 +337,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     &planes[1],
                     &planes[2],
                     &mut converted,
-                    &mut position
+                    &mut position,
                 );
                 destination.copy_from_slice(&converted[..destination.len()]);
             }
@@ -341,17 +353,21 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             .components
             .iter()
             .map(|_| {
-                let differences = if self.is_arithmetic { row(width)? } else { Vec::new() };
+                let differences = if self.is_arithmetic {
+                    row(width)?
+                } else {
+                    Vec::new()
+                };
                 Ok(History {
                     previous: row(width)?,
                     current: row(width)?,
-                    differences
+                    differences,
                 })
             })
             .collect::<Result<Vec<_>, DecodeErrors>>()?;
         let mut bits = Entropy::Huffman(LosslessBits {
-            byte:      0,
-            remaining: 0
+            byte: 0,
+            remaining: 0,
         });
         #[cfg(feature = "arith")]
         if self.is_arithmetic {
@@ -373,7 +389,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             {
                 if bits.marker(&mut self.stream)? != Marker::RST(next_restart) {
                     return Err(DecodeErrors::FormatStatic(
-                        "Incorrect lossless JPEG restart sequence"
+                        "Incorrect lossless JPEG restart sequence",
                     ));
                 }
                 next_restart = (next_restart + 1) & 7;
@@ -389,13 +405,17 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     let history = &mut histories[component];
                     let prediction =
                         predict(history, x, y == interval_start, initial, self.spec_start);
-                    let above = if self.is_arithmetic { history.differences[x] } else { 0 };
+                    let above = if self.is_arithmetic {
+                        history.differences[x]
+                    } else {
+                        0
+                    };
                     let difference = bits.difference(
                         &mut self.stream,
                         &self.entropy_tables,
                         self.components[component].dc_huff_table,
                         left[component],
-                        above
+                        above,
                     )?;
                     if self.is_arithmetic {
                         history.differences[x] = difference;
@@ -407,7 +427,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
             self.write_lossless_row(
                 &histories,
-                &mut output[row_start * channels..(row_start + width) * channels]
+                &mut output[row_start * channels..(row_start + width) * channels],
             );
             self.pixels_decoded = (row_start + width) * channels;
             for history in &mut histories {
@@ -420,7 +440,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 Ok(marker @ (Marker::APP(_) | Marker::COM)) => self.parse_marker_inner(marker)?,
                 Ok(_) => {
                     return Err(DecodeErrors::FormatStatic(
-                        "Unexpected marker after lossless JPEG scan"
+                        "Unexpected marker after lossless JPEG scan",
                     ))
                 }
                 Err(error) if error.is_recoverable_eof() && !self.scan_eof_is_error() => {
@@ -429,7 +449,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     );
                     return Ok(());
                 }
-                Err(error) => return Err(error)
+                Err(error) => return Err(error),
             }
         }
     }

@@ -27,13 +27,13 @@ pub struct HuffmanTable {
     /// offset for codes of length k
     /// Answers the question, where do code-lengths of length k end
     /// Element 0 is unused
-    pub(crate) offset:  [i32; 18],
+    pub(crate) offset: [i32; 18],
     /// lookup table for fast decoding
     ///
     /// top  bits above HUFF_LOOKAHEAD contain the code length.
     ///
     /// Lower (8) bits contain the symbol in order of increasing code length.
-    pub(crate) lookup:  [i32; 1 << HUFF_LOOKAHEAD],
+    pub(crate) lookup: [i32; 1 << HUFF_LOOKAHEAD],
 
     /// A table which can be used to decode small AC coefficients and
     /// do an equivalent of receive_extend
@@ -44,18 +44,22 @@ pub struct HuffmanTable {
     /// \# number of symbols with codes of length `k` bits
     // bits[0] is unused
     /// Symbols in order of increasing code length
-    pub(crate) values: [u8; 256]
+    pub(crate) values: [u8; 256],
 }
 
 impl HuffmanTable {
     pub fn new(
-        codes: &[u8; 17], values: [u8; 256], is_dc: bool, is_progressive: bool
+        codes: &[u8; 17],
+        values: [u8; 256],
+        is_dc: bool,
+        is_progressive: bool,
     ) -> Result<HuffmanTable, DecodeErrors> {
         Self::new_with_dc_symbol_limit(codes, values, is_dc, is_progressive, 15)
     }
 
     pub(crate) fn new_lossless(
-        codes: &[u8; 17], values: [u8; 256]
+        codes: &[u8; 17],
+        values: [u8; 256],
     ) -> Result<HuffmanTable, DecodeErrors> {
         Self::new_with_dc_symbol_limit(codes, values, true, false, 16)
     }
@@ -68,8 +72,11 @@ impl HuffmanTable {
     }
 
     fn new_with_dc_symbol_limit(
-        codes: &[u8; 17], values: [u8; 256], is_dc: bool, is_progressive: bool,
-        dc_symbol_limit: u8
+        codes: &[u8; 17],
+        values: [u8; 256],
+        is_dc: bool,
+        is_progressive: bool,
+        dc_symbol_limit: u8,
     ) -> Result<HuffmanTable, DecodeErrors> {
         let too_long_code = (i32::from(HUFF_LOOKAHEAD) + 1) << HUFF_LOOKAHEAD;
         let mut p = HuffmanTable {
@@ -77,7 +84,7 @@ impl HuffmanTable {
             offset: [0; 18],
             lookup: [too_long_code; 1 << HUFF_LOOKAHEAD],
             values,
-            ac_lookup: None
+            ac_lookup: None,
         };
 
         p.make_derived_table(is_dc, is_progressive, codes, dc_symbol_limit)?;
@@ -88,7 +95,10 @@ impl HuffmanTable {
     /// Create a new huffman tables with values that aren't fixed
     /// used by fill_mjpeg_tables
     pub fn new_unfilled(
-        codes: &[u8; 17], values: &[u8], is_dc: bool, is_progressive: bool
+        codes: &[u8; 17],
+        values: &[u8],
+        is_dc: bool,
+        is_progressive: bool,
     ) -> Result<HuffmanTable, DecodeErrors> {
         let mut buf = [0; 256];
         buf[..values.len()].copy_from_slice(values);
@@ -104,10 +114,14 @@ impl HuffmanTable {
         clippy::cast_sign_loss,
         clippy::too_many_lines,
         clippy::needless_range_loop,
-        clippy::explicit_counter_loop,
+        clippy::explicit_counter_loop
     )]
     fn make_derived_table(
-        &mut self, is_dc: bool, _is_progressive: bool, bits: &[u8; 17], dc_symbol_limit: u8
+        &mut self,
+        is_dc: bool,
+        _is_progressive: bool,
+        bits: &[u8; 17],
+        dc_symbol_limit: u8,
     ) -> Result<(), DecodeErrors> {
         // build a list of code size
         let mut huff_size = [0; 257];
@@ -238,8 +252,10 @@ impl HuffmanTable {
 
                     if mag_bits != 0 && (len + mag_bits) <= i16::from(HUFF_LOOKAHEAD) {
                         // magnitude code followed by receive_extend code
-                        let mut k = ((((i as u16) << (len as u8)) & ((1_u16 << HUFF_LOOKAHEAD) - 1))
-                            >> (HUFF_LOOKAHEAD - (mag_bits as u8))) as i16;
+                        let mut k = ((((i as u16) << (len as u8))
+                            & ((1_u16 << HUFF_LOOKAHEAD) - 1))
+                            >> (HUFF_LOOKAHEAD - (mag_bits as u8)))
+                            as i16;
                         let m = 1 << (mag_bits - 1);
 
                         if k < m {

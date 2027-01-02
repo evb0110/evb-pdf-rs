@@ -89,17 +89,17 @@ impl<F: Fn() -> bool + Send + Sync> CancelCheck for F {
 /// borrows `&mut self`. When no check is set it holds `None`, so polling is a
 /// single predicted branch.
 pub(crate) struct Debounced {
-    check:     Option<Arc<dyn CancelCheck>>,
-    interval:  usize,
-    countdown: usize
+    check: Option<Arc<dyn CancelCheck>>,
+    interval: usize,
+    countdown: usize,
 }
 
 impl Debounced {
     pub(crate) fn new(check: Option<Arc<dyn CancelCheck>>, interval: usize) -> Debounced {
         Debounced {
-            check:     check.filter(|c| c.may_cancel()),
-            interval:  interval.max(1),
-            countdown: 0
+            check: check.filter(|c| c.may_cancel()),
+            interval: interval.max(1),
+            countdown: 0,
         }
     }
 

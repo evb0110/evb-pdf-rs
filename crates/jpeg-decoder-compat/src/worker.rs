@@ -5,10 +5,14 @@
  *
  * You can redistribute it or modify it under terms of the MIT, Apache License or Zlib license
  */
-#![allow(clippy::cast_sign_loss,clippy::cast_possible_wrap,clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::cast_possible_truncation
+)]
 use alloc::{format, vec};
-use core::convert::TryInto;
 use core::cmp::min;
+use core::convert::TryInto;
 
 use zune_core::colorspace::ColorSpace;
 
@@ -33,9 +37,14 @@ fn blinn_8x8(in_val: u8, y: u8) -> u8 {
     clippy::too_many_arguments
 )]
 pub(crate) fn color_convert(
-    unprocessed: &[&[i16]; MAX_COMPONENTS], color_convert_16: ColorConvert16Ptr,
-    color_convert_row: Option<ColorConvertRowPtr>, input_colorspace: ColorSpace,
-    output_colorspace: ColorSpace, output: &mut [u8], width: usize, padded_width: usize
+    unprocessed: &[&[i16]; MAX_COMPONENTS],
+    color_convert_16: ColorConvert16Ptr,
+    color_convert_row: Option<ColorConvertRowPtr>,
+    input_colorspace: ColorSpace,
+    output_colorspace: ColorSpace,
+    output: &mut [u8],
+    width: usize,
+    padded_width: usize,
 ) -> Result<(), DecodeErrors> {
     if input_colorspace.num_components() == 3 && input_colorspace == output_colorspace {
         // sort things like RGB to RGB conversion
@@ -53,7 +62,7 @@ pub(crate) fn color_convert(
         }
         (
             ColorSpace::YCbCr,
-            ColorSpace::RGB | ColorSpace::RGBA | ColorSpace::BGR | ColorSpace::BGRA
+            ColorSpace::RGB | ColorSpace::RGBA | ColorSpace::BGR | ColorSpace::BGRA,
         ) => {
             color_convert_ycbcr(
                 unprocessed,
@@ -62,7 +71,7 @@ pub(crate) fn color_convert(
                 output_colorspace,
                 color_convert_16,
                 color_convert_row,
-                output
+                output,
             );
         }
         (ColorSpace::YCCK, ColorSpace::RGB) => {
@@ -73,7 +82,7 @@ pub(crate) fn color_convert(
                 output_colorspace,
                 color_convert_16,
                 color_convert_row,
-                output
+                output,
             );
         }
 
@@ -85,7 +94,7 @@ pub(crate) fn color_convert(
                 output_colorspace,
                 color_convert_16,
                 color_convert_row,
-                output
+                output,
             );
         }
         (ColorSpace::YCCK, ColorSpace::CMYK) => {
@@ -95,7 +104,7 @@ pub(crate) fn color_convert(
                 padded_width,
                 color_convert_16,
                 color_convert_row,
-                output
+                output,
             );
         }
         (ColorSpace::CMYK, ColorSpace::RGB) => {
@@ -112,7 +121,7 @@ pub(crate) fn color_convert(
                 width,
                 padded_width,
                 output,
-                n.get() as usize
+                n.get() as usize,
             );
         }
         (ColorSpace::MultiBand(n), _) if n.get() != 2 => {
@@ -152,7 +161,10 @@ pub(crate) fn color_convert(
 }
 
 fn convert_luma_to_rgb(
-    mcu_block: &[&[i16]; MAX_COMPONENTS], width: usize, padded_width: usize, output: &mut [u8]
+    mcu_block: &[&[i16]; MAX_COMPONENTS],
+    width: usize,
+    padded_width: usize,
+    output: &mut [u8],
 ) {
     for (pix_w, y_w) in output
         .chunks_exact_mut(width * 3)
@@ -166,7 +178,10 @@ fn convert_luma_to_rgb(
     }
 }
 fn convert_luma_to_rgba(
-    mcu_block: &[&[i16]; MAX_COMPONENTS], width: usize, padded_width: usize, output: &mut [u8]
+    mcu_block: &[&[i16]; MAX_COMPONENTS],
+    width: usize,
+    padded_width: usize,
+    output: &mut [u8],
 ) {
     for (pix_w, y_w) in output
         .chunks_exact_mut(width * 4)
@@ -184,7 +199,10 @@ fn convert_luma_to_rgba(
 /// if necessary
 #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 fn copy_removing_padding(
-    mcu_block: &[&[i16]; MAX_COMPONENTS], width: usize, padded_width: usize, output: &mut [u8]
+    mcu_block: &[&[i16]; MAX_COMPONENTS],
+    width: usize,
+    padded_width: usize,
+    output: &mut [u8],
 ) {
     for (((pix_w, c_w), m_w), y_w) in output
         .chunks_exact_mut(width * 3)
@@ -201,7 +219,10 @@ fn copy_removing_padding(
 }
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn copy_removing_padding_4x(
-    mcu_block: &[&[i16]; MAX_COMPONENTS], width: usize, padded_width: usize, output: &mut [u8]
+    mcu_block: &[&[i16]; MAX_COMPONENTS],
+    width: usize,
+    padded_width: usize,
+    output: &mut [u8],
 ) {
     for ((((pix_w, c_w), m_w), y_w), k_w) in output
         .chunks_exact_mut(width * 4)
@@ -226,8 +247,11 @@ fn copy_removing_padding_4x(
 }
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn copy_removing_padding_generic(
-    mcu_block: &[&[i16]; MAX_COMPONENTS], width: usize, padded_width: usize, output: &mut [u8],
-    channels: usize
+    mcu_block: &[&[i16]; MAX_COMPONENTS],
+    width: usize,
+    padded_width: usize,
+    output: &mut [u8],
+    channels: usize,
 ) {
     match channels {
         // just do 2 for now
@@ -243,15 +267,19 @@ fn copy_removing_padding_generic(
                 }
             }
         }
-        _ => unreachable!()
+        _ => unreachable!(),
     }
 }
 /// Convert YCCK image to rgb
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn color_convert_ycck_to_rgb<const NUM_COMPONENTS: usize>(
-    mcu_block: &[&[i16]; MAX_COMPONENTS], width: usize, padded_width: usize,
-    output_colorspace: ColorSpace, color_convert_16: ColorConvert16Ptr,
-    color_convert_row: Option<ColorConvertRowPtr>, output: &mut [u8]
+    mcu_block: &[&[i16]; MAX_COMPONENTS],
+    width: usize,
+    padded_width: usize,
+    output_colorspace: ColorSpace,
+    color_convert_16: ColorConvert16Ptr,
+    color_convert_row: Option<ColorConvertRowPtr>,
+    output: &mut [u8],
 ) {
     color_convert_ycbcr(
         mcu_block,
@@ -260,7 +288,7 @@ fn color_convert_ycck_to_rgb<const NUM_COMPONENTS: usize>(
         output_colorspace,
         color_convert_16,
         color_convert_row,
-        output
+        output,
     );
     for (pix_w, m_w) in output
         .chunks_exact_mut(width * NUM_COMPONENTS)
@@ -288,9 +316,12 @@ fn color_convert_ycck_to_rgb<const NUM_COMPONENTS: usize>(
 /// the channels wrongly.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn color_convert_ycck_to_cmyk(
-    mcu_block: &[&[i16]; MAX_COMPONENTS], width: usize, padded_width: usize,
-    color_convert_16: ColorConvert16Ptr, color_convert_row: Option<ColorConvertRowPtr>,
-    output: &mut [u8]
+    mcu_block: &[&[i16]; MAX_COMPONENTS],
+    width: usize,
+    padded_width: usize,
+    color_convert_16: ColorConvert16Ptr,
+    color_convert_row: Option<ColorConvertRowPtr>,
+    output: &mut [u8],
 ) {
     let mut rgb = vec![0_u8; width * 3 * (output.len() / (width * 4))];
     color_convert_ycbcr(
@@ -300,14 +331,18 @@ fn color_convert_ycck_to_cmyk(
         ColorSpace::RGB,
         color_convert_16,
         color_convert_row,
-        &mut rgb
+        &mut rgb,
     );
     for ((pix_w, rgb_w), k_w) in output
         .chunks_exact_mut(width * 4)
         .zip(rgb.chunks_exact(width * 3))
         .zip(mcu_block[3].chunks_exact(padded_width))
     {
-        for ((pix, src), k) in pix_w.chunks_exact_mut(4).zip(rgb_w.chunks_exact(3)).zip(k_w) {
+        for ((pix, src), k) in pix_w
+            .chunks_exact_mut(4)
+            .zip(rgb_w.chunks_exact(3))
+            .zip(k_w)
+        {
             pix[0] = 255 - src[0];
             pix[1] = 255 - src[1];
             pix[2] = 255 - src[2];
@@ -318,7 +353,10 @@ fn color_convert_ycck_to_cmyk(
 
 #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 fn color_convert_cymk_to_rgb<const NUM_COMPONENTS: usize>(
-    mcu_block: &[&[i16]; MAX_COMPONENTS], width: usize, padded_width: usize, output: &mut [u8]
+    mcu_block: &[&[i16]; MAX_COMPONENTS],
+    width: usize,
+    padded_width: usize,
+    output: &mut [u8],
 ) {
     for ((((pix_w, c_w), m_w), y_w), k_w) in output
         .chunks_exact_mut(width * NUM_COMPONENTS)
@@ -357,9 +395,13 @@ fn color_convert_cymk_to_rgb<const NUM_COMPONENTS: usize>(
     clippy::unwrap_used
 )]
 fn color_convert_ycbcr(
-    mcu_block: &[&[i16]; MAX_COMPONENTS], width: usize, padded_width: usize,
-    output_colorspace: ColorSpace, color_convert_16: ColorConvert16Ptr,
-    color_convert_row: Option<ColorConvertRowPtr>, output: &mut [u8]
+    mcu_block: &[&[i16]; MAX_COMPONENTS],
+    width: usize,
+    padded_width: usize,
+    output_colorspace: ColorSpace,
+    color_convert_16: ColorConvert16Ptr,
+    color_convert_row: Option<ColorConvertRowPtr>,
+    output: &mut [u8],
 ) {
     let num_components = output_colorspace.num_components();
 
@@ -413,7 +455,7 @@ fn color_convert_ycbcr(
                 cb.try_into().unwrap(),
                 cr.try_into().unwrap(),
                 out_c,
-                &mut 0
+                &mut 0,
             );
         }
         if width % 16 != 0 {
@@ -432,7 +474,7 @@ fn color_convert_ycbcr(
                     cb.try_into().unwrap(),
                     cr.try_into().unwrap(),
                     &mut temp,
-                    &mut 0
+                    &mut 0,
                 );
             }
 
@@ -447,8 +489,11 @@ fn color_convert_ycbcr(
 }
 
 pub(crate) fn upsample(
-    component: &mut Components, mcu_height: usize, i: usize, upsampler_scratch_space: &mut [i16],
-    has_vertical_sample: bool
+    component: &mut Components,
+    mcu_height: usize,
+    i: usize,
+    upsampler_scratch_space: &mut [i16],
+    has_vertical_sample: bool,
 ) -> Result<(), DecodeErrors> {
     // Components the output colorspace does not use are not decoded (their raw_coeff stays
     // empty), so they have nothing to up-sample or carry over.
@@ -514,7 +559,7 @@ pub(crate) fn upsample(
             if component.raw_coeff.len() != stop_offset * stride {
                 // slice would panic below
                 return Err(DecodeErrors::FormatStatic(
-                    "Invalid component dimensions, would panic"
+                    "Invalid component dimensions, would panic",
                 ));
             }
             for (pos, curr_row) in component
@@ -576,7 +621,7 @@ pub(crate) fn upsample(
                         row_up,
                         row_down,
                         upsampler_scratch_space,
-                        dest
+                        dest,
                     );
                 }
             }
@@ -634,12 +679,13 @@ pub(crate) fn upsample(
 
             if has_vertical_sample {
                 let length = component.first_row_upsample_dest.len();
-                let start = dest_coeff
-                    .len()
-                    .checked_sub(length)
-                    .ok_or(DecodeErrors::FormatStatic(
-                        "Generic upsample destination is too small",
-                    ))?;
+                let start =
+                    dest_coeff
+                        .len()
+                        .checked_sub(length)
+                        .ok_or(DecodeErrors::FormatStatic(
+                            "Generic upsample destination is too small",
+                        ))?;
                 component
                     .first_row_upsample_dest
                     .copy_from_slice(&dest_coeff[start..]);
@@ -694,7 +740,7 @@ mod color_row_tests {
                 ColorSpace::RGB,
                 ColorSpace::BGR,
                 ColorSpace::RGBA,
-                ColorSpace::BGRA
+                ColorSpace::BGRA,
             ] {
                 for use_simd in [false, true] {
                     let options = DecoderOptions::default().set_use_unsafe(use_simd);
@@ -717,7 +763,7 @@ mod color_row_tests {
                         format,
                         block,
                         Some(observed),
-                        &mut actual
+                        &mut actual,
                     );
                     let reference_options = options.set_use_unsafe(false);
                     let reference_block =
@@ -729,7 +775,7 @@ mod color_row_tests {
                         format,
                         reference_block,
                         None,
-                        &mut expected
+                        &mut expected,
                     );
                     CALLS.with(|count| {
                         assert_eq!(count.get(), if width >= 16 { 3 } else { 0 });
@@ -753,7 +799,7 @@ mod color_row_tests {
                 ColorSpace::RGB,
                 ColorSpace::BGR,
                 ColorSpace::RGBA,
-                ColorSpace::BGRA
+                ColorSpace::BGRA,
             ] {
                 let mut actual = vec![0xa5; width * format.num_components() * 3 + 11];
                 let mut expected = actual.clone();
@@ -761,8 +807,8 @@ mod color_row_tests {
                     (DecoderOptions::default(), &mut actual),
                     (
                         DecoderOptions::default().set_use_unsafe(false),
-                        &mut expected
-                    )
+                        &mut expected,
+                    ),
                 ] {
                     color_convert_ycbcr(
                         &planes,
@@ -771,7 +817,7 @@ mod color_row_tests {
                         format,
                         choose_ycbcr_to_rgb_convert_func(format, &options).unwrap(),
                         choose_ycbcr_to_rgb_row_func(format, &options),
-                        out
+                        out,
                     );
                 }
                 assert_eq!(actual, expected, "width {width}, format {format:?}");
@@ -785,7 +831,11 @@ mod color_row_tests {
         use core::sync::atomic::{AtomicUsize, Ordering};
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         fn converter(
-            _: &[i16; 16], _: &[i16; 16], _: &[i16; 16], out: &mut [u8], offset: &mut usize
+            _: &[i16; 16],
+            _: &[i16; 16],
+            _: &[i16; 16],
+            out: &mut [u8],
+            offset: &mut usize,
         ) {
             CALLS.fetch_add(1, Ordering::Relaxed);
             out[*offset..*offset + 48].fill(42);
@@ -804,7 +854,7 @@ mod color_row_tests {
                 ColorSpace::RGB,
                 converter,
                 None,
-                &mut out
+                &mut out,
             );
             assert_eq!(CALLS.load(Ordering::Relaxed), width.div_ceil(16));
             assert!(out.iter().all(|&byte| byte == 42));

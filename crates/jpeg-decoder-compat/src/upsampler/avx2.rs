@@ -11,18 +11,29 @@ use core::arch::x86::*;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use core::arch::x86_64::*;
 
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+))]
 #[target_feature(enable = "avx2")]
 pub unsafe fn upsample_horizontal_avx2(
-    input: &[i16], _in_near: &[i16], _in_far: &[i16], _scratch: &mut [i16], output: &mut [i16]
+    input: &[i16],
+    _in_near: &[i16],
+    _in_far: &[i16],
+    _scratch: &mut [i16],
+    output: &mut [i16],
 ) {
     unsafe { upsample_horizontal_filtered::<2, 1, 2>(input, output) }
 }
 
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+))]
 #[target_feature(enable = "avx2")]
 unsafe fn upsample_horizontal_filtered<const SHIFT: i32, const EVEN: i16, const ODD: i16>(
-    input: &[i16], output: &mut [i16]
+    input: &[i16],
+    output: &mut [i16],
 ) {
     assert_eq!(input.len() * 2, output.len());
     assert!(input.len() > 2);
@@ -55,10 +66,14 @@ unsafe fn upsample_horizontal_filtered<const SHIFT: i32, const EVEN: i16, const 
         };
 
         let v_common = _mm256_mullo_epi16(v_curr, v_three);
-        let v_even = _mm256_srai_epi16::<SHIFT>(
-            _mm256_add_epi16(_mm256_add_epi16(v_common, v_prev), v_even_bias));
-        let v_odd = _mm256_srai_epi16::<SHIFT>(
-            _mm256_add_epi16(_mm256_add_epi16(v_common, v_next), v_odd_bias));
+        let v_even = _mm256_srai_epi16::<SHIFT>(_mm256_add_epi16(
+            _mm256_add_epi16(v_common, v_prev),
+            v_even_bias,
+        ));
+        let v_odd = _mm256_srai_epi16::<SHIFT>(_mm256_add_epi16(
+            _mm256_add_epi16(v_common, v_next),
+            v_odd_bias,
+        ));
 
         let v_res_1 = _mm256_unpacklo_epi16(v_even, v_odd);
         let v_res_2 = _mm256_unpackhi_epi16(v_even, v_odd);
@@ -94,18 +109,31 @@ unsafe fn upsample_horizontal_filtered<const SHIFT: i32, const EVEN: i16, const 
     output[output.len() - 1] = (4 * input[len - 1] + ODD) >> SHIFT;
 }
 
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+))]
 #[target_feature(enable = "avx2")]
 pub unsafe fn upsample_vertical_avx2(
-    input: &[i16], in_near: &[i16], in_far: &[i16], _scratch: &mut [i16], output: &mut [i16]
+    input: &[i16],
+    in_near: &[i16],
+    in_far: &[i16],
+    _scratch: &mut [i16],
+    output: &mut [i16],
 ) {
     unsafe { upsample_vertical_filtered::<true>(input, in_near, in_far, output) }
 }
 
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+))]
 #[target_feature(enable = "avx2")]
 unsafe fn upsample_vertical_filtered<const ROUND: bool>(
-    input: &[i16], in_near: &[i16], in_far: &[i16], output: &mut [i16]
+    input: &[i16],
+    in_near: &[i16],
+    in_far: &[i16],
+    output: &mut [i16],
 ) {
     assert_eq!(input.len() * 2, output.len());
     assert_eq!(in_near.len(), input.len());
@@ -143,10 +171,14 @@ unsafe fn upsample_vertical_filtered<const ROUND: bool>(
         let bottom = _mm256_add_epi16(v_common, v_far);
         let v_out_top = if ROUND {
             _mm256_srai_epi16::<2>(_mm256_add_epi16(top, v_one))
-        } else { top };
+        } else {
+            top
+        };
         let v_out_bottom = if ROUND {
             _mm256_srai_epi16::<2>(_mm256_add_epi16(bottom, v_two))
-        } else { bottom };
+        } else {
+            bottom
+        };
 
         // SAFETY: Outputs are 16 * 16 bit long, so the stores are safe.
         unsafe {
@@ -187,11 +219,18 @@ unsafe fn upsample_vertical_filtered<const ROUND: bool>(
     }
 }
 
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+))]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_lines)]
 pub unsafe fn upsample_hv_avx2(
-    input: &[i16], in_near: &[i16], in_far: &[i16], scratch_space: &mut [i16], output: &mut [i16]
+    input: &[i16],
+    in_near: &[i16],
+    in_far: &[i16],
+    scratch_space: &mut [i16],
+    output: &mut [i16],
 ) {
     assert_eq!(input.len() * 4, output.len());
     assert_eq!(in_near.len(), input.len());
@@ -244,18 +283,24 @@ pub unsafe fn upsample_hv_avx2(
         let curr_top = _mm256_alignr_epi8::<2>(mid_top, prev_top);
         let nxt_top = _mm256_alignr_epi8::<4>(mid_top, prev_top);
         let com_top = _mm256_mullo_epi16(curr_top, v_three);
-        let even_top = _mm256_srai_epi16::<4>(_mm256_add_epi16(_mm256_add_epi16(com_top, prev_top), v_even_bias));
-        let odd_top = _mm256_srai_epi16::<4>(_mm256_add_epi16(_mm256_add_epi16(com_top, nxt_top), v_odd_bias));
+        let even_top = _mm256_srai_epi16::<4>(_mm256_add_epi16(
+            _mm256_add_epi16(com_top, prev_top),
+            v_even_bias,
+        ));
+        let odd_top = _mm256_srai_epi16::<4>(_mm256_add_epi16(
+            _mm256_add_epi16(com_top, nxt_top),
+            v_odd_bias,
+        ));
         let res1_top = _mm256_unpacklo_epi16(even_top, odd_top);
         let res2_top = _mm256_unpackhi_epi16(even_top, odd_top);
         unsafe {
             _mm256_storeu_si256(
                 top_out_ptr.add(pos * 2).cast(),
-                _mm256_permute2x128_si256(res1_top, res2_top, 0x20)
+                _mm256_permute2x128_si256(res1_top, res2_top, 0x20),
             );
             _mm256_storeu_si256(
                 top_out_ptr.add(pos * 2 + 16).cast(),
-                _mm256_permute2x128_si256(res1_top, res2_top, 0x31)
+                _mm256_permute2x128_si256(res1_top, res2_top, 0x31),
             );
         }
 
@@ -263,18 +308,24 @@ pub unsafe fn upsample_hv_avx2(
         let curr_bot = _mm256_alignr_epi8::<2>(mid_bot, prev_bot);
         let nxt_bot = _mm256_alignr_epi8::<4>(mid_bot, prev_bot);
         let com_bot = _mm256_mullo_epi16(curr_bot, v_three);
-        let even_bot = _mm256_srai_epi16::<4>(_mm256_add_epi16(_mm256_add_epi16(com_bot, prev_bot), v_even_bias));
-        let odd_bot = _mm256_srai_epi16::<4>(_mm256_add_epi16(_mm256_add_epi16(com_bot, nxt_bot), v_odd_bias));
+        let even_bot = _mm256_srai_epi16::<4>(_mm256_add_epi16(
+            _mm256_add_epi16(com_bot, prev_bot),
+            v_even_bias,
+        ));
+        let odd_bot = _mm256_srai_epi16::<4>(_mm256_add_epi16(
+            _mm256_add_epi16(com_bot, nxt_bot),
+            v_odd_bias,
+        ));
         let res1_bot = _mm256_unpacklo_epi16(even_bot, odd_bot);
         let res2_bot = _mm256_unpackhi_epi16(even_bot, odd_bot);
         unsafe {
             _mm256_storeu_si256(
                 bot_out_ptr.add(pos * 2).cast(),
-                _mm256_permute2x128_si256(res1_bot, res2_bot, 0x20)
+                _mm256_permute2x128_si256(res1_bot, res2_bot, 0x20),
             );
             _mm256_storeu_si256(
                 bot_out_ptr.add(pos * 2 + 16).cast(),
-                _mm256_permute2x128_si256(res1_bot, res2_bot, 0x31)
+                _mm256_permute2x128_si256(res1_bot, res2_bot, 0x31),
             );
         }
 
@@ -306,34 +357,46 @@ pub unsafe fn upsample_hv_avx2(
         let vn_bot = _mm256_add_epi16(vn_com, vn_far);
 
         let com_top = _mm256_mullo_epi16(vc_top, v_three);
-        let even_top = _mm256_srai_epi16::<4>(_mm256_add_epi16(_mm256_add_epi16(com_top, vp_top), v_even_bias));
-        let odd_top = _mm256_srai_epi16::<4>(_mm256_add_epi16(_mm256_add_epi16(com_top, vn_top), v_odd_bias));
+        let even_top = _mm256_srai_epi16::<4>(_mm256_add_epi16(
+            _mm256_add_epi16(com_top, vp_top),
+            v_even_bias,
+        ));
+        let odd_top = _mm256_srai_epi16::<4>(_mm256_add_epi16(
+            _mm256_add_epi16(com_top, vn_top),
+            v_odd_bias,
+        ));
         let res1_top = _mm256_unpacklo_epi16(even_top, odd_top);
         let res2_top = _mm256_unpackhi_epi16(even_top, odd_top);
         unsafe {
             _mm256_storeu_si256(
                 top_out_ptr.add(last_pos * 2).cast(),
-                _mm256_permute2x128_si256(res1_top, res2_top, 0x20)
+                _mm256_permute2x128_si256(res1_top, res2_top, 0x20),
             );
             _mm256_storeu_si256(
                 top_out_ptr.add(last_pos * 2 + 16).cast(),
-                _mm256_permute2x128_si256(res1_top, res2_top, 0x31)
+                _mm256_permute2x128_si256(res1_top, res2_top, 0x31),
             );
         }
 
         let com_bot = _mm256_mullo_epi16(vc_bot, v_three);
-        let even_bot = _mm256_srai_epi16::<4>(_mm256_add_epi16(_mm256_add_epi16(com_bot, vp_bot), v_even_bias));
-        let odd_bot = _mm256_srai_epi16::<4>(_mm256_add_epi16(_mm256_add_epi16(com_bot, vn_bot), v_odd_bias));
+        let even_bot = _mm256_srai_epi16::<4>(_mm256_add_epi16(
+            _mm256_add_epi16(com_bot, vp_bot),
+            v_even_bias,
+        ));
+        let odd_bot = _mm256_srai_epi16::<4>(_mm256_add_epi16(
+            _mm256_add_epi16(com_bot, vn_bot),
+            v_odd_bias,
+        ));
         let res1_bot = _mm256_unpacklo_epi16(even_bot, odd_bot);
         let res2_bot = _mm256_unpackhi_epi16(even_bot, odd_bot);
         unsafe {
             _mm256_storeu_si256(
                 bot_out_ptr.add(last_pos * 2).cast(),
-                _mm256_permute2x128_si256(res1_bot, res2_bot, 0x20)
+                _mm256_permute2x128_si256(res1_bot, res2_bot, 0x20),
             );
             _mm256_storeu_si256(
                 bot_out_ptr.add(last_pos * 2 + 16).cast(),
-                _mm256_permute2x128_si256(res1_bot, res2_bot, 0x31)
+                _mm256_permute2x128_si256(res1_bot, res2_bot, 0x31),
             );
         }
     };
@@ -379,7 +442,7 @@ mod tests {
                                     255
                                 }
                             }
-                            _ => ((x * 79 + seed * 53) % 256) as i16
+                            _ => ((x * 79 + seed * 53) % 256) as i16,
                         })
                         .collect()
                 };
@@ -401,7 +464,7 @@ mod tests {
                                     &near,
                                     &far,
                                     &mut scratch,
-                                    reference
+                                    reference,
                                 );
                                 upsample_horizontal_avx2(&input, &near, &far, &mut [], out);
                             }
@@ -411,7 +474,7 @@ mod tests {
                                     &near,
                                     &far,
                                     &mut scratch,
-                                    reference
+                                    reference,
                                 );
                                 upsample_vertical_avx2(&input, &near, &far, &mut [], out);
                             }

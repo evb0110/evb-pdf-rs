@@ -39,14 +39,14 @@ fn progressive_input_available<B: BitStream>(stream: &B) -> bool {
 /// Estimated coefficients must never enter the scan buffers used by refinement
 /// or retry. Precision is in zigzag order; quantization is in natural order.
 struct ProgressiveSmoothing<'a> {
-    blocks:          &'a [i16],
-    stride:          usize,
-    width:           usize,
-    height:          usize,
+    blocks: &'a [i16],
+    stride: usize,
+    width: usize,
+    height: usize,
     vertical_sample: usize,
-    imcu_rows:       usize,
-    bits:            &'a [i8],
-    quantization:    &'a [i32; 64]
+    imcu_rows: usize,
+    bits: &'a [i8],
+    quantization: &'a [i32; 64],
 }
 
 impl ProgressiveSmoothing<'_> {
@@ -64,21 +64,25 @@ impl ProgressiveSmoothing<'_> {
         let imcu_row = y / self.vertical_sample;
         let block_rows = min(
             self.vertical_sample,
-            self.height - imcu_row * self.vertical_sample
+            self.height - imcu_row * self.vertical_sample,
         );
         let image_row = imcu_row * block_rows + y % self.vertical_sample;
         let image_rows = block_rows * self.imcu_rows;
         let previous = if image_row > 0 { y - 1 } else { y };
         let previous_previous = if image_row > 1 { y - 2 } else { previous };
         let next = if image_row + 1 < image_rows { y + 1 } else { y };
-        let next_next = if image_row + 2 < image_rows { y + 2 } else { next };
+        let next_next = if image_row + 2 < image_rows {
+            y + 2
+        } else {
+            next
+        };
         let rows = [previous_previous, previous, y, next, next_next];
         let columns = [
             x.saturating_sub(2),
             x.saturating_sub(1),
             x,
             min(x + 1, self.width - 1),
-            min(x + 2, self.width - 1)
+            min(x + 2, self.width - 1),
         ];
         let mut dc = [0; 25];
         for (row_index, row) in rows.into_iter().enumerate() {
@@ -87,7 +91,7 @@ impl ProgressiveSmoothing<'_> {
                     self.blocks
                         .get((row * self.stride + column) * 64)
                         .copied()
-                        .unwrap_or(0)
+                        .unwrap_or(0),
                 );
             }
         }
@@ -161,7 +165,7 @@ impl ProgressiveSmoothing<'_> {
                 dc07 - dc09 + 2 * dc12 - 2 * dc14 + dc17 - dc19,
                 dc07 - 3 * dc08 + dc09 - dc17 + 3 * dc18 - dc19,
                 dc07 - dc09 - 3 * dc12 + 3 * dc14 + dc17 - dc19,
-                dc07 + 2 * dc08 + dc09 - dc17 - 2 * dc18 - dc19
+                dc07 + 2 * dc08 + dc09 - dc17 - 2 * dc18 - dc19,
             ]
         } else {
             [
@@ -176,7 +180,7 @@ impl ProgressiveSmoothing<'_> {
                 0,
                 0,
                 0,
-                0
+                0,
             ]
         };
         for (index, &position) in SMOOTHING_COEFFICIENTS.iter().enumerate() {
@@ -219,7 +223,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     )]
     #[inline(never)]
     pub(crate) fn decode_mcu_ycbcr_progressive<B: BitStream>(
-        &mut self, output: &mut McuDecodeOutput<'_, '_>
+        &mut self,
+        output: &mut McuDecodeOutput<'_, '_>,
     ) -> Result<(), DecodeErrors> {
         // Move the coefficient buffers out so scan helpers can borrow `self`
         // while receiving the buffers separately.
@@ -230,7 +235,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             output,
             &mut block,
             &mut scan_block,
-            &mut upsampler_scratch
+            &mut upsampler_scratch,
         );
         if matches!(&result, Err(error) if error.is_recoverable_eof() || matches!(error, DecodeErrors::Cancelled))
         {
@@ -248,8 +253,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         clippy::too_many_lines
     )]
     fn decode_mcu_ycbcr_progressive_inner<B: BitStream>(
-        &mut self, output: &mut McuDecodeOutput<'_, '_>, block: &mut [Vec<i16>; MAX_COMPONENTS],
-        scan_block: &mut [Vec<i16>; MAX_COMPONENTS], upsampler_scratch: &mut Vec<i16>
+        &mut self,
+        output: &mut McuDecodeOutput<'_, '_>,
+        block: &mut [Vec<i16>; MAX_COMPONENTS],
+        scan_block: &mut [Vec<i16>; MAX_COMPONENTS],
+        upsampler_scratch: &mut Vec<i16>,
     ) -> Result<(), DecodeErrors> {
         setup_component_params(self)?;
         let mut mcu_height;
@@ -323,7 +331,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             scan_block,
             output,
             preserve_progressive_scans,
-            upsampler_scratch
+            upsampler_scratch,
         )? {
             return self.finish_progressive_decoding(block, output, upsampler_scratch);
         }
@@ -342,7 +350,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     block,
                     output,
                     preserve_progressive_scans,
-                    upsampler_scratch
+                    upsampler_scratch,
                 )
             }
         };
@@ -358,7 +366,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             block,
                             output,
                             preserve_progressive_scans,
-                            upsampler_scratch
+                            upsampler_scratch,
                         );
                     }
                     self.reassemble_extended_xmp();
@@ -367,7 +375,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         self.succ_high,
                         self.succ_low,
                         self.spec_start,
-                        self.spec_end
+                        self.spec_end,
                     );
                     if !self.decode_progressive_scan(
                         &mut stream,
@@ -375,7 +383,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         scan_block,
                         output,
                         preserve_progressive_scans,
-                        upsampler_scratch
+                        upsampler_scratch,
                     )? {
                         break 'eoi;
                     }
@@ -400,7 +408,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 block,
                                 output,
                                 preserve_progressive_scans,
-                                upsampler_scratch
+                                upsampler_scratch,
                             )
                         }
                     }
@@ -415,7 +423,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             block,
                             output,
                             preserve_progressive_scans,
-                            upsampler_scratch
+                            upsampler_scratch,
                         );
                     }
                 }
@@ -431,7 +439,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         block,
                         output,
                         preserve_progressive_scans,
-                        upsampler_scratch
+                        upsampler_scratch,
                     )
                 }
             }
@@ -442,9 +450,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn decode_progressive_scan<B: BitStream>(
-        &mut self, stream: &mut B, block: &mut [Vec<i16>; MAX_COMPONENTS],
-        scan_block: &mut [Vec<i16>; MAX_COMPONENTS], output: &mut McuDecodeOutput<'_, '_>,
-        use_scratch_coefficients: bool, upsampler_scratch: &mut Vec<i16>
+        &mut self,
+        stream: &mut B,
+        block: &mut [Vec<i16>; MAX_COMPONENTS],
+        scan_block: &mut [Vec<i16>; MAX_COMPONENTS],
+        output: &mut McuDecodeOutput<'_, '_>,
+        use_scratch_coefficients: bool,
+        upsampler_scratch: &mut Vec<i16>,
     ) -> Result<bool, DecodeErrors> {
         self.latch_quantization_tables()?;
         self.progressive_scan_last_good_row = 0;
@@ -485,7 +497,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 scan_block[idx].extend_from_slice(&block[idx]);
             } else if scan_block[idx].len() != block[idx].len() {
                 return Err(DecodeErrors::FormatStatic(
-                    "Progressive resume scratch buffer has invalid length"
+                    "Progressive resume scratch buffer has invalid length",
                 ));
             }
         }
@@ -494,7 +506,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             stream,
             scan_block,
             fine_resume.as_ref(),
-            output.is_raw()
+            output.is_raw(),
         );
         let accepted_dc_seen = self.capture_progressive_dc_seen();
         // DC presence commits and rolls back with the coefficient buffers.
@@ -573,7 +585,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn decode_progressive_scan_direct<B: BitStream>(
-        &mut self, stream: &mut B, block: &mut [Vec<i16>; MAX_COMPONENTS], require_real_dc: bool
+        &mut self,
+        stream: &mut B,
+        block: &mut [Vec<i16>; MAX_COMPONENTS],
+        require_real_dc: bool,
     ) -> Result<bool, DecodeErrors> {
         let result = self.parse_entropy_coded_data(stream, block, None, require_real_dc);
 
@@ -652,9 +667,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn handle_progressive_inter_scan_error(
-        &mut self, error: DecodeErrors, block: &[Vec<i16>; MAX_COMPONENTS],
-        output: &mut McuDecodeOutput<'_, '_>, preserve_completed_scans: bool,
-        upsampler_scratch: &mut Vec<i16>
+        &mut self,
+        error: DecodeErrors,
+        block: &[Vec<i16>; MAX_COMPONENTS],
+        output: &mut McuDecodeOutput<'_, '_>,
+        preserve_completed_scans: bool,
+        upsampler_scratch: &mut Vec<i16>,
     ) -> Result<(), DecodeErrors> {
         if matches!(error, DecodeErrors::Cancelled) {
             return Err(error);
@@ -684,8 +702,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn finish_progressive_partial(
-        &mut self, block: &[Vec<i16>; MAX_COMPONENTS], output: &mut McuDecodeOutput<'_, '_>,
-        upsampler_scratch: &mut Vec<i16>
+        &mut self,
+        block: &[Vec<i16>; MAX_COMPONENTS],
+        output: &mut McuDecodeOutput<'_, '_>,
+        upsampler_scratch: &mut Vec<i16>,
     ) -> Result<(), DecodeErrors> {
         if self.progressive_completed_scans == 0 {
             self.pixels_decoded = 0;
@@ -711,7 +731,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         });
 
         // Also reset JPEG restart intervals
-        self.todo = if self.restart_interval != 0 { self.restart_interval } else { usize::MAX };
+        self.todo = if self.restart_interval != 0 {
+            self.restart_interval
+        } else {
+            usize::MAX
+        };
     }
 
     #[inline]
@@ -732,7 +756,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn checkpoint_progressive_dc_first_row<B: BitStream>(
-        &mut self, stream: &B, next_mcu_row: usize
+        &mut self,
+        stream: &B,
+        next_mcu_row: usize,
     ) -> Result<(), DecodeErrors> {
         if next_mcu_row % PROGRESSIVE_CHECKPOINT_ROW_INTERVAL == 0
             && self.progressive_fine_checkpoints_enabled::<B>()
@@ -751,8 +777,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// once instead of read-modify-writing refinement data.
     #[allow(clippy::too_many_lines, clippy::cast_sign_loss)]
     fn parse_entropy_coded_data<B: BitStream>(
-        &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS],
-        fine_resume: Option<&ProgressiveFineCheckpoint>, require_real_dc: bool
+        &mut self,
+        stream: &mut B,
+        buffer: &mut [Vec<i16>; MAX_COMPONENTS],
+        fine_resume: Option<&ProgressiveFineCheckpoint>,
+        require_real_dc: bool,
     ) -> Result<(), DecodeErrors> {
         self.reset_prog_params(stream);
         if let Some(checkpoint) = fine_resume {
@@ -778,7 +807,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // Safety checks
             if self.spec_end != 0 && self.spec_start == 0 {
                 return Err(DecodeErrors::FormatStatic(
-                    "Can't merge DC and AC corrupt jpeg"
+                    "Can't merge DC and AC corrupt jpeg",
                 ));
             }
 
@@ -799,7 +828,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         buffer,
                         k,
                         resume_position,
-                        require_real_dc
+                        require_real_dc,
                     )?;
                 } else {
                     self.parse_dc_refine_non_interleaved(stream, buffer, k)?;
@@ -812,7 +841,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         } else {
             if self.spec_end != 0 {
                 return Err(DecodeErrors::HuffmanDecode(
-                    "Can't merge dc and AC corrupt jpeg".to_string()
+                    "Can't merge dc and AC corrupt jpeg".to_string(),
                 ));
             }
 
@@ -850,8 +879,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn parse_dc_first_non_interleaved<B: BitStream>(
-        &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS], k: usize,
-        resume_position: Option<(usize, usize)>, require_real_dc: bool
+        &mut self,
+        stream: &mut B,
+        buffer: &mut [Vec<i16>; MAX_COMPONENTS],
+        k: usize,
+        resume_position: Option<(usize, usize)>,
+        require_real_dc: bool,
     ) -> Result<(), DecodeErrors> {
         let (mcu_width, mcu_height) = self.get_non_interleaved_dimensions(k);
         // Only tables 0 to 3 exist. Strict mode looks the selector up as written, so a
@@ -895,7 +928,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn parse_dc_refine_non_interleaved<B: BitStream>(
-        &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS], k: usize
+        &mut self,
+        stream: &mut B,
+        buffer: &mut [Vec<i16>; MAX_COMPONENTS],
+        k: usize,
     ) -> Result<(), DecodeErrors> {
         let (mcu_width, mcu_height) = self.get_non_interleaved_dimensions(k);
         let width_stride = self.components[k].width_stride / 8;
@@ -924,7 +960,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn parse_ac_first_non_interleaved<B: BitStream>(
-        &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS], k: usize
+        &mut self,
+        stream: &mut B,
+        buffer: &mut [Vec<i16>; MAX_COMPONENTS],
+        k: usize,
     ) -> Result<(), DecodeErrors> {
         let (mcu_width, mcu_height) = self.get_non_interleaved_dimensions(k);
         let ac_pos = self.components[k].ac_huff_table;
@@ -967,7 +1006,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn parse_ac_refine_non_interleaved<B: BitStream>(
-        &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS], k: usize
+        &mut self,
+        stream: &mut B,
+        buffer: &mut [Vec<i16>; MAX_COMPONENTS],
+        k: usize,
     ) -> Result<(), DecodeErrors> {
         let (mcu_width, mcu_height) = self.get_non_interleaved_dimensions(k);
         let ac_pos = self.components[k].ac_huff_table;
@@ -1001,8 +1043,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn parse_dc_first_interleaved<B: BitStream>(
-        &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS],
-        resume_position: Option<(usize, usize)>, require_real_dc: bool
+        &mut self,
+        stream: &mut B,
+        buffer: &mut [Vec<i16>; MAX_COMPONENTS],
+        resume_position: Option<(usize, usize)>,
+        require_real_dc: bool,
     ) -> Result<(), DecodeErrors> {
         let mut cancel = self.cancel_debounced(self.mcu_x);
         let (resume_row, resume_col) = resume_position.unwrap_or((0, 0));
@@ -1022,7 +1067,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         component.horizontal_sample,
                         component.vertical_sample,
                         component.width_stride,
-                        component.dc_huff_table
+                        component.dc_huff_table,
                     );
                     for v_samp in 0..vertical {
                         for h_samp in 0..horizontal {
@@ -1039,7 +1084,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 data,
                                 n,
                                 dc_pos,
-                                require_real_dc
+                                require_real_dc,
                             )?;
                         }
                     }
@@ -1053,8 +1098,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn decode_progressive_dc_first<B: BitStream>(
-        &mut self, stream: &mut B, value: &mut i16, index: usize, dc_pos: usize,
-        require_real_dc: bool
+        &mut self,
+        stream: &mut B,
+        value: &mut i16,
+        index: usize,
+        dc_pos: usize,
+        require_real_dc: bool,
     ) -> Result<(), DecodeErrors> {
         let dc_table = B::get_dc_table(&mut self.entropy_tables, dc_pos)?;
         let component = &mut self.components[index];
@@ -1066,7 +1115,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             &mut decoded,
             &mut prediction,
             &mut difference,
-            !require_real_dc
+            !require_real_dc,
         )?;
         let seen = !stream.consumed_past_end() && !stream.consumed_marker_padding();
         if require_real_dc && !seen {
@@ -1080,7 +1129,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn parse_dc_refine_interleaved<B: BitStream>(
-        &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS]
+        &mut self,
+        stream: &mut B,
+        buffer: &mut [Vec<i16>; MAX_COMPONENTS],
     ) -> Result<(), DecodeErrors> {
         let mut cancel = self.cancel_debounced(self.mcu_x);
         for i in 0..self.mcu_y {
@@ -1129,13 +1180,15 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// [`Self::handle_rst_main_with_status`] instead.
     #[allow(clippy::used_underscore_binding)]
     pub(crate) fn handle_rst_main<B: BitStream>(
-        &mut self, stream: &mut B
+        &mut self,
+        stream: &mut B,
     ) -> Result<(), DecodeErrors> {
         self.handle_rst_main_inner(stream).map(|_| ())
     }
 
     fn handle_rst_main_inner<B: BitStream>(
-        &mut self, stream: &mut B
+        &mut self,
+        stream: &mut B,
     ) -> Result<bool, DecodeErrors> {
         if self.todo == 0 {
             stream.refill(&mut self.stream)?;
@@ -1210,7 +1263,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// the two formulations could disagree — `todo == 0`, no marker, no
     /// interval — is unreachable.
     pub(crate) fn handle_rst_main_with_status<B: BitStream>(
-        &mut self, stream: &mut B
+        &mut self,
+        stream: &mut B,
     ) -> Result<bool, DecodeErrors> {
         let was_due = self.todo == 0;
         let handled_restart = self.handle_rst_main_inner(stream)?;
@@ -1219,8 +1273,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::needless_range_loop, clippy::cast_sign_loss)]
     fn finish_progressive_decoding(
-        &mut self, block: &[Vec<i16>; MAX_COMPONENTS], output: &mut McuDecodeOutput<'_, '_>,
-        upsampler_scratch_space: &mut Vec<i16>
+        &mut self,
+        block: &[Vec<i16>; MAX_COMPONENTS],
+        output: &mut McuDecodeOutput<'_, '_>,
+        upsampler_scratch_space: &mut Vec<i16>,
     ) -> Result<(), DecodeErrors> {
         // Raw output must not publish never-seen channels as neutral ones,
         // even at final EOF. Preserve the packed decoder's legacy best-effort
@@ -1304,7 +1360,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             if raw_mode
                 || min(
                     self.options.jpeg_get_out_colorspace().num_components() - 1,
-                    pos
+                    pos,
                 ) == pos
                 || self.input_colorspace == ColorSpace::YCCK
                 || self.input_colorspace == ColorSpace::CMYK
@@ -1343,14 +1399,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 }
                 let qt_table = &component.quantization_table;
                 let smoothing = smoothing_enabled.then(|| ProgressiveSmoothing {
-                    blocks:          &block[position],
-                    stride:          component.width_stride / 8,
-                    width:           (width * component.horizontal_sample).div_ceil(self.h_max * 8),
-                    height:          (usize::from(self.info.height) * component.vertical_sample)
+                    blocks: &block[position],
+                    stride: component.width_stride / 8,
+                    width: (width * component.horizontal_sample).div_ceil(self.h_max * 8),
+                    height: (usize::from(self.info.height) * component.vertical_sample)
                         .div_ceil(self.v_max * 8),
                     vertical_sample: component.vertical_sample,
-                    imcu_rows:       mcu_height,
-                    bits:            if i > self.progressive_last_good_row {
+                    imcu_rows: mcu_height,
+                    bits: if i > self.progressive_last_good_row {
                         if self.progressive_smoothing_first_scan {
                             &[-1; 10]
                         } else {
@@ -1359,7 +1415,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     } else {
                         &component.progressive_bits[..10]
                     },
-                    quantization:    qt_table
+                    quantization: qt_table,
                 });
 
                 // step is the number of pixels this iteration wil be handling
@@ -1400,7 +1456,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         // See https://github.com/etemesi254/zune-image/issues/262 sample 3.
                         let Some(qt_slice) = slice.get(start..start + 64) else {
                             return Err(DecodeErrors::FormatStatic(
-                                "Invalid slice , would panic, invalid image"
+                                "Invalid slice , would panic, invalid image",
                             ));
                         };
                         // dequantize
@@ -1414,7 +1470,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         }
                         if let McuDecodeOutput::Scaled(sink) = output {
                             sink.output.write_block(
-                                position, j, i * component.vertical_sample + k, &tmp,
+                                position,
+                                j,
+                                i * component.vertical_sample + k,
+                                &tmp,
                             )?;
                             continue;
                         }
@@ -1438,7 +1497,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
             // process that width up until it's impossible
             match output {
-                McuDecodeOutput::Scaled(_) => {},
+                McuDecodeOutput::Scaled(_) => {}
                 McuDecodeOutput::Pixels(pixels) => self.post_process(
                     pixels,
                     width * self.options.jpeg_get_out_colorspace().num_components(),
@@ -1447,7 +1506,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     width,
                     padded_width,
                     &mut pixels_written,
-                    upsampler_scratch_space
+                    upsampler_scratch_space,
                 )?,
                 McuDecodeOutput::RawPlanes(raw_planes) => {
                     self.copy_raw_planes_for_mcu_stripe(i, raw_planes)?;
@@ -1462,7 +1521,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         width,
                         padded_width,
                         &mut stripe_written,
-                        upsampler_scratch_space
+                        upsampler_scratch_space,
                     )?;
                     scanlines.rows_written = stripe_written / scanlines.stride;
                 }
@@ -1479,7 +1538,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     pub(crate) fn render_buffered_progressive_stripe(
-        &mut self, output: &mut McuDecodeOutput<'_, '_>
+        &mut self,
+        output: &mut McuDecodeOutput<'_, '_>,
     ) -> Result<(), DecodeErrors> {
         let block = core::mem::take(&mut self.progressive_mcus_buffer);
         let mut upsampler_scratch = core::mem::take(&mut self.upsampler_scratch);
@@ -1514,10 +1574,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 ///
 /// This reads until it gets a marker or end of file is encountered
 pub fn get_marker<T, B: BitStream>(
-    reader: &mut ZReader<T>, stream: &mut B
+    reader: &mut ZReader<T>,
+    stream: &mut B,
 ) -> Result<Marker, DecodeErrors>
 where
-    T: ZByteReaderTrait
+    T: ZByteReaderTrait,
 {
     if let Some(marker) = stream.marker().take() {
         return Ok(marker);
@@ -1567,11 +1628,11 @@ mod tests {
 
     #[cfg(feature = "std")]
     struct GrowingInput {
-        data:           Vec<u8>,
-        visible:        Rc<Cell<usize>>,
-        position:       usize,
-        read_position:  Arc<AtomicUsize>,
-        absolute_seeks: Rc<RefCell<Vec<usize>>>
+        data: Vec<u8>,
+        visible: Rc<Cell<usize>>,
+        position: usize,
+        read_position: Arc<AtomicUsize>,
+        absolute_seeks: Rc<RefCell<Vec<usize>>>,
     }
 
     #[cfg(feature = "std")]
@@ -1582,7 +1643,7 @@ mod tests {
                 visible,
                 position: 0,
                 read_position: Arc::new(AtomicUsize::new(0)),
-                absolute_seeks: Rc::new(RefCell::new(Vec::new()))
+                absolute_seeks: Rc::new(RefCell::new(Vec::new())),
             }
         }
     }
@@ -1618,18 +1679,18 @@ mod tests {
                 SeekFrom::Start(position) => (
                     i64::try_from(position)
                         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
-                    0
+                    0,
                 ),
                 SeekFrom::End(offset) => (
                     i64::try_from(self.visible.get())
                         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
-                    offset
+                    offset,
                 ),
                 SeekFrom::Current(offset) => (
                     i64::try_from(self.position)
                         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
-                    offset
-                )
+                    offset,
+                ),
             };
             let position = base
                 .checked_add(offset)
@@ -1648,14 +1709,14 @@ mod tests {
         let mut data = vec![0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0];
         data.extend_from_slice(&[1; 64]);
         data.extend_from_slice(&[
-            0xFF, 0xC2, 0, 11, 8, 0, 19, 0, 22, 1, 1, 0x11, 0, 0xFF, 0xC4, 0, 30, 0
+            0xFF, 0xC2, 0, 11, 8, 0, 19, 0, 22, 1, 1, 0x11, 0, 0xFF, 0xC4, 0, 30, 0,
         ]);
         data.extend_from_slice(&[0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         data.extend(0..11);
         data.extend_from_slice(&[
             0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 0, 0,
             // DC coefficients: -512, -256, 0, -256, 0, 256, 0, 256, 512.
-            167, 254, 96, 19, 0, 151, 252, 192, 38, 1, 47, 249, 128, 76, 3
+            167, 254, 96, 19, 0, 151, 252, 192, 38, 1, 47, 249, 128, 76, 3,
         ]);
         if complete_ac {
             data.extend_from_slice(&[0xFF, 0xC4, 0, 20, 0x10]);
@@ -1670,7 +1731,7 @@ mod tests {
         data.extend_from_slice(&[1; 64]);
         data.extend_from_slice(&[
             0xFF, 0xC2, 0, 17, 8, 0, 8, 0, 8, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xFF, 0xC4, 0,
-            20, 0
+            20, 0,
         ]);
         data.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8]);
         for component in 1..=channels {
@@ -1712,12 +1773,12 @@ mod tests {
                                 0 => raw.decode_next_imcu_row(&mut [y, u, v], &[8; 3]).map(
                                     |status| {
                                         matches!(status, crate::RawImcuRowStatus::NeedMoreInput)
-                                    }
+                                    },
                                 ),
                                 1 => raw.decode_into_planes(&mut [y, u, v]).map(|_| false),
                                 _ => raw
                                     .decode_into_planes_strided(&mut [y, u, v], &[8; 3])
-                                    .map(|_| false)
+                                    .map(|_| false),
                             };
                             assert!(
                                 matches!(suspended, Ok(true))
@@ -1732,7 +1793,7 @@ mod tests {
                                 .decode_next_imcu_row(&mut [y, u, v], &[8; 3])
                                 .map(|_| ()),
                             1 => raw.decode_into_planes(&mut [y, u, v]),
-                            _ => raw.decode_into_planes_strided(&mut [y, u, v], &[8; 3])
+                            _ => raw.decode_into_planes_strided(&mut [y, u, v], &[8; 3]),
                         };
                         assert!(
                             result.unwrap_err().is_recoverable_eof(),
@@ -1837,7 +1898,7 @@ mod tests {
                 }
                 let mut decoder = JpegDecoder::new_with_options(
                     ZCursor::new(&data),
-                    DecoderOptions::default().set_strict_mode(false)
+                    DecoderOptions::default().set_strict_mode(false),
                 );
                 decoder.decode_headers().unwrap();
                 let mut raw = decoder.raw_output();
@@ -1875,7 +1936,7 @@ mod tests {
             }
             let mut decoder = JpegDecoder::new_with_options(
                 ZCursor::new(&data),
-                DecoderOptions::default().set_strict_mode(false)
+                DecoderOptions::default().set_strict_mode(false),
             );
             decoder.decode_headers().unwrap();
             let mut raw = decoder.raw_output();
@@ -1901,7 +1962,7 @@ mod tests {
         }
         let mut decoder = JpegDecoder::new_with_options(
             ZCursor::new(&data),
-            DecoderOptions::default().set_strict_mode(false)
+            DecoderOptions::default().set_strict_mode(false),
         );
         decoder.decode_headers().unwrap();
         let mut planes = [[0xA5; 21 * 8]; 3];
@@ -1917,7 +1978,7 @@ mod tests {
         for (plane, expected) in planes.iter().zip([
             0x1c5b_fa61_a2d4_7385,
             0x1c5b_fa61_a2d4_7385,
-            0x0715_bc2b_821e_5d7d
+            0x0715_bc2b_821e_5d7d,
         ]) {
             assert_eq!(logical_plane_hash(plane, 21, 16), expected);
             assert!(plane.chunks_exact(21).all(|row| row[16..] == [0xA5; 5]));
@@ -1935,7 +1996,7 @@ mod tests {
         let data = smoothing_jpeg(false);
         let mut decoder = JpegDecoder::new_with_options(
             ZCursor::new(&data),
-            DecoderOptions::default().set_strict_mode(false)
+            DecoderOptions::default().set_strict_mode(false),
         );
         decoder.decode_headers().unwrap();
         let layout = decoder.raw_output().layout().unwrap();
@@ -2054,7 +2115,7 @@ mod tests {
             let mut stream = BitStreamHuffman::new_progressive(
                 decoder.succ_low,
                 decoder.spec_start,
-                decoder.spec_end
+                decoder.spec_end,
             );
             assert!(matches!(
                 decoder.parse_entropy_coded_data(
@@ -2155,7 +2216,7 @@ mod tests {
             let data = noninterleaved_dc_jpeg(3, truncated_scan, eoi);
             let mut decoder = JpegDecoder::new_with_options(
                 ZCursor::new(&data),
-                DecoderOptions::default().set_strict_mode(false)
+                DecoderOptions::default().set_strict_mode(false),
             );
             decoder.decode_headers().unwrap();
             let mut raw = decoder.raw_output();
@@ -2194,7 +2255,11 @@ mod tests {
                 decoder.progressive_mcus_buffer[2][0],
                 if eoi { 128 } else { 0 }
             );
-            let expected = if eoi { [166, 127, 172] } else { [144, 138, 172] };
+            let expected = if eoi {
+                [166, 127, 172]
+            } else {
+                [144, 138, 172]
+            };
             assert!(pixels.chunks_exact(3).all(|pixel| pixel == expected));
         }
     }
@@ -2271,13 +2336,13 @@ mod tests {
         // both dimensions. The two hashes are native libjpeg raw-plane goldens.
         for (complete_ac, expected) in [
             (false, DC_ONLY_SMOOTHING_HASH),
-            (true, 0xd39b_63bf_88b1_b6ed)
+            (true, 0xd39b_63bf_88b1_b6ed),
         ] {
             let data = smoothing_jpeg(complete_ac);
             for options in [DecoderOptions::new_safe(), DecoderOptions::new_fast()] {
                 let mut decoder = JpegDecoder::new_with_options(
                     ZCursor::new(&data),
-                    options.set_strict_mode(false)
+                    options.set_strict_mode(false),
                 );
                 decoder.decode_headers().unwrap();
                 for _ in 0..2 {
@@ -2306,7 +2371,7 @@ mod tests {
     fn progressive_packed_smoothing_matches_libjpeg() {
         for (complete_ac, expected) in [
             (false, 0xa007_fba6_4972_7faa),
-            (true, 0xd39b_63bf_88b1_b6ed)
+            (true, 0xd39b_63bf_88b1_b6ed),
         ] {
             let data = smoothing_jpeg(complete_ac);
             for options in [DecoderOptions::new_safe(), DecoderOptions::new_fast()] {
@@ -2314,7 +2379,7 @@ mod tests {
                     ZCursor::new(&data),
                     options
                         .set_strict_mode(false)
-                        .jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::Luma)
+                        .jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::Luma),
                 );
                 let pixels = decoder.decode().unwrap();
                 assert_eq!(pixels.len(), 22 * 19);
@@ -2340,7 +2405,7 @@ mod tests {
         for (scale, width, height, hash) in [
             (JpegScale::Half, 11, 10, 0xe573_aa2a_fec2_1de8),
             (JpegScale::Quarter, 6, 5, 0x059f_0191_f054_b098),
-            (JpegScale::Eighth, 3, 3, 0xba4d_ad14_3831_6b98)
+            (JpegScale::Eighth, 3, 3, 0xba4d_ad14_3831_6b98),
         ] {
             let mut decoder =
                 JpegDecoder::new_with_options(ZCursor::new(&data), options.jpeg_set_scale(scale));
@@ -2370,14 +2435,14 @@ mod tests {
             precision[0] = 0;
             precision[2] = bits;
             let smoothing = ProgressiveSmoothing {
-                blocks:          &blocks,
-                stride:          3,
-                width:           3,
-                height:          3,
+                blocks: &blocks,
+                stride: 3,
+                width: 3,
+                height: 3,
                 vertical_sample: 1,
-                imcu_rows:       3,
-                bits:            &precision,
-                quantization:    &quantization
+                imcu_rows: 3,
+                bits: &precision,
+                quantization: &quantization,
             };
             let mut output = [0; 64];
             output[1] = 7;
@@ -2645,7 +2710,7 @@ mod tests {
             0x3f, 0x21, 0xf1, 0x1f, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x03, 0x3f, 0x10,
             0xd2, 0x57, 0xa9, 0xa4, 0xd2, 0x7f, 0xff, 0xda, 0x00, 0x08, 0x01, 0x02, 0x00, 0x03,
             0x3f, 0x10, 0xb3, 0xff, 0xda, 0x00, 0x08, 0x01, 0x03, 0x00, 0x03, 0x3f, 0x10, 0xfa,
-            0x8f, 0xff, 0xd9
+            0x8f, 0xff, 0xd9,
         ];
 
         let mut decoder = JpegDecoder::new(ZCursor::new(JPEG));
@@ -2698,7 +2763,7 @@ mod tests {
             248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248,
             248, 248, 248, 248, 248, 248, 248, 255, 192, 0, 17, 8, 0, 32, 0, 32, 3, 1, 34, 0, 2,
             17, 1, 3, 17, 1, 255, 196, 0, 24, 0, 1, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            2, 0, 126, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 198
+            2, 0, 126, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 198,
         ]);
         let mut decoder = JpegDecoder::new(data);
         decoder.decode().unwrap();

@@ -9,13 +9,17 @@
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use core::arch::aarch64::{
     int16x8_t, vaddq_s16, vdupq_n_s16, vextq_s16, vld1q_s16, vrshrq_n_s16, vshlq_n_s16,
-    vshrq_n_s16, vst1q_s16, vzip1q_s16, vzip2q_s16
+    vshrq_n_s16, vst1q_s16, vzip1q_s16, vzip2q_s16,
 };
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 pub unsafe fn upsample_horizontal_neon(
-    input: &[i16], _in_near: &[i16], _in_far: &[i16], _scratch: &mut [i16], output: &mut [i16]
+    input: &[i16],
+    _in_near: &[i16],
+    _in_far: &[i16],
+    _scratch: &mut [i16],
+    output: &mut [i16],
 ) {
     unsafe { upsample_horizontal_filtered::<2, 1, 2>(input, output) }
 }
@@ -23,7 +27,10 @@ pub unsafe fn upsample_horizontal_neon(
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline(always)]
 unsafe fn upsample_horizontal_8<const SHIFT: i32>(
-    in_ptr: *const i16, out_ptr: *mut i16, v_even_bias: int16x8_t, v_odd_bias: int16x8_t
+    in_ptr: *const i16,
+    out_ptr: *mut i16,
+    v_even_bias: int16x8_t,
+    v_odd_bias: int16x8_t,
 ) {
     unsafe {
         let v_prev = vld1q_s16(in_ptr);
@@ -31,8 +38,7 @@ unsafe fn upsample_horizontal_8<const SHIFT: i32>(
         let v_next = vld1q_s16(in_ptr.add(2));
 
         let v_common = vaddq_s16(v_curr, vshlq_n_s16::<1>(v_curr));
-        let v_even =
-            vshrq_n_s16::<SHIFT>(vaddq_s16(vaddq_s16(v_common, v_prev), v_even_bias));
+        let v_even = vshrq_n_s16::<SHIFT>(vaddq_s16(vaddq_s16(v_common, v_prev), v_even_bias));
         let v_odd = vshrq_n_s16::<SHIFT>(vaddq_s16(vaddq_s16(v_common, v_next), v_odd_bias));
 
         let v_res_1 = vzip1q_s16(v_even, v_odd);
@@ -45,7 +51,8 @@ unsafe fn upsample_horizontal_8<const SHIFT: i32>(
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 unsafe fn upsample_horizontal_filtered<const SHIFT: i32, const EVEN: i16, const ODD: i16>(
-    input: &[i16], output: &mut [i16]
+    input: &[i16],
+    output: &mut [i16],
 ) {
     assert_eq!(input.len() * 2, output.len());
     assert!(input.len() > 2);
@@ -74,13 +81,13 @@ unsafe fn upsample_horizontal_filtered<const SHIFT: i32, const EVEN: i16, const 
                 in_ptr.add(x),
                 out_ptr.add(2 + x * 2),
                 v_even_bias,
-                v_odd_bias
+                v_odd_bias,
             );
             upsample_horizontal_8::<SHIFT>(
                 in_ptr.add(x + 8),
                 out_ptr.add(2 + (x + 8) * 2),
                 v_even_bias,
-                v_odd_bias
+                v_odd_bias,
             );
             x += 16;
         }
@@ -89,7 +96,7 @@ unsafe fn upsample_horizontal_filtered<const SHIFT: i32, const EVEN: i16, const 
                 in_ptr.add(x),
                 out_ptr.add(2 + x * 2),
                 v_even_bias,
-                v_odd_bias
+                v_odd_bias,
             );
             x += 8;
         }
@@ -99,7 +106,7 @@ unsafe fn upsample_horizontal_filtered<const SHIFT: i32, const EVEN: i16, const 
                 in_ptr.add(last),
                 out_ptr.add(2 + last * 2),
                 v_even_bias,
-                v_odd_bias
+                v_odd_bias,
             );
         }
     }
@@ -112,7 +119,11 @@ unsafe fn upsample_horizontal_filtered<const SHIFT: i32, const EVEN: i16, const 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 pub unsafe fn upsample_vertical_neon(
-    input: &[i16], in_near: &[i16], in_far: &[i16], _scratch: &mut [i16], output: &mut [i16]
+    input: &[i16],
+    in_near: &[i16],
+    in_far: &[i16],
+    _scratch: &mut [i16],
+    output: &mut [i16],
 ) {
     unsafe { upsample_vertical_filtered::<true>(input, in_near, in_far, output) }
 }
@@ -120,8 +131,12 @@ pub unsafe fn upsample_vertical_neon(
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline(always)]
 unsafe fn upsample_vertical_8<const ROUND: bool>(
-    in_ptr: *const i16, near_ptr: *const i16, far_ptr: *const i16, top_ptr: *mut i16,
-    bot_ptr: *mut i16, v_one: int16x8_t
+    in_ptr: *const i16,
+    near_ptr: *const i16,
+    far_ptr: *const i16,
+    top_ptr: *mut i16,
+    bot_ptr: *mut i16,
+    v_one: int16x8_t,
 ) {
     unsafe {
         let v_in = vld1q_s16(in_ptr);
@@ -150,7 +165,10 @@ unsafe fn upsample_vertical_8<const ROUND: bool>(
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 unsafe fn upsample_vertical_filtered<const ROUND: bool>(
-    input: &[i16], in_near: &[i16], in_far: &[i16], output: &mut [i16]
+    input: &[i16],
+    in_near: &[i16],
+    in_far: &[i16],
+    output: &mut [i16],
 ) {
     assert_eq!(input.len() * 2, output.len());
     assert_eq!(in_near.len(), input.len());
@@ -178,7 +196,7 @@ unsafe fn upsample_vertical_filtered<const ROUND: bool>(
                 far_ptr.add(x),
                 top_ptr.add(x),
                 bot_ptr.add(x),
-                v_one
+                v_one,
             );
             upsample_vertical_8::<ROUND>(
                 in_ptr.add(x + 8),
@@ -186,7 +204,7 @@ unsafe fn upsample_vertical_filtered<const ROUND: bool>(
                 far_ptr.add(x + 8),
                 top_ptr.add(x + 8),
                 bot_ptr.add(x + 8),
-                v_one
+                v_one,
             );
             x += 16;
         }
@@ -197,7 +215,7 @@ unsafe fn upsample_vertical_filtered<const ROUND: bool>(
                 far_ptr.add(x),
                 top_ptr.add(x),
                 bot_ptr.add(x),
-                v_one
+                v_one,
             );
             x += 8;
         }
@@ -209,7 +227,7 @@ unsafe fn upsample_vertical_filtered<const ROUND: bool>(
                 far_ptr.add(last),
                 top_ptr.add(last),
                 bot_ptr.add(last),
-                v_one
+                v_one,
             );
         }
     }
@@ -218,8 +236,13 @@ unsafe fn upsample_vertical_filtered<const ROUND: bool>(
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline(always)]
 unsafe fn upsample_hv_8(
-    in_ptr: *const i16, near_ptr: *const i16, far_ptr: *const i16,
-    out_top_ptr: *mut i16, out_bot_ptr: *mut i16, v_even: int16x8_t, v_odd: int16x8_t
+    in_ptr: *const i16,
+    near_ptr: *const i16,
+    far_ptr: *const i16,
+    out_top_ptr: *mut i16,
+    out_bot_ptr: *mut i16,
+    v_even: int16x8_t,
+    v_odd: int16x8_t,
 ) {
     unsafe {
         // Vertical 3*in + near / far for 3 overlapping 8-wide windows (offsets 0, 1, 2)
@@ -264,7 +287,11 @@ unsafe fn upsample_hv_8(
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 pub unsafe fn upsample_hv_neon(
-    input: &[i16], in_near: &[i16], in_far: &[i16], scratch_space: &mut [i16], output: &mut [i16]
+    input: &[i16],
+    in_near: &[i16],
+    in_far: &[i16],
+    scratch_space: &mut [i16],
+    output: &mut [i16],
 ) {
     assert_eq!(input.len() * 4, output.len());
     assert_eq!(in_near.len(), input.len());
@@ -363,7 +390,7 @@ pub unsafe fn upsample_hv_neon(
                 top_ptr.add(2 + x * 2),
                 bot_ptr.add(2 + x * 2),
                 v_even,
-                v_odd
+                v_odd,
             );
             x += 8;
         }
@@ -376,7 +403,7 @@ pub unsafe fn upsample_hv_neon(
                 top_ptr.add(2 + last * 2),
                 bot_ptr.add(2 + last * 2),
                 v_even,
-                v_odd
+                v_odd,
             );
         }
     }

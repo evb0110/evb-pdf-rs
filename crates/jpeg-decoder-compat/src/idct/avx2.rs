@@ -6,7 +6,10 @@
  * You can redistribute it or modify it under terms of the MIT, Apache License or Zlib license
  */
 
-#![cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+#![cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+))]
 //! AVX optimised IDCT.
 //!
 //! Okay not thaat optimised.
@@ -70,8 +73,16 @@ macro_rules! rows_fit_i16 {
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn transpose_and_store(
-    v0: __m256i, v1: __m256i, v2: __m256i, v3: __m256i, v4: __m256i, v5: __m256i, v6: __m256i,
-    v7: __m256i, out_ptr: *mut i16, stride: usize
+    v0: __m256i,
+    v1: __m256i,
+    v2: __m256i,
+    v3: __m256i,
+    v4: __m256i,
+    v5: __m256i,
+    v6: __m256i,
+    v7: __m256i,
+    out_ptr: *mut i16,
+    stride: usize,
 ) {
     let t0 = _mm256_unpacklo_epi32(v0, v1);
     let t1 = _mm256_unpackhi_epi32(v0, v1);
@@ -102,19 +113,19 @@ unsafe fn transpose_and_store(
     _mm_storeu_si128(out_ptr.add(3 * stride).cast(), _mm256_castsi256_si128(p37));
     _mm_storeu_si128(
         out_ptr.add(4 * stride).cast(),
-        _mm256_extracti128_si256::<1>(p04)
+        _mm256_extracti128_si256::<1>(p04),
     );
     _mm_storeu_si128(
         out_ptr.add(5 * stride).cast(),
-        _mm256_extracti128_si256::<1>(p15)
+        _mm256_extracti128_si256::<1>(p15),
     );
     _mm_storeu_si128(
         out_ptr.add(6 * stride).cast(),
-        _mm256_extracti128_si256::<1>(p26)
+        _mm256_extracti128_si256::<1>(p26),
     );
     _mm_storeu_si128(
         out_ptr.add(7 * stride).cast(),
-        _mm256_extracti128_si256::<1>(p37)
+        _mm256_extracti128_si256::<1>(p37),
     );
 }
 
@@ -196,8 +207,16 @@ pub unsafe fn idct_avx2_nonzero(in_vector: &mut [i32; 64], out_vector: &mut [i16
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 unsafe fn idct_avx2_core(
-    rw0: __m256i, rw1: __m256i, rw2: __m256i, rw3: __m256i, rw4: __m256i, rw5: __m256i,
-    rw6: __m256i, rw7: __m256i, out_ptr: *mut i16, stride: usize
+    rw0: __m256i,
+    rw1: __m256i,
+    rw2: __m256i,
+    rw3: __m256i,
+    rw4: __m256i,
+    rw5: __m256i,
+    rw6: __m256i,
+    rw7: __m256i,
+    out_ptr: *mut i16,
+    stride: usize,
 ) {
     let mut row0 = YmmRegister { mm256: rw0 };
     let mut row1 = YmmRegister { mm256: rw1 };
@@ -264,8 +283,12 @@ unsafe fn idct_avx2_core(
             let tmp2 = p1 + row6 * -15137;
             let tmp3 = p1 + row2 * 6270;
 
-            let tmp0 = YmmRegister { mm256: _mm256_slli_epi32((row0 + row4).mm256, CONST_BITS) } + $SCALE_BITS;
-            let tmp1 = YmmRegister { mm256: _mm256_slli_epi32((row0 - row4).mm256, CONST_BITS) } + $SCALE_BITS;
+            let tmp0 = YmmRegister {
+                mm256: _mm256_slli_epi32((row0 + row4).mm256, CONST_BITS),
+            } + $SCALE_BITS;
+            let tmp1 = YmmRegister {
+                mm256: _mm256_slli_epi32((row0 - row4).mm256, CONST_BITS),
+            } + $SCALE_BITS;
 
             let x0 = tmp0 + tmp3;
             let x3 = tmp0 - tmp3;
@@ -315,10 +338,9 @@ unsafe fn idct_avx2_core(
     }
     transpose_and_store(
         row0.mm256, row1.mm256, row2.mm256, row3.mm256, row4.mm256, row5.mm256, row6.mm256,
-        row7.mm256, out_ptr, stride
+        row7.mm256, out_ptr, stride,
     );
 }
-
 
 #[target_feature(enable = "avx2")]
 #[allow(
@@ -443,7 +465,7 @@ pub unsafe fn idct_avx2_4x4(in_vector: &mut [i32; 64], out_vector: &mut [i16], s
     }
     transpose_and_store(
         row0.mm256, row1.mm256, row2.mm256, row3.mm256, row4.mm256, row5.mm256, row6.mm256,
-        row7.mm256, out_ptr, stride
+        row7.mm256, out_ptr, stride,
     );
 }
 
@@ -457,4 +479,3 @@ unsafe fn clamp_avx(reg: __m256i) -> __m256i {
     let min_v = _mm256_min_epi16(max_v, max_s); //min(max(a,0),255)
     return min_v;
 }
-

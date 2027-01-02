@@ -6,7 +6,13 @@
  * You can redistribute it or modify it under terms of the MIT, Apache License or Zlib license
  */
 
-#![cfg(all(feature = "x86", all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2")))]
+#![cfg(all(
+    feature = "x86",
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    )
+))]
 //! This module provides unsafe ways to do some things
 #![allow(clippy::wildcard_imports)]
 
@@ -21,7 +27,7 @@ use core::ops::{Add, AddAssign, Mul, MulAssign, Sub};
 #[derive(Clone, Copy)]
 pub struct YmmRegister {
     /// An AVX register
-    pub(crate) mm256: __m256i
+    pub(crate) mm256: __m256i,
 }
 
 impl Add for YmmRegister {
@@ -31,7 +37,7 @@ impl Add for YmmRegister {
     fn add(self, rhs: Self) -> Self::Output {
         unsafe {
             return YmmRegister {
-                mm256: _mm256_add_epi32(self.mm256, rhs.mm256)
+                mm256: _mm256_add_epi32(self.mm256, rhs.mm256),
             };
         }
     }
@@ -46,7 +52,7 @@ impl Add<i32> for YmmRegister {
             let tmp = _mm256_set1_epi32(rhs);
 
             return YmmRegister {
-                mm256: _mm256_add_epi32(self.mm256, tmp)
+                mm256: _mm256_add_epi32(self.mm256, tmp),
             };
         }
     }
@@ -59,7 +65,7 @@ impl Sub for YmmRegister {
     fn sub(self, rhs: Self) -> Self::Output {
         unsafe {
             return YmmRegister {
-                mm256: _mm256_sub_epi32(self.mm256, rhs.mm256)
+                mm256: _mm256_sub_epi32(self.mm256, rhs.mm256),
             };
         }
     }
@@ -92,7 +98,7 @@ impl Mul for YmmRegister {
     fn mul(self, rhs: Self) -> Self::Output {
         unsafe {
             YmmRegister {
-                mm256: _mm256_mullo_epi32(self.mm256, rhs.mm256)
+                mm256: _mm256_mullo_epi32(self.mm256, rhs.mm256),
             }
         }
     }
@@ -107,7 +113,7 @@ impl Mul<i32> for YmmRegister {
             let tmp = _mm256_set1_epi32(rhs);
 
             YmmRegister {
-                mm256: _mm256_mullo_epi32(self.mm256, tmp)
+                mm256: _mm256_mullo_epi32(self.mm256, tmp),
             }
         }
     }
@@ -151,8 +157,14 @@ type Reg = YmmRegister;
 #[target_feature(enable = "avx2")]
 #[inline]
 pub unsafe fn transpose(
-    v0: &mut Reg, v1: &mut Reg, v2: &mut Reg, v3: &mut Reg, v4: &mut Reg, v5: &mut Reg,
-    v6: &mut Reg, v7: &mut Reg
+    v0: &mut Reg,
+    v1: &mut Reg,
+    v2: &mut Reg,
+    v3: &mut Reg,
+    v4: &mut Reg,
+    v5: &mut Reg,
+    v6: &mut Reg,
+    v7: &mut Reg,
 ) {
     let t0 = _mm256_unpacklo_epi32(v0.mm256, v1.mm256);
     let t1 = _mm256_unpackhi_epi32(v0.mm256, v1.mm256);

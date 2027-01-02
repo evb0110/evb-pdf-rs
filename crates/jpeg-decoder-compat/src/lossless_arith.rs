@@ -9,28 +9,28 @@ use crate::marker::Marker;
 
 #[derive(Clone, Copy, Default)]
 struct Leading {
-    nonzero:  StatisticsEntry,
-    sign:     StatisticsEntry,
+    nonzero: StatisticsEntry,
+    sign: StatisticsEntry,
     positive: StatisticsEntry,
-    negative: StatisticsEntry
+    negative: StatisticsEntry,
 }
 
 #[derive(Clone, Copy, Default)]
 struct Magnitude {
     size: [StatisticsEntry; 15],
-    bits: [StatisticsEntry; 14]
+    bits: [StatisticsEntry; 14],
 }
 
 #[derive(Clone, Copy, Default)]
 struct Context {
     leading: [[Leading; 5]; 5],
-    low:     Magnitude,
-    high:    Magnitude
+    low: Magnitude,
+    high: Magnitude,
 }
 
 pub(crate) struct LosslessArithmetic {
-    coder:    BitStreamArithmetic,
-    contexts: [Context; 4]
+    coder: BitStreamArithmetic,
+    contexts: [Context; 4],
 }
 
 fn classify(difference: i32, lower: u8, upper: u8) -> usize {
@@ -53,8 +53,8 @@ fn classify(difference: i32, lower: u8, upper: u8) -> usize {
 impl LosslessArithmetic {
     pub(crate) fn new() -> Self {
         Self {
-            coder:    BitStreamArithmetic::new(),
-            contexts: [Context::default(); 4]
+            coder: BitStreamArithmetic::new(),
+            contexts: [Context::default(); 4],
         }
     }
 
@@ -64,14 +64,18 @@ impl LosslessArithmetic {
     }
 
     pub(crate) fn difference<T: ZByteReaderTrait>(
-        &mut self, reader: &mut ZReader<T>, table: usize, conditioning: &ArithDCTables, left: i32,
-        above: i32
+        &mut self,
+        reader: &mut ZReader<T>,
+        table: usize,
+        conditioning: &ArithDCTables,
+        left: i32,
+        above: i32,
     ) -> Result<i32, DecodeErrors> {
         let context = self
             .contexts
             .get_mut(table)
             .ok_or(DecodeErrors::FormatStatic(
-                "Invalid lossless arithmetic conditioning selector"
+                "Invalid lossless arithmetic conditioning selector",
             ))?;
         let a = classify(left, conditioning.l, conditioning.u);
         let b = classify(above, conditioning.l, conditioning.u);
@@ -80,7 +84,11 @@ impl LosslessArithmetic {
             0
         } else {
             let negative = self.coder.decode_bit(&mut leading.sign, reader)? != 0;
-            let first = if negative { &mut leading.negative } else { &mut leading.positive };
+            let first = if negative {
+                &mut leading.negative
+            } else {
+                &mut leading.positive
+            };
             let magnitude = if self.coder.decode_bit(first, reader)? == 0 {
                 1
             } else {
@@ -94,7 +102,7 @@ impl LosslessArithmetic {
                     size += 1;
                     if size == contexts.size.len() {
                         return Err(DecodeErrors::FormatStatic(
-                            "Lossless arithmetic residual overflow"
+                            "Lossless arithmetic residual overflow",
                         ));
                     }
                 }
@@ -103,7 +111,7 @@ impl LosslessArithmetic {
                     for bit in (0..size).rev() {
                         magnitude |= i32::from(
                             self.coder
-                                .decode_bit(&mut contexts.bits[size - 1], reader)?
+                                .decode_bit(&mut contexts.bits[size - 1], reader)?,
                         ) << bit;
                     }
                 }
@@ -118,14 +126,15 @@ impl LosslessArithmetic {
         if matches!(self.coder.marker(), Some(marker) if !matches!(marker, Marker::RST(_) | Marker::EOI))
         {
             return Err(DecodeErrors::FormatStatic(
-                "Unexpected marker in lossless arithmetic scan"
+                "Unexpected marker in lossless arithmetic scan",
             ));
         }
         Ok(value)
     }
 
     pub(crate) fn marker<T: ZByteReaderTrait>(
-        &mut self, reader: &mut ZReader<T>
+        &mut self,
+        reader: &mut ZReader<T>,
     ) -> Result<Marker, DecodeErrors> {
         if let Some(marker) = self.coder.marker().take() {
             return Ok(marker);
@@ -143,12 +152,12 @@ impl LosslessArithmetic {
                 return Marker::from_u8(byte)
                     .filter(|marker| !matches!(marker, Marker::UNKNOWN(_)))
                     .ok_or(DecodeErrors::FormatStatic(
-                        "Invalid lossless arithmetic marker"
+                        "Invalid lossless arithmetic marker",
                     ));
             }
         }
         Err(DecodeErrors::FormatStatic(
-            "Excess entropy after lossless arithmetic scan"
+            "Excess entropy after lossless arithmetic scan",
         ))
     }
 }

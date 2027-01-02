@@ -25,7 +25,10 @@ fn clamp_i16(a: i16) -> u8 {
 #[inline(always)]
 #[allow(clippy::cast_possible_truncation)]
 fn ycbcr_to_rgb_block16<const CHANNELS: usize, const BGRA: bool>(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], opt: &mut [u8]
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
+    opt: &mut [u8],
 ) {
     for ((&y, (&cb, &cr)), out) in y
         .iter()
@@ -64,7 +67,11 @@ fn ycbcr_to_rgb_block16<const CHANNELS: usize, const BGRA: bool>(
 /// RGBA/BGRA (`CHANNELS == 4`), overlapping the final 16-pixel block for tails.
 #[allow(clippy::unwrap_used)]
 pub(crate) fn ycbcr_to_rgb_row_scalar<const CHANNELS: usize, const BGRA: bool>(
-    y_row: &[i16], cb_row: &[i16], cr_row: &[i16], out_row: &mut [u8], width: usize
+    y_row: &[i16],
+    cb_row: &[i16],
+    cr_row: &[i16],
+    out_row: &mut [u8],
+    width: usize,
 ) {
     assert!(
         width >= 16
@@ -89,7 +96,7 @@ pub(crate) fn ycbcr_to_rgb_row_scalar<const CHANNELS: usize, const BGRA: bool>(
             y.try_into().unwrap(),
             cb.try_into().unwrap(),
             cr.try_into().unwrap(),
-            out_c
+            out_c,
         );
     }
 
@@ -99,7 +106,7 @@ pub(crate) fn ycbcr_to_rgb_row_scalar<const CHANNELS: usize, const BGRA: bool>(
             y_slice[start..width].try_into().unwrap(),
             cb_slice[start..width].try_into().unwrap(),
             cr_slice[start..width].try_into().unwrap(),
-            &mut out_slice[start * CHANNELS..]
+            &mut out_slice[start * CHANNELS..],
         );
     }
 }
@@ -110,7 +117,11 @@ pub(crate) fn ycbcr_to_rgb_row_scalar<const CHANNELS: usize, const BGRA: bool>(
 ///
 /// Converts to BGRA if const BGRA is true
 pub fn ycbcr_to_rgba_inner_16_scalar<const BGRA: bool>(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], output: &mut [u8], pos: &mut usize
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
+    output: &mut [u8],
+    pos: &mut usize,
 ) {
     let (_, output_position) = output.split_at_mut(*pos);
 
@@ -127,7 +138,11 @@ pub fn ycbcr_to_rgba_inner_16_scalar<const BGRA: bool>(
 ///
 /// Converts to BGR if const BGRA is true
 pub fn ycbcr_to_rgb_inner_16_scalar<const BGRA: bool>(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], output: &mut [u8], pos: &mut usize
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
+    output: &mut [u8],
+    pos: &mut usize,
 ) {
     let (_, output_position) = output.split_at_mut(*pos);
 

@@ -9,12 +9,15 @@
 //! Aarch64 color conversion routines
 //! NEON is mandatory on aarch64.
 
-#![cfg(all(feature = "neon", all(target_arch = "aarch64", target_feature = "neon")))]
+#![cfg(all(
+    feature = "neon",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
 use core::arch::aarch64::{
     int16x8_t, uint8x16_t, uint8x16x3_t, uint8x16x4_t, vaddq_s16, vcombine_s16, vcreate_s16,
     vdupq_n_s16, vdupq_n_u8, vget_low_s16, vld1q_s16, vmlal_high_laneq_s16, vmlal_laneq_s16,
     vmull_high_laneq_s16, vmull_laneq_s16, vqmovun_high_s16, vqmovun_s16, vqrdmulhq_laneq_s16,
-    vrshrn_high_n_s32, vrshrn_n_s32, vshlq_n_s16, vst3q_u8, vst4q_u8, vsubq_s16
+    vrshrn_high_n_s32, vrshrn_n_s32, vshlq_n_s16, vst3q_u8, vst4q_u8, vsubq_s16,
 };
 
 // Match native 16-bit fixed-point YCbCr -> RGB conversion bit-for-bit:
@@ -38,7 +41,7 @@ const CONSTS_LO: u64 = u64::from_ne_bytes([
     C_R_CR.to_ne_bytes()[0],
     C_R_CR.to_ne_bytes()[1],
     C_B_CB.to_ne_bytes()[0],
-    C_B_CB.to_ne_bytes()[1]
+    C_B_CB.to_ne_bytes()[1],
 ]);
 
 #[inline(always)]
@@ -48,7 +51,11 @@ unsafe fn load_consts() -> int16x8_t {
 
 #[inline(always)]
 unsafe fn ycbcr_to_rgb_16_ptr(
-    y: *const i16, cb: *const i16, cr: *const i16, cb_cr_bias: int16x8_t, consts: int16x8_t
+    y: *const i16,
+    cb: *const i16,
+    cr: *const i16,
+    cb_cr_bias: int16x8_t,
+    consts: int16x8_t,
 ) -> (uint8x16_t, uint8x16_t, uint8x16_t) {
     // SAFETY: Caller guarantees at least 16 readable i16 elements at y, cb, cr
     // and AArch64 NEON availability.
@@ -65,23 +72,15 @@ unsafe fn ycbcr_to_rgb_16_ptr(
         let g0_lo = vmlal_laneq_s16::<1>(
             vmull_laneq_s16::<0>(vget_low_s16(cb0), consts),
             vget_low_s16(cr0),
-            consts
+            consts,
         );
-        let g0_hi = vmlal_high_laneq_s16::<1>(
-            vmull_high_laneq_s16::<0>(cb0, consts),
-            cr0,
-            consts
-        );
+        let g0_hi = vmlal_high_laneq_s16::<1>(vmull_high_laneq_s16::<0>(cb0, consts), cr0, consts);
         let g1_lo = vmlal_laneq_s16::<1>(
             vmull_laneq_s16::<0>(vget_low_s16(cb1), consts),
             vget_low_s16(cr1),
-            consts
+            consts,
         );
-        let g1_hi = vmlal_high_laneq_s16::<1>(
-            vmull_high_laneq_s16::<0>(cb1, consts),
-            cr1,
-            consts
-        );
+        let g1_hi = vmlal_high_laneq_s16::<1>(vmull_high_laneq_s16::<0>(cb1, consts), cr1, consts);
 
         let g_sub_y0 = vrshrn_high_n_s32::<15>(vrshrn_n_s32::<15>(g0_lo), g0_hi);
         let g_sub_y1 = vrshrn_high_n_s32::<15>(vrshrn_n_s32::<15>(g1_lo), g1_hi);
@@ -109,7 +108,11 @@ unsafe fn ycbcr_to_rgb_16_ptr(
 
 #[inline(always)]
 pub fn ycbcr_to_rgb_neon(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8], offset: &mut usize
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
+    out: &mut [u8],
+    offset: &mut usize,
 ) {
     // check if we have enough space to write.
     let out: &mut [u8; 48] = out
@@ -126,7 +129,7 @@ pub fn ycbcr_to_rgb_neon(
             cb.as_ptr(),
             cr.as_ptr(),
             vdupq_n_s16(128),
-            load_consts()
+            load_consts(),
         );
         vst3q_u8(out.as_mut_ptr(), uint8x16x3_t(r, g, b));
     }
@@ -135,7 +138,11 @@ pub fn ycbcr_to_rgb_neon(
 
 #[inline(always)]
 pub fn ycbcr_to_bgr_neon(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8], offset: &mut usize
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
+    out: &mut [u8],
+    offset: &mut usize,
 ) {
     let out: &mut [u8; 48] = out
         .get_mut(*offset..*offset + 48)
@@ -151,7 +158,7 @@ pub fn ycbcr_to_bgr_neon(
             cb.as_ptr(),
             cr.as_ptr(),
             vdupq_n_s16(128),
-            load_consts()
+            load_consts(),
         );
         vst3q_u8(out.as_mut_ptr(), uint8x16x3_t(b, g, r));
     }
@@ -160,7 +167,11 @@ pub fn ycbcr_to_bgr_neon(
 
 #[inline(always)]
 pub fn ycbcr_to_rgba_neon(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8], offset: &mut usize
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
+    out: &mut [u8],
+    offset: &mut usize,
 ) {
     // check if we have enough space to write.
     let out: &mut [u8; 64] = out
@@ -177,7 +188,7 @@ pub fn ycbcr_to_rgba_neon(
             cb.as_ptr(),
             cr.as_ptr(),
             vdupq_n_s16(128),
-            load_consts()
+            load_consts(),
         );
         vst4q_u8(out.as_mut_ptr(), uint8x16x4_t(r, g, b, vdupq_n_u8(255)));
     }
@@ -186,7 +197,11 @@ pub fn ycbcr_to_rgba_neon(
 
 #[inline(always)]
 pub fn ycbcr_to_bgra_neon(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8], offset: &mut usize
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
+    out: &mut [u8],
+    offset: &mut usize,
 ) {
     let out: &mut [u8; 64] = out
         .get_mut(*offset..*offset + 64)
@@ -202,7 +217,7 @@ pub fn ycbcr_to_bgra_neon(
             cb.as_ptr(),
             cr.as_ptr(),
             vdupq_n_s16(128),
-            load_consts()
+            load_consts(),
         );
         vst4q_u8(out.as_mut_ptr(), uint8x16x4_t(b, g, r, vdupq_n_u8(255)));
     }
@@ -211,8 +226,14 @@ pub fn ycbcr_to_bgra_neon(
 
 #[inline(always)]
 unsafe fn ycbcr_to_rgb_16_vecs(
-    y0: int16x8_t, y1: int16x8_t, cb0: int16x8_t, cb1: int16x8_t, cr0: int16x8_t, cr1: int16x8_t,
-    cb_cr_bias: int16x8_t, consts: int16x8_t
+    y0: int16x8_t,
+    y1: int16x8_t,
+    cb0: int16x8_t,
+    cb1: int16x8_t,
+    cr0: int16x8_t,
+    cr1: int16x8_t,
+    cb_cr_bias: int16x8_t,
+    consts: int16x8_t,
 ) -> (uint8x16_t, uint8x16_t, uint8x16_t) {
     unsafe {
         let cb0 = vsubq_s16(cb0, cb_cr_bias);
@@ -223,23 +244,15 @@ unsafe fn ycbcr_to_rgb_16_vecs(
         let g0_lo = vmlal_laneq_s16::<1>(
             vmull_laneq_s16::<0>(vget_low_s16(cb0), consts),
             vget_low_s16(cr0),
-            consts
+            consts,
         );
-        let g0_hi = vmlal_high_laneq_s16::<1>(
-            vmull_high_laneq_s16::<0>(cb0, consts),
-            cr0,
-            consts
-        );
+        let g0_hi = vmlal_high_laneq_s16::<1>(vmull_high_laneq_s16::<0>(cb0, consts), cr0, consts);
         let g1_lo = vmlal_laneq_s16::<1>(
             vmull_laneq_s16::<0>(vget_low_s16(cb1), consts),
             vget_low_s16(cr1),
-            consts
+            consts,
         );
-        let g1_hi = vmlal_high_laneq_s16::<1>(
-            vmull_high_laneq_s16::<0>(cb1, consts),
-            cr1,
-            consts
-        );
+        let g1_hi = vmlal_high_laneq_s16::<1>(vmull_high_laneq_s16::<0>(cb1, consts), cr1, consts);
 
         let g_sub_y0 = vrshrn_high_n_s32::<15>(vrshrn_n_s32::<15>(g0_lo), g0_hi);
         let g_sub_y1 = vrshrn_high_n_s32::<15>(vrshrn_n_s32::<15>(g1_lo), g1_hi);
@@ -273,10 +286,17 @@ unsafe fn ycbcr_to_rgb_16_vecs(
 /// Caller guarantees AArch64 NEON availability and all input samples in `0..=255`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn ycbcr_h1v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
-    y_top: &[i16], y_bot: &[i16],
-    cb_in: &[i16], cb_near: &[i16], cb_far: &[i16],
-    cr_in: &[i16], cr_near: &[i16], cr_far: &[i16],
-    out_top: &mut [u8], out_bot: Option<&mut [u8]>, width: usize
+    y_top: &[i16],
+    y_bot: &[i16],
+    cb_in: &[i16],
+    cb_near: &[i16],
+    cb_far: &[i16],
+    cr_in: &[i16],
+    cr_near: &[i16],
+    cr_far: &[i16],
+    out_top: &mut [u8],
+    out_bot: Option<&mut [u8]>,
+    width: usize,
 ) {
     use core::arch::aarch64::{vrshrq_n_s16, vshrq_n_s16};
 
@@ -336,9 +356,8 @@ pub unsafe fn ycbcr_h1v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
 
                 let yt0 = vld1q_s16(y_top_ptr.add(x));
                 let yt1 = vld1q_s16(y_top_ptr.add(x + 8));
-                let (rt, gt, bt) = ycbcr_to_rgb_16_vecs(
-                    yt0, yt1, cb_t0, cb_t1, cr_t0, cr_t1, cb_cr_bias, consts
-                );
+                let (rt, gt, bt) =
+                    ycbcr_to_rgb_16_vecs(yt0, yt1, cb_t0, cb_t1, cr_t0, cr_t1, cb_cr_bias, consts);
                 if CHANNELS == 4 {
                     let out_vec = if SWAP_RB {
                         uint8x16x4_t(bt, gt, rt, alpha)
@@ -369,7 +388,7 @@ pub unsafe fn ycbcr_h1v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
                     let yb0 = vld1q_s16(y_bot_ptr.add(x));
                     let yb1 = vld1q_s16(y_bot_ptr.add(x + 8));
                     let (rb, gb, bb) = ycbcr_to_rgb_16_vecs(
-                        yb0, yb1, cb_b0, cb_b1, cr_b0, cr_b1, cb_cr_bias, consts
+                        yb0, yb1, cb_b0, cb_b1, cr_b0, cr_b1, cb_cr_bias, consts,
                     );
                     if CHANNELS == 4 {
                         let out_vec = if SWAP_RB {
@@ -420,10 +439,17 @@ pub unsafe fn ycbcr_h1v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
 /// Caller guarantees AArch64 NEON availability and all input samples in `0..=255`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn ycbcr_h2v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
-    y_top: &[i16], y_bot: &[i16],
-    cb_in: &[i16], cb_near: &[i16], cb_far: &[i16],
-    cr_in: &[i16], cr_near: &[i16], cr_far: &[i16],
-    out_top: &mut [u8], out_bot: Option<&mut [u8]>, width: usize
+    y_top: &[i16],
+    y_bot: &[i16],
+    cb_in: &[i16],
+    cb_near: &[i16],
+    cb_far: &[i16],
+    cr_in: &[i16],
+    cr_near: &[i16],
+    cr_far: &[i16],
+    out_top: &mut [u8],
+    out_bot: Option<&mut [u8]>,
+    width: usize,
 ) {
     use core::arch::aarch64::{vdupq_laneq_s16, vextq_s16, vshrq_n_s16, vzip1q_s16, vzip2q_s16};
 
@@ -465,7 +491,9 @@ pub unsafe fn ycbcr_h2v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
 
         #[inline(always)]
         unsafe fn load_vert(
-            in_p: *const i16, near_p: *const i16, far_p: *const i16
+            in_p: *const i16,
+            near_p: *const i16,
+            far_p: *const i16,
         ) -> (int16x8_t, int16x8_t) {
             unsafe {
                 let v = vld1q_s16(in_p);
@@ -478,7 +506,11 @@ pub unsafe fn ycbcr_h2v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
 
         #[inline(always)]
         unsafe fn horiz_pair(
-            prev: int16x8_t, cur: int16x8_t, next: int16x8_t, v_even: int16x8_t, v_odd: int16x8_t
+            prev: int16x8_t,
+            cur: int16x8_t,
+            next: int16x8_t,
+            v_even: int16x8_t,
+            v_odd: int16x8_t,
         ) -> (int16x8_t, int16x8_t) {
             unsafe {
                 let p = vextq_s16::<7>(prev, cur);
@@ -498,9 +530,8 @@ pub unsafe fn ycbcr_h2v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
                 let (crt0, crt1) = horiz_pair($cr_tp, $cr_tc, $cr_tn, v_even, v_odd);
                 let yt0 = vld1q_s16(y_top_ptr.add(x));
                 let yt1 = vld1q_s16(y_top_ptr.add(x + 8));
-                let (rt, gt, bt) = ycbcr_to_rgb_16_vecs(
-                    yt0, yt1, cbt0, cbt1, crt0, crt1, cb_cr_bias, consts
-                );
+                let (rt, gt, bt) =
+                    ycbcr_to_rgb_16_vecs(yt0, yt1, cbt0, cbt1, crt0, crt1, cb_cr_bias, consts);
                 if CHANNELS == 4 {
                     let out_vec = if SWAP_RB {
                         uint8x16x4_t(bt, gt, rt, alpha)
@@ -522,9 +553,8 @@ pub unsafe fn ycbcr_h2v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
                     let (crb0, crb1) = horiz_pair($cr_bp, $cr_bc, $cr_bn, v_even, v_odd);
                     let yb0 = vld1q_s16(y_bot_ptr.add(x));
                     let yb1 = vld1q_s16(y_bot_ptr.add(x + 8));
-                    let (rb, gb, bb) = ycbcr_to_rgb_16_vecs(
-                        yb0, yb1, cbb0, cbb1, crb0, crb1, cb_cr_bias, consts
-                    );
+                    let (rb, gb, bb) =
+                        ycbcr_to_rgb_16_vecs(yb0, yb1, cbb0, cbb1, crb0, crb1, cb_cr_bias, consts);
                     if CHANNELS == 4 {
                         let out_vec = if SWAP_RB {
                             uint8x16x4_t(bb, gb, rb, alpha)
@@ -555,14 +585,30 @@ pub unsafe fn ycbcr_h2v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
 
                 let mut c = 0usize;
                 while c + 16 <= chroma_w {
-                    let (cb_tn, cb_bn) =
-                        load_vert(cb_in_ptr.add(c + 8), cb_near_ptr.add(c + 8), cb_far_ptr.add(c + 8));
-                    let (cr_tn, cr_bn) =
-                        load_vert(cr_in_ptr.add(c + 8), cr_near_ptr.add(c + 8), cr_far_ptr.add(c + 8));
+                    let (cb_tn, cb_bn) = load_vert(
+                        cb_in_ptr.add(c + 8),
+                        cb_near_ptr.add(c + 8),
+                        cb_far_ptr.add(c + 8),
+                    );
+                    let (cr_tn, cr_bn) = load_vert(
+                        cr_in_ptr.add(c + 8),
+                        cr_near_ptr.add(c + 8),
+                        cr_far_ptr.add(c + 8),
+                    );
                     emit_16!(
                         c * 2,
-                        cb_tp, cb_tc, cb_tn, cb_bp, cb_bc, cb_bn,
-                        cr_tp, cr_tc, cr_tn, cr_bp, cr_bc, cr_bn,
+                        cb_tp,
+                        cb_tc,
+                        cb_tn,
+                        cb_bp,
+                        cb_bc,
+                        cb_bn,
+                        cr_tp,
+                        cr_tc,
+                        cr_tn,
+                        cr_bp,
+                        cr_bc,
+                        cr_bn,
                         $bot_opt
                     );
                     cb_tp = cb_tc;
@@ -582,8 +628,18 @@ pub unsafe fn ycbcr_h2v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
                 let cr_bn = vdupq_laneq_s16::<7>(cr_bc);
                 emit_16!(
                     c * 2,
-                    cb_tp, cb_tc, cb_tn, cb_bp, cb_bc, cb_bn,
-                    cr_tp, cr_tc, cr_tn, cr_bp, cr_bc, cr_bn,
+                    cb_tp,
+                    cb_tc,
+                    cb_tn,
+                    cb_bp,
+                    cb_bc,
+                    cb_bn,
+                    cr_tp,
+                    cr_tc,
+                    cr_tn,
+                    cr_bp,
+                    cr_bc,
+                    cr_bn,
                     $bot_opt
                 );
             }};
@@ -602,7 +658,11 @@ pub unsafe fn ycbcr_h2v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
 /// # Safety
 /// The caller must ensure AArch64 NEON is available and input samples are in `0..=255`.
 pub unsafe fn ycbcr_to_rgb_row_neon<const BGR: bool>(
-    y_row: &[i16], cb_row: &[i16], cr_row: &[i16], out_row: &mut [u8], width: usize
+    y_row: &[i16],
+    cb_row: &[i16],
+    cr_row: &[i16],
+    out_row: &mut [u8],
+    width: usize,
 ) {
     assert!(
         width >= 16
@@ -621,8 +681,13 @@ pub unsafe fn ycbcr_to_rgb_row_neon<const BGR: bool>(
         let consts = load_consts();
         let mut x = 0usize;
         while x + 16 <= width {
-            let (r, g, b) =
-                ycbcr_to_rgb_16_ptr(y_ptr.add(x), cb_ptr.add(x), cr_ptr.add(x), cb_cr_bias, consts);
+            let (r, g, b) = ycbcr_to_rgb_16_ptr(
+                y_ptr.add(x),
+                cb_ptr.add(x),
+                cr_ptr.add(x),
+                cb_cr_bias,
+                consts,
+            );
             let out_vec = if BGR {
                 uint8x16x3_t(b, g, r)
             } else {
@@ -638,7 +703,7 @@ pub unsafe fn ycbcr_to_rgb_row_neon<const BGR: bool>(
                 cb_ptr.add(last),
                 cr_ptr.add(last),
                 cb_cr_bias,
-                consts
+                consts,
             );
             let out_vec = if BGR {
                 uint8x16x3_t(b, g, r)
@@ -655,7 +720,11 @@ pub unsafe fn ycbcr_to_rgb_row_neon<const BGR: bool>(
 /// # Safety
 /// The caller must ensure AArch64 NEON is available and input samples are in `0..=255`.
 pub unsafe fn ycbcr_to_rgba_row_neon<const BGRA: bool>(
-    y_row: &[i16], cb_row: &[i16], cr_row: &[i16], out_row: &mut [u8], width: usize
+    y_row: &[i16],
+    cb_row: &[i16],
+    cr_row: &[i16],
+    out_row: &mut [u8],
+    width: usize,
 ) {
     assert!(
         width >= 16
@@ -675,8 +744,13 @@ pub unsafe fn ycbcr_to_rgba_row_neon<const BGRA: bool>(
         let alpha = vdupq_n_u8(255);
         let mut x = 0usize;
         while x + 16 <= width {
-            let (r, g, b) =
-                ycbcr_to_rgb_16_ptr(y_ptr.add(x), cb_ptr.add(x), cr_ptr.add(x), cb_cr_bias, consts);
+            let (r, g, b) = ycbcr_to_rgb_16_ptr(
+                y_ptr.add(x),
+                cb_ptr.add(x),
+                cr_ptr.add(x),
+                cb_cr_bias,
+                consts,
+            );
             let out_vec = if BGRA {
                 uint8x16x4_t(b, g, r, alpha)
             } else {
@@ -692,7 +766,7 @@ pub unsafe fn ycbcr_to_rgba_row_neon<const BGRA: bool>(
                 cb_ptr.add(last),
                 cr_ptr.add(last),
                 cb_cr_bias,
-                consts
+                consts,
             );
             let out_vec = if BGRA {
                 uint8x16x4_t(b, g, r, alpha)

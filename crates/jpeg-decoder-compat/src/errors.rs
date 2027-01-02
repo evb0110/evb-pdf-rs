@@ -16,7 +16,7 @@ use zune_core::bytestream::ZByteIoError;
 
 use crate::misc::{
     START_OF_FRAME_EXT_AR, START_OF_FRAME_EXT_SEQ, START_OF_FRAME_LOS_SEQ,
-    START_OF_FRAME_LOS_SEQ_AR, START_OF_FRAME_PROG_DCT_AR
+    START_OF_FRAME_LOS_SEQ_AR, START_OF_FRAME_PROG_DCT_AR,
 };
 
 /// Common Decode errors
@@ -56,7 +56,7 @@ pub enum DecodeErrors {
     /// Decoding was cancelled early by the cancel check.
     ///
     /// See [`JpegDecoder::set_cancel`](crate::JpegDecoder::set_cancel).
-    Cancelled
+    Cancelled,
 }
 
 #[cfg(feature = "std")]
@@ -146,7 +146,7 @@ pub enum UnsupportedSchemes {
     /// Progressive DCT, arithmetic coding,
     ProgressiveDctArithmetic,
     /// Lossless ( sequential), arithmetic coding
-    LosslessArithmetic
+    LosslessArithmetic,
 }
 
 impl Debug for UnsupportedSchemes {
@@ -187,7 +187,7 @@ impl UnsupportedSchemes {
             START_OF_FRAME_LOS_SEQ_AR => Some(Self::LosslessArithmetic),
             START_OF_FRAME_EXT_SEQ => Some(Self::ExtendedSequentialHuffman),
             START_OF_FRAME_EXT_AR => Some(Self::ExtendedSequentialDctArithmetic),
-            _ => None
+            _ => None,
         }
     }
 }

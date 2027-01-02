@@ -52,11 +52,11 @@ pub enum Marker {
     /// Comment
     COM,
     /// Unknown markers
-    UNKNOWN(u8)
+    UNKNOWN(u8),
 }
 
 impl Marker {
-    #[must_use] 
+    #[must_use]
     pub fn from_u8(n: u8) -> Option<Marker> {
         use self::Marker::{APP, COM, DAC, DHT, DNL, DQT, DRI, EOI, RST, SOF, SOI, SOS, UNKNOWN};
 
@@ -92,7 +92,7 @@ impl Marker {
             0xDC => Some(DNL),
             0xDD => Some(DRI),
             0xE0..=0xEF => Some(APP(n - 0xE0)),
-            _ => Some(UNKNOWN(n))
+            _ => Some(UNKNOWN(n)),
         }
     }
 }

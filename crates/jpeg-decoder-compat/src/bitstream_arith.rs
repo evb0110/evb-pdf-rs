@@ -366,7 +366,9 @@ impl BitStreamArithmetic {
 
     /// Decode the next bit, using the provided context index
     pub(crate) fn decode_bit<T>(
-        &mut self, context: &mut StatisticsEntry, reader: &mut ZReader<T>,
+        &mut self,
+        context: &mut StatisticsEntry,
+        reader: &mut ZReader<T>,
     ) -> Result<u8, DecodeErrors>
     where
         T: ZByteReaderTrait,
@@ -406,14 +408,21 @@ impl BitStreamArithmetic {
     )]
     #[inline(always)]
     fn decode_dc<T>(
-        &mut self, reader: &mut ZReader<T>, dc_table: &mut ArithDCTables, dc_prediction: &mut i32,
+        &mut self,
+        reader: &mut ZReader<T>,
+        dc_table: &mut ArithDCTables,
+        dc_prediction: &mut i32,
         last_dc_diff: &mut i32,
     ) -> Result<bool, DecodeErrors>
     where
         T: ZByteReaderTrait,
     {
         let prev_dc_difference: i32 = *last_dc_diff;
-        let lthresh = i32::from(if dc_table.l == 0 { 0 } else { 1u16 << (dc_table.l - 1) });
+        let lthresh = i32::from(if dc_table.l == 0 {
+            0
+        } else {
+            1u16 << (dc_table.l - 1)
+        });
         let uthresh = i32::from(1u16 << dc_table.u);
         let size_class: usize = if prev_dc_difference.abs() <= lthresh {
             2
@@ -432,7 +441,11 @@ impl BitStreamArithmetic {
         let leading_bins = &mut dc_table.leading[size_class];
 
         let d = self.decode_bit(&mut leading_bins.s0, reader)?;
-        let dc_diff: i32 = if d == 0 { 0 } else { self.decode_v_dc(size_class, dc_table, reader)? };
+        let dc_diff: i32 = if d == 0 {
+            0
+        } else {
+            self.decode_v_dc(size_class, dc_table, reader)?
+        };
 
         // a fully strict decoder would reject overflow
         *dc_prediction = dc_prediction.wrapping_add(dc_diff);
@@ -442,7 +455,10 @@ impl BitStreamArithmetic {
     }
 
     fn decode_v_dc<T>(
-        &mut self, size_class: usize, dc_table: &mut ArithDCTables, reader: &mut ZReader<T>,
+        &mut self,
+        size_class: usize,
+        dc_table: &mut ArithDCTables,
+        reader: &mut ZReader<T>,
     ) -> Result<i32, DecodeErrors>
     where
         T: ZByteReaderTrait,
@@ -503,7 +519,11 @@ impl BitStreamArithmetic {
     }
 
     fn decode_v_ac<T>(
-        &mut self, pos: u8, k_low: bool, ac_table: &mut ArithACTables, reader: &mut ZReader<T>,
+        &mut self,
+        pos: u8,
+        k_low: bool,
+        ac_table: &mut ArithACTables,
+        reader: &mut ZReader<T>,
     ) -> Result<i32, DecodeErrors>
     where
         T: ZByteReaderTrait,
@@ -573,17 +593,17 @@ impl BitStreamArithmetic {
 /// by the borrowing raw-output session.
 #[derive(Clone, Copy)]
 pub(crate) struct ArithBitstreamState {
-    initialized:         bool,
-    a:                   u32,
-    c:                   u32,
-    ct:                  u8,
-    marker:              Option<Marker>,
+    initialized: bool,
+    a: u32,
+    c: u32,
+    ct: u8,
+    marker: Option<Marker>,
     successive_low_mask: i16,
-    spec_start:          u8,
-    spec_end:            u8,
-    overread_by:         usize,
-    seen_eoi:            bool,
-    eob_run:             i32
+    spec_start: u8,
+    spec_end: u8,
+    overread_by: usize,
+    seen_eoi: bool,
+    eob_run: i32,
 }
 
 impl BitStream for BitStreamArithmetic {
@@ -596,7 +616,8 @@ impl BitStream for BitStreamArithmetic {
 
     #[inline(always)]
     fn get_dc_table(
-        tables: &mut EntropyTables, dc_pos: usize,
+        tables: &mut EntropyTables,
+        dc_pos: usize,
     ) -> Result<&mut Self::DCEntropyTable, DecodeErrors> {
         tables.dc_arithmetic.get_mut(dc_pos).ok_or_else(|| {
             DecodeErrors::Format(format!(
@@ -607,7 +628,8 @@ impl BitStream for BitStreamArithmetic {
 
     #[inline(always)]
     fn get_ac_table(
-        tables: &mut EntropyTables, ac_pos: usize,
+        tables: &mut EntropyTables,
+        ac_pos: usize,
     ) -> Result<&mut Self::ACEntropyTable, DecodeErrors> {
         tables.ac_arithmetic.get_mut(ac_pos).ok_or_else(|| {
             DecodeErrors::Format(format!(
@@ -618,7 +640,9 @@ impl BitStream for BitStreamArithmetic {
 
     #[inline(always)]
     fn get_dc_ac_tables(
-        tables: &mut EntropyTables, dc_pos: usize, ac_pos: usize,
+        tables: &mut EntropyTables,
+        dc_pos: usize,
+        ac_pos: usize,
     ) -> Result<(&mut Self::DCEntropyTable, &mut Self::ACEntropyTable), DecodeErrors> {
         Ok((
             tables.dc_arithmetic.get_mut(dc_pos).ok_or_else(|| {
@@ -725,17 +749,17 @@ impl BitStream for BitStreamArithmetic {
     #[inline(always)]
     fn save_state(&self) -> ArithBitstreamState {
         ArithBitstreamState {
-            initialized:         self.initialized,
-            a:                   self.a,
-            c:                   self.c,
-            ct:                  self.ct,
-            marker:              self.marker,
+            initialized: self.initialized,
+            a: self.a,
+            c: self.c,
+            ct: self.ct,
+            marker: self.marker,
             successive_low_mask: self.successive_low_mask,
-            spec_start:          self.spec_start,
-            spec_end:            self.spec_end,
-            overread_by:         self.overread_by,
-            seen_eoi:            self.seen_eoi,
-            eob_run:             self.eob_run
+            spec_start: self.spec_start,
+            spec_end: self.spec_end,
+            overread_by: self.overread_by,
+            seen_eoi: self.seen_eoi,
+            eob_run: self.eob_run,
         }
     }
 
@@ -764,7 +788,9 @@ impl BitStream for BitStreamArithmetic {
         match snapshot {
             crate::bitstream::BitstreamStateSnapshot::Arithmetic(s) => self.restore_state(s),
             crate::bitstream::BitstreamStateSnapshot::None => {}
-            crate::bitstream::BitstreamStateSnapshot::Huffman(_) => unreachable!("Arithmetic stream given Huffman snapshot"),
+            crate::bitstream::BitstreamStateSnapshot::Huffman(_) => {
+                unreachable!("Arithmetic stream given Huffman snapshot")
+            }
         }
     }
 
@@ -800,9 +826,14 @@ impl BitStream for BitStreamArithmetic {
     )]
     #[inline(never)]
     fn decode_mcu_block<T>(
-        &mut self, reader: &mut ZReader<T>, dc_table: &mut ArithDCTables,
-        ac_table: &mut ArithACTables, qt_table: &[i32; DCT_BLOCK], block: &mut [i32; 64],
-        dc_prediction: &mut i32, last_dc_diff: &mut i32,
+        &mut self,
+        reader: &mut ZReader<T>,
+        dc_table: &mut ArithDCTables,
+        ac_table: &mut ArithACTables,
+        qt_table: &[i32; DCT_BLOCK],
+        block: &mut [i32; 64],
+        dc_prediction: &mut i32,
+        last_dc_diff: &mut i32,
     ) -> Result<u16, DecodeErrors>
     where
         T: ZByteReaderTrait,
@@ -850,8 +881,11 @@ impl BitStream for BitStreamArithmetic {
     /// This updates DC prediction but we never dequantize and we never do any Zig-Zag translation
     /// either. Still returns the index of the last component read.
     fn discard_mcu_block<T>(
-        &mut self, reader: &mut ZReader<T>, dc_table: &mut ArithDCTables,
-        ac_table: &mut ArithACTables, last_dc_diff: &mut i32,
+        &mut self,
+        reader: &mut ZReader<T>,
+        dc_table: &mut ArithDCTables,
+        ac_table: &mut ArithACTables,
+        last_dc_diff: &mut i32,
     ) -> Result<u16, DecodeErrors>
     where
         T: ZByteReaderTrait,
@@ -874,11 +908,16 @@ impl BitStream for BitStreamArithmetic {
     #[allow(clippy::cast_possible_truncation)]
     #[inline]
     fn decode_prog_dc_first<T>(
-        &mut self, reader: &mut ZReader<T>, dc_table: &mut ArithDCTables, block: &mut i16,
-        dc_prediction: &mut i32, last_dc_diff: &mut i32, _suspend_at_eof: bool
+        &mut self,
+        reader: &mut ZReader<T>,
+        dc_table: &mut ArithDCTables,
+        block: &mut i16,
+        dc_prediction: &mut i32,
+        last_dc_diff: &mut i32,
+        _suspend_at_eof: bool,
     ) -> Result<(), DecodeErrors>
     where
-        T: ZByteReaderTrait
+        T: ZByteReaderTrait,
     {
         self.decode_dc(reader, dc_table, dc_prediction, last_dc_diff)?;
         *block = (*dc_prediction as i16).wrapping_mul(self.successive_low_mask);
@@ -887,7 +926,9 @@ impl BitStream for BitStreamArithmetic {
 
     #[inline]
     fn decode_prog_dc_refine<T>(
-        &mut self, reader: &mut ZReader<T>, block: &mut i16,
+        &mut self,
+        reader: &mut ZReader<T>,
+        block: &mut i16,
     ) -> Result<(), DecodeErrors>
     where
         T: ZByteReaderTrait,
@@ -905,7 +946,10 @@ impl BitStream for BitStreamArithmetic {
     }
 
     fn decode_mcu_ac_first<T>(
-        &mut self, reader: &mut ZReader<T>, ac_table: &mut ArithACTables, block: &mut [i16; 64],
+        &mut self,
+        reader: &mut ZReader<T>,
+        ac_table: &mut ArithACTables,
+        block: &mut [i16; 64],
     ) -> Result<bool, DecodeErrors>
     where
         T: ZByteReaderTrait,
@@ -951,7 +995,10 @@ impl BitStream for BitStreamArithmetic {
 
     #[allow(clippy::too_many_lines, clippy::op_ref)]
     fn decode_mcu_ac_refine<T>(
-        &mut self, reader: &mut ZReader<T>, ac_table: &mut ArithACTables, block: &mut [i16; 64],
+        &mut self,
+        reader: &mut ZReader<T>,
+        ac_table: &mut ArithACTables,
+        block: &mut [i16; 64],
     ) -> Result<bool, DecodeErrors>
     where
         T: ZByteReaderTrait,

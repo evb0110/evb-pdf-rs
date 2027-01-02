@@ -25,7 +25,7 @@ fn frame(width: u16, height: u16, components: &[(u8, u8)]) -> Vec<u8> {
         0xC0,
         0,
         8 + 3 * u8::try_from(components.len()).unwrap(),
-        8
+        8,
     ]);
     data.extend_from_slice(&height.to_be_bytes());
     data.extend_from_slice(&width.to_be_bytes());
@@ -47,13 +47,16 @@ fn scan(data: &mut Vec<u8>, components: &[u8], blocks: &[(i32, bool)]) {
 }
 
 fn scan_with_codes(
-    data: &mut Vec<u8>, components: &[u8], blocks: &[(i32, bool)], zero_is_ac: bool
+    data: &mut Vec<u8>,
+    components: &[u8],
+    blocks: &[(i32, bool)],
+    zero_is_ac: bool,
 ) {
     data.extend_from_slice(&[
         0xFF,
         0xDA,
         0,
-        6 + 2 * u8::try_from(components.len()).unwrap()
+        6 + 2 * u8::try_from(components.len()).unwrap(),
     ]);
     data.push(u8::try_from(components.len()).unwrap());
     for &id in components {
@@ -71,7 +74,11 @@ fn scan_with_codes(
         let size = 32 - magnitude.leading_zeros();
         emit(size, 4);
         if size != 0 {
-            let value = if difference < 0 { (1 << size) - 1 - magnitude } else { magnitude };
+            let value = if difference < 0 {
+                (1 << size) - 1 - magnitude
+            } else {
+                magnitude
+            };
             emit(value, size);
         }
         if ac {
@@ -102,7 +109,7 @@ fn options(strict: bool) -> DecoderOptions {
 fn bad_huffman_code_consumes_seventeen_bits_only_in_lenient_mode() {
     let mut data = frame(8, 8, &[(1, 0x11)]);
     data.extend_from_slice(&[
-        0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0xFF, 0, 0xFF, 0, 0x9F, 0xFF, 0xD9
+        0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0xFF, 0, 0xFF, 0, 0x9F, 0xFF, 0xD9,
     ]);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&data), options(false));
     assert_eq!(decoder.decode().unwrap(), [128; 8 * 8 * 3]);
@@ -170,7 +177,11 @@ fn repeated_sequential_scan_preserves_ac_and_resets_dc_prediction() {
 
     // A single scan with the final DC and the retained AC is the pixel oracle.
     let mut reference = frame(8, 8, &[(1, 0x11), (2, 0x11), (3, 0x11)]);
-    scan(&mut reference, &[1, 2, 3], &[(1, true), (0, false), (0, false)]);
+    scan(
+        &mut reference,
+        &[1, 2, 3],
+        &[(1, true), (0, false), (0, false)],
+    );
     reference.extend_from_slice(&[0xFF, 0xD9]);
     let scaled_options = options(false).jpeg_set_scale(crate::JpegScale::Half);
     let expected = JpegDecoder::new_with_options(ZCursor::new(&reference), scaled_options)
@@ -295,7 +306,10 @@ fn truncated_next_sos_preserves_completed_component_data() {
     let mut control = data.clone();
     control.extend_from_slice(&[0xFF, 0xD9]);
     data.extend_from_slice(&[0xFF, 0xDA, 0, 8, 1]);
-    for opts in [options(false), options(false).jpeg_set_scale(crate::JpegScale::Half)] {
+    for opts in [
+        options(false),
+        options(false).jpeg_set_scale(crate::JpegScale::Half),
+    ] {
         let mut expected = JpegDecoder::new_with_options(ZCursor::new(&control), opts);
         let mut actual = JpegDecoder::new_with_options(ZCursor::new(&data), opts);
         let expected = expected.decode().unwrap();
@@ -342,9 +356,9 @@ mod growing {
     use super::*;
 
     struct GrowingInput {
-        data:     Vec<u8>,
-        visible:  Rc<Cell<usize>>,
-        position: usize
+        data: Vec<u8>,
+        visible: Rc<Cell<usize>>,
+        position: usize,
     }
 
     impl Read for GrowingInput {
@@ -373,7 +387,7 @@ mod growing {
             let position = match from {
                 SeekFrom::Start(position) => i64::try_from(position),
                 SeekFrom::End(offset) => i64::try_from(self.visible.get()).map(|end| end + offset),
-                SeekFrom::Current(offset) => i64::try_from(self.position).map(|end| end + offset)
+                SeekFrom::Current(offset) => i64::try_from(self.position).map(|end| end + offset),
             }
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
             self.position = usize::try_from(position)
@@ -404,9 +418,9 @@ mod growing {
         let expected = complete.decode().unwrap();
         let visible = Rc::new(Cell::new(0));
         let input = GrowingInput {
-            data:     data.clone(),
-            visible:  visible.clone(),
-            position: 0
+            data: data.clone(),
+            visible: visible.clone(),
+            position: 0,
         };
         let mut decoder = JpegDecoder::new_with_options(input, options(false));
         decoder.set_incremental_mode(true);
@@ -440,7 +454,10 @@ mod growing {
     #[test]
     fn restart_checkpoints_do_not_outlive_rolled_back_coefficient_rows() {
         fn restarted_scan(
-            data: &mut Vec<u8>, ids: &[u8], blocks_per_mcu: usize, blocks: &[(i32, bool)]
+            data: &mut Vec<u8>,
+            ids: &[u8],
+            blocks_per_mcu: usize,
+            blocks: &[(i32, bool)],
         ) {
             let header_size = 8 + 2 * ids.len();
             for (mcu, blocks) in blocks.chunks_exact(blocks_per_mcu).enumerate() {
@@ -471,7 +488,7 @@ mod growing {
         let input = GrowingInput {
             data: data.clone(),
             visible,
-            position: 0
+            position: 0,
         };
         let mut decoder = JpegDecoder::new_with_options(input, options(false));
         decoder.decode_headers().unwrap();
@@ -503,9 +520,9 @@ mod growing {
         let expected = complete.decode().unwrap();
         let visible = Rc::new(Cell::new(0));
         let input = GrowingInput {
-            data:     data.clone(),
-            visible:  visible.clone(),
-            position: 0
+            data: data.clone(),
+            visible: visible.clone(),
+            position: 0,
         };
         let mut decoder = JpegDecoder::new_with_options(input, options(false));
         decoder.set_incremental_mode(true);
@@ -540,7 +557,7 @@ mod growing {
         let input = GrowingInput {
             data,
             visible,
-            position: 0
+            position: 0,
         };
         let mut decoder = JpegDecoder::new_with_options(input, options(false));
         decoder.set_incremental_mode(true);

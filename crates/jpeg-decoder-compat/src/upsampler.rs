@@ -87,7 +87,10 @@ use zune_core::options::DecoderOptions;
 
 use crate::components::UpSampler;
 
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+))]
 #[cfg(feature = "x86")]
 mod avx2;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -100,7 +103,10 @@ mod scalar;
 // choose the best possible implementation for this platform
 #[allow(unused_variables)]
 pub fn choose_horizontal_samp_function(options: &DecoderOptions) -> UpSampler {
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
     #[cfg(feature = "x86")]
     if options.use_avx2() {
         return |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
@@ -123,7 +129,10 @@ pub fn choose_horizontal_samp_function(options: &DecoderOptions) -> UpSampler {
 
 #[allow(unused_variables)]
 pub fn choose_hv_samp_function(options: &DecoderOptions) -> UpSampler {
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
     #[cfg(feature = "x86")]
     if options.use_avx2() {
         return |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
@@ -146,7 +155,10 @@ pub fn choose_hv_samp_function(options: &DecoderOptions) -> UpSampler {
 
 #[allow(unused_variables)]
 pub fn choose_v_samp_function(options: &DecoderOptions) -> UpSampler {
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
     #[cfg(feature = "x86")]
     if options.use_avx2() {
         return |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
@@ -169,7 +181,10 @@ pub fn choose_v_samp_function(options: &DecoderOptions) -> UpSampler {
 
 /// Upsample nothing
 pub fn upsample_no_op(
-    _input: &[i16], _in_ref: &[i16], _in_near: &[i16], _scratch_space: &mut [i16],
+    _input: &[i16],
+    _in_ref: &[i16],
+    _in_near: &[i16],
+    _scratch_space: &mut [i16],
     _output: &mut [i16],
 ) {
 }
@@ -193,12 +208,12 @@ mod tests {
         for (jpeg, vertical) in [
             (
                 &include_bytes!("../../../test-images/jpeg/fancy_narrow_422_4x3.jpg")[..],
-                1
+                1,
             ),
             (
                 &include_bytes!("../../../test-images/jpeg/fancy_narrow_420_2x3.jpg")[..],
-                2
-            )
+                2,
+            ),
         ] {
             for width in 1..=6 {
                 for options in [DecoderOptions::new_safe(), DecoderOptions::new_fast()] {
@@ -211,7 +226,11 @@ mod tests {
                     if width > 4 {
                         assert_eq!(
                             component.sample_ratio,
-                            if vertical == 1 { SampleRatios::H } else { SampleRatios::HV }
+                            if vertical == 1 {
+                                SampleRatios::H
+                            } else {
+                                SampleRatios::HV
+                            }
                         );
                         continue;
                     }
@@ -264,12 +283,12 @@ mod tests {
             0xff, 0xc4, 0x00, 0x16, 0x10, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x15, 0xff, 0xda, 0x00, 0x0c,
             0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x5f, 0x37, 0xdf,
-            0xff, 0xd9
+            0xff, 0xd9,
         ];
         for options in [DecoderOptions::new_safe(), DecoderOptions::new_fast()] {
             let mut decoder = crate::JpegDecoder::new_with_options(
                 zune_core::bytestream::ZCursor::new(JPEG),
-                options
+                options,
             );
             let pixels = decoder.decode().unwrap();
             assert_eq!(pixels.len(), 14 * 10 * 3);
@@ -296,7 +315,7 @@ mod tests {
             for (horizontal, vertical, sampler) in [
                 (true, false, choose_horizontal_samp_function(&options)),
                 (false, true, choose_v_samp_function(&options)),
-                (true, true, choose_hv_samp_function(&options))
+                (true, true, choose_hv_samp_function(&options)),
             ] {
                 let row_width = width * if horizontal { 2 } else { 1 };
                 let height = if vertical { 2 } else { 1 };
@@ -307,7 +326,7 @@ mod tests {
                     &near,
                     &far,
                     &mut vec![0; width * 2],
-                    &mut output[..length]
+                    &mut output[..length],
                 );
                 for y in 0..height {
                     for x in 0..row_width {
@@ -338,7 +357,7 @@ mod tests {
                                     + if y == 0 { 1 } else { 2 })
                                     >> 2
                             }
-                            _ => unreachable!()
+                            _ => unreachable!(),
                         };
                         assert_eq!(
                             output[y * row_width + x],
@@ -372,7 +391,10 @@ mod tests {
         }
     }
 
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
     #[cfg(feature = "x86")]
     #[cfg(target_feature = "avx2")]
     mod avx2_impl {
