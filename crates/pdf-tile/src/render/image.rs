@@ -337,6 +337,29 @@ pub(crate) fn take_alpha_layer_cost() -> (u64, u64) {
 }
 
 impl Renderer<'_> {
+    fn alpha_work_bounds(&self, a: Rect, b: Rect) -> (Option<Rect>, bool) {
+        if !bounded_alpha_enabled()
+            || self.in_type3_glyph
+            || self.inside_pattern
+            || !self.allow_work_bounded_alpha
+        {
+            return (None, false);
+        }
+        if let Some(clip) = self.bounded_alpha_clip {
+            (alpha_layer_bounds(a, b, clip), false)
+        } else if work_bounds_alpha_enabled() {
+            let target = Rect::new(
+                0.0,
+                0.0,
+                f64::from(self.ctx.width()),
+                f64::from(self.ctx.height()),
+            );
+            (alpha_layer_bounds(a, b, target), true)
+        } else {
+            (None, false)
+        }
+    }
+
     fn draw_image_with_alpha_mask(
         &mut self,
         image_data: RenderImageData<'_>,
@@ -361,39 +384,19 @@ impl Renderer<'_> {
         // transparent outside their union, including after DestIn.
         // Using a work bound instead of a layer clip avoids applying an active
         // fractional or non-rectangular clip's coverage twice.
-        let (bounded, used_work_limit_only) = if bounded_alpha_enabled()
-            && !self.in_type3_glyph
-            && !self.inside_pattern
-            && self.allow_work_bounded_alpha
-        {
-            let image = image_transform.transform_rect_bbox(Rect::new(
-                0.0,
-                0.0,
-                f64::from(img_width),
-                f64::from(img_height),
-            ));
-            let mask = mask_transform.transform_rect_bbox(Rect::new(
-                0.0,
-                0.0,
-                f64::from(alpha_data.width),
-                f64::from(alpha_data.height),
-            ));
-            if let Some(clip) = self.bounded_alpha_clip {
-                (alpha_layer_bounds(image, mask, clip), false)
-            } else if work_bounds_alpha_enabled() {
-                let target = Rect::new(
-                    0.0,
-                    0.0,
-                    f64::from(self.ctx.width()),
-                    f64::from(self.ctx.height()),
-                );
-                (alpha_layer_bounds(image, mask, target), true)
-            } else {
-                (None, false)
-            }
-        } else {
-            (None, false)
-        };
+        let image = image_transform.transform_rect_bbox(Rect::new(
+            0.0,
+            0.0,
+            f64::from(img_width),
+            f64::from(img_height),
+        ));
+        let mask = mask_transform.transform_rect_bbox(Rect::new(
+            0.0,
+            0.0,
+            f64::from(alpha_data.width),
+            f64::from(alpha_data.height),
+        ));
+        let (bounded, used_work_limit_only) = self.alpha_work_bounds(image, mask);
         if bounded.is_some_and(|r| r.width() <= 0.0 || r.height() <= 0.0) {
             return;
         }
@@ -1207,26 +1210,43 @@ impl Renderer<'_> {
 
                         let (sx, sy) = decoded.scale_factors();
                         transform *= Affine::scale_non_uniform(sx as f64, sy as f64);
-                        let (width, height) = (self.ctx.width(), self.ctx.height());
                         let stencil_rect =
                             Rect::new(0.0, 0.0, decoded.width() as f64, decoded.height() as f64);
-                        let mask_pix = {
-                            let mut ctx = self.child_context(width, height);
-                            let mut sub_renderer = Renderer::new(&mut ctx, self.global);
-                            let mut sub_pix = Pixmap::new(width, height);
-                            sub_renderer.ctx.set_transform(transform);
-                            sub_renderer.draw_decoded_stencil(decoded, [255, 255, 255], None);
-                            sub_renderer.paint_child(&mut sub_pix);
-                            sub_pix
-                        };
+                        let rect = transform.transform_rect_bbox(stencil_rect);
+                        let (bounded, _) = self.alpha_work_bounds(rect, rect);
 
-                        self.ctx.push_layer(
-                            None,
-                            Some(self.ctx.blend_mode()),
-                            None,
-                            Some(Mask::new_luminance(&mask_pix)),
-                            None,
-                        );
+                        if let Some(work_bounds) = bounded {
+                            if work_bounds.width() <= 0.0 || work_bounds.height() <= 0.0 {
+                                self.ctx
+                                    .set_aliasing_threshold(self.global.aliasing_threshold);
+                                return;
+                            }
+                            self.ctx
+                                .push_layer_with_work_bounds(work_bounds, None, None, None);
+                        } else {
+                            let (width, height) = (self.ctx.width(), self.ctx.height());
+                            let mask_pix = {
+                                let mut ctx = self.child_context(width, height);
+                                let mut sub_renderer = Renderer::new(&mut ctx, self.global);
+                                let mut sub_pix = Pixmap::new(width, height);
+                                sub_renderer.ctx.set_transform(transform);
+                                sub_renderer.draw_decoded_stencil(
+                                    Rc::clone(&decoded),
+                                    [255, 255, 255],
+                                    None,
+                                );
+                                sub_renderer.paint_child(&mut sub_pix);
+                                sub_pix
+                            };
+
+                            self.ctx.push_layer(
+                                None,
+                                Some(self.ctx.blend_mode()),
+                                None,
+                                Some(Mask::new_luminance(&mask_pix)),
+                                None,
+                            );
+                        }
                         self.ctx.set_transform(transform);
 
                         let clip_path = self.set_paint(paint, || stencil_rect, false);
@@ -1236,6 +1256,20 @@ impl Renderer<'_> {
                         self.ctx.fill_rect(&stencil_rect);
                         if clip_path.is_some() {
                             self.ctx.pop_clip();
+                        }
+
+                        if let Some(work_bounds) = bounded {
+                            let dest_in =
+                                Some(peniko::BlendMode::new(Mix::Normal, Compose::DestIn));
+                            self.ctx
+                                .push_layer_with_work_bounds(work_bounds, dest_in, None, None);
+                            self.ctx.set_paint_transform(Affine::IDENTITY);
+                            self.ctx.set_transform(transform);
+                            let old_rule = *self.ctx.fill_rule();
+                            self.ctx.set_fill_rule(Fill::NonZero);
+                            self.draw_decoded_stencil(decoded, [255, 255, 255], None);
+                            self.ctx.set_fill_rule(old_rule);
+                            self.ctx.pop_layer();
                         }
 
                         self.ctx.pop_layer();
@@ -1787,10 +1821,15 @@ pub(super) fn decoded_raster(
     (width, height): (u16, u16),
 ) -> Option<Rc<DecodedRaster>> {
     let all = 0..r.height();
-    // A picture small enough to be kept as drawn is drawn whole.
+    // A picture small enough to be kept as drawn is drawn whole. One that is
+    // kept decoded is decoded once, as each part of it costs nearly as much.
     let drawn = (target.0 as usize + 4) * (target.1 as usize + 4) * 3;
+    let whole = {
+        let cache = global.image_cache.borrow();
+        cache.fits(drawn) || key.is_some_and(|key| cache.keeps_jpx(key, r.width(), all.end))
+    };
     let mut rows = visible_image_region_for(width, height, transform, r.width(), all.end)
-        .filter(|_| !global.image_cache.borrow().fits(drawn))
+        .filter(|_| !whole)
         .map_or(all.clone(), |(_, top, _, bottom)| {
             // The crop has two more pixels on each side, and the filter reads on.
             let margin = (4.0 / x_y_advances(&transform).1.length()).ceil() as u32 + 4;

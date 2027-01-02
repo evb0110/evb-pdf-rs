@@ -2,7 +2,7 @@
 
 use crate::cache::Cache;
 use crate::color::{Color, ColorSpace};
-use crate::context::{Context, InterpreterCache};
+use crate::context::{Context, InterpreterCache, Nesting};
 use crate::device::Device;
 use crate::font::GlyphRun;
 use crate::interpret::state::{ActiveTransferFunction, PaintState, State};
@@ -149,7 +149,7 @@ pub struct TilingPattern<'a> {
     pub(crate) cache: InterpreterCache<'a>,
     pub(crate) settings: InterpreterSettings,
     pub(crate) xref: &'a XRef,
-    nesting_depth: u32,
+    nesting: Nesting,
 }
 
 impl Debug for TilingPattern<'_> {
@@ -188,7 +188,7 @@ impl<'a> TilingPattern<'a> {
                 .unwrap_or_else(ColorSpace::device_gray);
             Color::new(cs, paint.color.clone(), 1.0)
         });
-        let nesting_depth = ctx.nesting_depth().saturating_add(1);
+        let nesting = ctx.nesting();
         let resources = Resources::new(dict.get(RESOURCES).unwrap_or_default());
 
         Some(Self {
@@ -204,15 +204,13 @@ impl<'a> TilingPattern<'a> {
             resources,
             cache: ctx.interpreter_cache.clone(),
             xref: ctx.xref,
-            nesting_depth,
+            nesting,
         })
     }
 
     /// Interpret the contents of the pattern into the given device.
     pub fn interpret(&self, device: &mut impl Device<'a>, initial_transform: Affine) -> Option<()> {
-        if self.nesting_depth > crate::context::MAX_NESTED_INTERPRETATION_DEPTH {
-            return None;
-        }
+        let nesting = self.nesting.enter(self.stream.dict(), &self.settings)?;
 
         let state = State::new(initial_transform);
 
@@ -223,7 +221,7 @@ impl<'a> TilingPattern<'a> {
             self.xref,
             self.settings.clone(),
             state,
-            self.nesting_depth,
+            nesting,
         );
 
         let decoded = self.stream.decoded_data().ok()?;

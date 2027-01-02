@@ -3178,3 +3178,78 @@ fn single_cell_matches_whole_row_for_upscaled_images() {
         );
     }
 }
+
+/// A page filled by a JPEG 2000 picture of 128 x 128, drawn at four times its
+/// size in eight rows of tiles. The store takes `cache_bytes`, which is too
+/// little to keep the page as drawn.
+struct JpxRows(SinglePageSlice);
+
+impl JpxRows {
+    const DECODED: usize = 128 * 128 * 3;
+
+    fn open(cache_bytes: usize) -> Self {
+        let pdf = page_pdf(
+            vec![stream(
+                "/Type /XObject /Subtype /Image /Width 128 /Height 128 /Filter /JPXDecode",
+                include_bytes!("../tests/fixtures/codecs/one.jp2"),
+            )],
+            (128.0, 128.0),
+            "/XObject << /Im 1 0 R >>",
+            "q 128 0 0 128 0 0 cm /Im Do Q",
+        );
+        let budget = Self::budget(cache_bytes, || false);
+        Self(SinglePageSlice::open_with_image_budget(pdf, budget).unwrap())
+    }
+
+    fn budget(
+        cache_bytes: usize,
+        cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> super::ImageBudget {
+        super::ImageBudget::new(128 << 20, cancelled).with_cache_bytes(cache_bytes)
+    }
+
+    fn draw(&mut self, row: u32) -> Result<Vec<u8>, evb_pdf_wasm_support::NativeError> {
+        let matrix = [4.0, 0.0, 0.0, -4.0, 0.0, 512.0 - f64::from(row) * 64.0];
+        self.0
+            .render_tile(512, 64, TileBackground::OpaqueWhite, matrix)?
+            .complete()
+    }
+}
+
+#[test]
+fn a_picture_read_row_by_row_looks_as_it_does_at_once() {
+    let mut whole = JpxRows::open(1 << 20);
+    // One that the store keeps, and one that it cannot keep.
+    for cache_bytes in [JpxRows::DECODED, JpxRows::DECODED - 1] {
+        let mut page = JpxRows::open(cache_bytes);
+        for row in 0..8 {
+            assert_eq!(page.draw(row).unwrap(), whole.draw(row).unwrap());
+        }
+    }
+}
+
+#[test]
+fn a_cancel_ends_the_decode_of_a_picture_read_row_by_row() {
+    let expected = JpxRows::open(1 << 20).draw(0).unwrap();
+    let mut ended = 0;
+    for stop_at in 1.. {
+        let mut page = JpxRows::open(JpxRows::DECODED);
+        let asked = AtomicUsize::new(0);
+        let budget = JpxRows::budget(JpxRows::DECODED, move || {
+            asked.fetch_add(1, Ordering::Relaxed) >= stop_at
+        });
+        assert!(page.0.reuse_with_image_budget(&budget));
+        match page.draw(0) {
+            Ok(pixels) => {
+                assert_eq!(pixels, expected);
+                break;
+            }
+            Err(error) => assert_eq!(error.code, NativeErrorCode::Timeout),
+        }
+        ended += 1;
+        let budget = JpxRows::budget(JpxRows::DECODED, || false);
+        assert!(page.0.reuse_with_image_budget(&budget));
+        assert_eq!(page.draw(0).unwrap(), expected);
+    }
+    assert!(ended > 10, "the decode asks often whether to end: {ended}");
+}

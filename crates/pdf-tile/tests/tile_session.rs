@@ -1067,14 +1067,14 @@ fn decompression_and_resource_work_caps_reject_bombs_before_decode() {
         assert_eq!(err.code, NativeErrorCode::InvalidRequest);
     }
 
-    // 8. Excessive Form XObject nesting depth (>16) rejected
+    // 8. Excessive Form XObject nesting depth (>MAX_RESOURCE_DEPTH) rejected
     {
         let mut b = MiniPdfBuilder::new();
         let mut prev_id = b.add_obj(stream_obj(
             "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >>",
             b"",
         ));
-        for _ in 0..18 {
+        for _ in 0..evb_pdf_tile::MAX_RESOURCE_DEPTH as usize + 1 {
             let dict = format!(
                 "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /F {prev_id} 0 R >> >>"
             );
@@ -4133,5 +4133,599 @@ fn fitted_text_rows_match_whole_page_across_strip_origins() {
                 "scale={scale} {label}: pixel diff {worst} exceeds 2"
             );
         }
+    }
+}
+
+#[test]
+fn nested_form_xobjects_render_and_cycles_are_refused() {
+    let render = |pdf: Vec<u8>| {
+        let mut slice = SinglePageSlice::open(pdf).unwrap();
+        slice
+            .render_tile(
+                100,
+                100,
+                TileBackground::OpaqueWhite,
+                [1.0, 0.0, 0.0, -1.0, 0.0, 100.0],
+            )
+            .and_then(Rendered::complete)
+            .unwrap()
+    };
+
+    // 1. Nested Form XObjects at 8, 9, 12, and 30 levels all open and draw the leaf shape.
+    for depth in [8usize, 9, 12, 30] {
+        let mut b = MiniPdfBuilder::new();
+        let mut prev = b.add_obj(stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >>",
+            b"1 0 0 rg 10 10 80 80 re f",
+        ));
+        for _ in 1..depth {
+            let dict = format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F {prev} 0 R >> >>"
+            );
+            prev = b.add_obj(stream_obj(&dict, b"/F Do"));
+        }
+        let c_id = b.add_obj(stream_obj("", b"/F Do"));
+        let pages_id = prev + 3;
+        let p_id = b.add_obj(format!(
+            "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 100 100] \
+             /Resources << /XObject << /F {prev} 0 R >> >> /Contents {c_id} 0 R >>"
+        ));
+        let ps_id = b.add_obj(format!("<< /Type /Pages /Kids [{p_id} 0 R] /Count 1 >>"));
+        assert_eq!(ps_id, pages_id);
+        let cat_id = b.add_obj(format!("<< /Type /Catalog /Pages {ps_id} 0 R >>"));
+        let tile = render(b.finish(cat_id));
+        assert_eq!(
+            pixel_at(&tile, 100, 50, 50),
+            [255, 0, 0, 255],
+            "nested form depth={depth} failed to paint leaf"
+        );
+    }
+
+    // 2. Direct self-referential Form (/F Do inside F) draws once (alpha 0.5 stays pink, not opaque red).
+    {
+        let mut b = MiniPdfBuilder::new();
+        let form_id = 1;
+        let actual = b.add_obj(stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                 /Resources << /ExtGState << /G << /ca 0.5 >> >> /XObject << /F {form_id} 0 R >> >>"
+            ),
+            b"/G gs 1 0 0 rg 10 10 80 80 re f /F Do",
+        ));
+        assert_eq!(actual, form_id);
+        let c_id = b.add_obj(stream_obj("", b"/F Do"));
+        let p_id = b.add_obj(format!(
+            "<< /Type /Page /Parent 4 0 R /MediaBox [0 0 100 100] \
+             /Resources << /XObject << /F {form_id} 0 R >> >> /Contents {c_id} 0 R >>"
+        ));
+        let ps_id = b.add_obj(format!("<< /Type /Pages /Kids [{p_id} 0 R] /Count 1 >>"));
+        let cat_id = b.add_obj(format!("<< /Type /Catalog /Pages {ps_id} 0 R >>"));
+        let tile = render(b.finish(cat_id));
+        let px = pixel_at(&tile, 100, 50, 50);
+        assert!(
+            px[0] == 255 && (120..=135).contains(&px[1]) && (120..=135).contains(&px[2]),
+            "self-cycle should draw once at 50% alpha, got {px:?}"
+        );
+    }
+
+    // 3. Branching self-cycle (/F Do /F Do) and inherited-resources branching cycle do not hang.
+    for own_resources in [true, false] {
+        let mut b = MiniPdfBuilder::new();
+        let form_id = 1;
+        let dict = if own_resources {
+            format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                 /Resources << /XObject << /F {form_id} 0 R >> >>"
+            )
+        } else {
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100]".to_string()
+        };
+        let actual = b.add_obj(stream_obj(&dict, b"0 0 1 rg 10 10 80 80 re f /F Do /F Do"));
+        assert_eq!(actual, form_id);
+        let c_id = b.add_obj(stream_obj("", b"/F Do"));
+        let p_id = b.add_obj(format!(
+            "<< /Type /Page /Parent 4 0 R /MediaBox [0 0 100 100] \
+             /Resources << /XObject << /F {form_id} 0 R >> >> /Contents {c_id} 0 R >>"
+        ));
+        let ps_id = b.add_obj(format!("<< /Type /Pages /Kids [{p_id} 0 R] /Count 1 >>"));
+        let cat_id = b.add_obj(format!("<< /Type /Catalog /Pages {ps_id} 0 R >>"));
+        let tile = render(b.finish(cat_id));
+        assert_eq!(pixel_at(&tile, 100, 50, 50), [0, 0, 255, 255]);
+    }
+
+    // 4. Valid DAG reusing a shared child Form across two siblings renders both branches.
+    {
+        let mut b = MiniPdfBuilder::new();
+        let leaf = b.add_obj(stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 20 20] /Resources << >>",
+            b"0 1 0 rg 0 0 20 20 re f",
+        ));
+        let left = b.add_obj(stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                 /Resources << /XObject << /L {leaf} 0 R >> >>"
+            ),
+            b"q 1 0 0 1 10 40 cm /L Do Q",
+        ));
+        let right = b.add_obj(stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                 /Resources << /XObject << /L {leaf} 0 R >> >>"
+            ),
+            b"q 1 0 0 1 70 40 cm /L Do Q",
+        ));
+        let c_id = b.add_obj(stream_obj("", b"/A Do /B Do"));
+        let p_id = b.add_obj(format!(
+            "<< /Type /Page /Parent 6 0 R /MediaBox [0 0 100 100] \
+             /Resources << /XObject << /A {left} 0 R /B {right} 0 R >> >> /Contents {c_id} 0 R >>"
+        ));
+        let ps_id = b.add_obj(format!("<< /Type /Pages /Kids [{p_id} 0 R] /Count 1 >>"));
+        let cat_id = b.add_obj(format!("<< /Type /Catalog /Pages {ps_id} 0 R >>"));
+        let tile = render(b.finish(cat_id));
+        assert_eq!(pixel_at(&tile, 100, 20, 50), [0, 255, 0, 255]);
+        assert_eq!(pixel_at(&tile, 100, 80, 50), [0, 255, 0, 255]);
+    }
+
+    // 5. Acyclic doubling DAG (50 levels, each calling /F Do /F Do) stops at the per-render
+    // form draw cap, keeps what was already drawn, and marks the page partial.
+    {
+        let mut b = MiniPdfBuilder::new();
+        let mut prev = b.add_obj(stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >>",
+            b"1 0 0 rg 10 10 80 80 re f",
+        ));
+        for _ in 1..50 {
+            let dict = format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                 /Resources << /XObject << /F {prev} 0 R >> >>"
+            );
+            prev = b.add_obj(stream_obj(&dict, b"/F Do /F Do"));
+        }
+        let c_id = b.add_obj(stream_obj("", b"/F Do"));
+        let pages_id = prev + 3;
+        let p_id = b.add_obj(format!(
+            "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 100 100] \
+             /Resources << /XObject << /F {prev} 0 R >> >> /Contents {c_id} 0 R >>"
+        ));
+        let ps_id = b.add_obj(format!("<< /Type /Pages /Kids [{p_id} 0 R] /Count 1 >>"));
+        assert_eq!(ps_id, pages_id);
+        let cat_id = b.add_obj(format!("<< /Type /Catalog /Pages {ps_id} 0 R >>"));
+        let mut slice = SinglePageSlice::open(b.finish(cat_id)).unwrap();
+        let rendered = slice
+            .render_tile(
+                100,
+                100,
+                TileBackground::OpaqueWhite,
+                [1.0, 0.0, 0.0, -1.0, 0.0, 100.0],
+            )
+            .unwrap();
+        let Rendered::Partial(tile) = rendered else {
+            panic!("expected Rendered::Partial for 50-level doubling form DAG");
+        };
+        assert_eq!(pixel_at(&tile, 100, 50, 50), [255, 0, 0, 255]);
+    }
+}
+
+#[test]
+fn nested_sub_context_doubling_dags_stop_partial_and_many_top_level_type3_stay_complete() {
+    let finish_page = |mut b: MiniPdfBuilder, content: usize, resources: &str, w: u32, h: u32| {
+        let pages_id = content + 2;
+        let p_id = b.add_obj(format!(
+            "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {w} {h}] \
+             /Resources << {resources} >> /Contents {content} 0 R >>"
+        ));
+        let ps_id = b.add_obj(format!("<< /Type /Pages /Kids [{p_id} 0 R] /Count 1 >>"));
+        assert_eq!(ps_id, pages_id);
+        let cat_id = b.add_obj(format!("<< /Type /Catalog /Pages {ps_id} 0 R >>"));
+        b.finish(cat_id)
+    };
+
+    let render_partial = |pdf: Vec<u8>, label: &str| {
+        let mut slice = SinglePageSlice::open(pdf).unwrap();
+        let rendered = slice
+            .render_tile(
+                100,
+                100,
+                TileBackground::OpaqueWhite,
+                [1.0, 0.0, 0.0, -1.0, 0.0, 100.0],
+            )
+            .unwrap();
+        let Rendered::Partial(tile) = rendered else {
+            panic!("expected Rendered::Partial for {label}");
+        };
+        assert_eq!(
+            pixel_at(&tile, 100, 50, 50),
+            [255, 0, 0, 255],
+            "{label} should retain draws painted before hitting the limit"
+        );
+    };
+
+    // 1. 20-level doubling tree through soft masks (two distinct mask dicts per level).
+    {
+        let mut b = MiniPdfBuilder::new();
+        let mut prev_g = b.add_obj(stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+             /Group << /Type /Group /S /Transparency /CS /DeviceGray >> /Resources << >>",
+            b"1 g 0 0 100 100 re f",
+        ));
+        for _ in 1..20 {
+            let sm_a = b.add_obj(format!("<< /Type /Mask /S /Luminosity /G {prev_g} 0 R >>"));
+            let sm_b = b.add_obj(format!(
+                "<< /Type /Mask /S /Luminosity /G {prev_g} 0 R /BC [0.001] >>"
+            ));
+            let dict = format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                 /Group << /Type /Group /S /Transparency /CS /DeviceGray >> \
+                 /Resources << /ExtGState << /GA << /Type /ExtGState /SMask {sm_a} 0 R >> \
+                 /GB << /Type /ExtGState /SMask {sm_b} 0 R >> >> >>"
+            );
+            prev_g = b.add_obj(stream_obj(
+                &dict,
+                b"q /GA gs 1 g 0 0 100 100 re f Q q /GB gs 1 g 0 0 100 100 re f Q",
+            ));
+        }
+        let sm_a = b.add_obj(format!("<< /Type /Mask /S /Luminosity /G {prev_g} 0 R >>"));
+        let sm_b = b.add_obj(format!(
+            "<< /Type /Mask /S /Luminosity /G {prev_g} 0 R /BC [0.001] >>"
+        ));
+        let c_id = b.add_obj(stream_obj(
+            "",
+            b"q /GA gs 1 0 0 rg 10 10 80 80 re f Q q /GB gs 1 0 0 rg 10 10 80 80 re f Q",
+        ));
+        let res = format!(
+            "/ExtGState << /GA << /Type /ExtGState /SMask {sm_a} 0 R >> \
+             /GB << /Type /ExtGState /SMask {sm_b} 0 R >> >>"
+        );
+        render_partial(finish_page(b, c_id, &res, 100, 100), "20-level mask DAG");
+    }
+
+    // 2. 20-level doubling tree through tiling patterns.
+    {
+        let mut b = MiniPdfBuilder::new();
+        let mut prev_p = b.add_obj(stream_obj(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+             /BBox [0 0 100 100] /XStep 100 /YStep 100 /Resources << >>",
+            b"1 0 0 rg 0 0 100 100 re f",
+        ));
+        for _ in 1..20 {
+            let dict = format!(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                 /BBox [0 0 100 100] /XStep 100 /YStep 100 \
+                 /Resources << /Pattern << /P {prev_p} 0 R >> >>"
+            );
+            prev_p = b.add_obj(stream_obj(
+                &dict,
+                b"/Pattern cs /P scn 0 0 100 100 re f 0 0 100 100 re f",
+            ));
+        }
+        let c_id = b.add_obj(stream_obj(
+            "",
+            b"/Pattern cs /P scn 10 10 80 80 re f 10 10 80 80 re f",
+        ));
+        let res = format!("/Pattern << /P {prev_p} 0 R >>");
+        render_partial(finish_page(b, c_id, &res, 100, 100), "20-level pattern DAG");
+    }
+
+    // 3. 20-level doubling tree through Type 3 glyphs.
+    {
+        let mut b = MiniPdfBuilder::new();
+        let leaf_proc = b.add_obj(stream_obj("", b"0 0 d0 1 0 0 rg 10 10 80 80 re f"));
+        let mut prev_f = b.add_obj(format!(
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] \
+             /FontMatrix [1 0 0 1 0 0] /CharProcs << /a {leaf_proc} 0 R >> \
+             /Encoding << /Type /Encoding /Differences [97 /a] >> \
+             /FirstChar 97 /LastChar 97 /Widths [0] /Resources << >> >>"
+        ));
+        for _ in 1..20 {
+            let proc = b.add_obj(stream_obj("", b"0 0 d0 BT /F 1 Tf (aa) Tj ET"));
+            prev_f = b.add_obj(format!(
+                "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] \
+                 /FontMatrix [1 0 0 1 0 0] /CharProcs << /a {proc} 0 R >> \
+                 /Encoding << /Type /Encoding /Differences [97 /a] >> \
+                 /FirstChar 97 /LastChar 97 /Widths [0] \
+                 /Resources << /Font << /F {prev_f} 0 R >> >> >>"
+            ));
+        }
+        let c_id = b.add_obj(stream_obj("", b"BT /F 1 Tf (aa) Tj ET"));
+        let res = format!("/Font << /F {prev_f} 0 R >>");
+        render_partial(finish_page(b, c_id, &res, 100, 100), "20-level Type 3 DAG");
+    }
+
+    // 4. 20-level doubling tree mixing forms, masks, Type 3 glyphs, and patterns.
+    {
+        let mut b = MiniPdfBuilder::new();
+        let mut prev_kind = "form";
+        let mut prev_id = b.add_obj(stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >>",
+            b"1 0 0 rg 10 10 80 80 re f",
+        ));
+        for step in 1..20 {
+            let kind = ["form", "mask", "type3", "pattern"][step % 4];
+            let (call_res, call_ops): (String, &[u8]) = match prev_kind {
+                "form" => (format!("/XObject << /F {prev_id} 0 R >>"), b"/F Do /F Do"),
+                "pattern" => (
+                    format!("/Pattern << /P {prev_id} 0 R >>"),
+                    b"/Pattern cs /P scn 0 0 100 100 re f 0 0 100 100 re f",
+                ),
+                "type3" => (
+                    format!("/Font << /F {prev_id} 0 R >>"),
+                    b"BT /F 1 Tf (aa) Tj ET",
+                ),
+                "mask" => {
+                    let sm_a = b.add_obj(format!("<< /Type /Mask /S /Alpha /G {prev_id} 0 R >>"));
+                    let sm_b = b.add_obj(format!(
+                        "<< /Type /Mask /S /Alpha /G {prev_id} 0 R /BC [0.001] >>"
+                    ));
+                    (
+                        format!(
+                            "/ExtGState << /GA << /Type /ExtGState /SMask {sm_a} 0 R >> \
+                             /GB << /Type /ExtGState /SMask {sm_b} 0 R >> >>"
+                        ),
+                        b"q /GA gs 1 0 0 rg 0 0 100 100 re f Q q /GB gs 1 0 0 rg 0 0 100 100 re f Q",
+                    )
+                }
+                _ => unreachable!(),
+            };
+            prev_id = match kind {
+                "form" => b.add_obj(stream_obj(
+                    &format!(
+                        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                         /Resources << {call_res} >>"
+                    ),
+                    call_ops,
+                )),
+                "mask" => b.add_obj(stream_obj(
+                    &format!(
+                        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                         /Group << /Type /Group /S /Transparency /CS /DeviceRGB >> \
+                         /Resources << {call_res} >>"
+                    ),
+                    call_ops,
+                )),
+                "type3" => {
+                    let mut body = b"0 0 d0 ".to_vec();
+                    body.extend_from_slice(call_ops);
+                    let proc = b.add_obj(stream_obj("", &body));
+                    b.add_obj(format!(
+                        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] \
+                         /FontMatrix [1 0 0 1 0 0] /CharProcs << /a {proc} 0 R >> \
+                         /Encoding << /Type /Encoding /Differences [97 /a] >> \
+                         /FirstChar 97 /LastChar 97 /Widths [0.01] \
+                         /Resources << {call_res} >> >>"
+                    ))
+                }
+                "pattern" => b.add_obj(stream_obj(
+                    &format!(
+                        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                         /BBox [0 0 100 100] /XStep 100 /YStep 100 /Resources << {call_res} >>"
+                    ),
+                    call_ops,
+                )),
+                _ => unreachable!(),
+            };
+            prev_kind = kind;
+        }
+        let c_id = b.add_obj(stream_obj(
+            "",
+            b"/Pattern cs /P scn 10 10 80 80 re f 10 10 80 80 re f",
+        ));
+        let res = format!("/Pattern << /P {prev_id} 0 R >>");
+        render_partial(finish_page(b, c_id, &res, 100, 100), "20-level mixed DAG");
+    }
+
+    // 5. > 65,536 top-level Type 3 glyphs (70,000) stay complete and draw through the last glyph.
+    {
+        let mut b = MiniPdfBuilder::new();
+        let proc_a = b.add_obj(stream_obj("", b"1 0 d0 0 0 1 rg 0 0 1 1 re f"));
+        let proc_b = b.add_obj(stream_obj("", b"1 0 d0 1 0 0 rg 0 0 1 1 re f"));
+        let f_id = b.add_obj(format!(
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] \
+             /FontMatrix [1 0 0 1 0 0] /CharProcs << /a {proc_a} 0 R /b {proc_b} 0 R >> \
+             /Encoding << /Type /Encoding /Differences [97 /a 98 /b] >> \
+             /FirstChar 97 /LastChar 98 /Widths [1 1] /Resources << >> >>"
+        ));
+        let row_a = "a".repeat(250);
+        let row_last = format!("{}b", "a".repeat(249));
+        let mut ops = String::from("BT /F 1 Tf ");
+        for r in 0..280 {
+            let row = if r == 279 { &row_last } else { &row_a };
+            ops.push_str(&format!("1 0 0 1 0 {r} Tm ({row}) Tj "));
+        }
+        ops.push_str("ET");
+        let c_id = b.add_obj(stream_obj("", ops.as_bytes()));
+        let res = format!("/Font << /F {f_id} 0 R >>");
+        let mut slice = SinglePageSlice::open(finish_page(b, c_id, &res, 250, 280)).unwrap();
+        let tile = slice
+            .render_tile(
+                250,
+                280,
+                TileBackground::OpaqueWhite,
+                [1.0, 0.0, 0.0, -1.0, 0.0, 280.0],
+            )
+            .and_then(Rendered::complete)
+            .expect("70,000 top-level Type 3 glyphs must stay complete");
+        assert_eq!(pixel_at(&tile, 250, 249, 0), [255, 0, 0, 255]);
+    }
+
+    // 6 & 7. 70,000 draws of one small form (inside one outer form and straight from page) stay complete.
+    for wrap_outer in [true, false] {
+        let mut b = MiniPdfBuilder::new();
+        let dot = b.add_obj(stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << >>",
+            b"1 0 0 rg 0 0 1 1 re f",
+        ));
+        let mut ops = String::with_capacity(70_000 * 28);
+        for i in 0..70_000u32 {
+            let x = i % 350;
+            let y = i / 350;
+            ops.push_str(&format!("q 1 0 0 1 {x} {y} cm /D Do Q\n"));
+        }
+        let (c_id, res) = if wrap_outer {
+            let outer = b.add_obj(stream_obj(
+                &format!(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 350 200] \
+                     /Resources << /XObject << /D {dot} 0 R >> >>"
+                ),
+                ops.as_bytes(),
+            ));
+            let c_id = b.add_obj(stream_obj("", b"/O Do"));
+            (c_id, format!("/XObject << /O {outer} 0 R >>"))
+        } else {
+            let c_id = b.add_obj(stream_obj("", ops.as_bytes()));
+            (c_id, format!("/XObject << /D {dot} 0 R >>"))
+        };
+        let mut slice = SinglePageSlice::open(finish_page(b, c_id, &res, 350, 200)).unwrap();
+        let tile = slice
+            .render_tile(
+                350,
+                200,
+                TileBackground::OpaqueWhite,
+                [1.0, 0.0, 0.0, -1.0, 0.0, 200.0],
+            )
+            .and_then(Rendered::complete)
+            .unwrap_or_else(|_| {
+                panic!("70,000 scatter form draws (outer={wrap_outer}) must stay complete")
+            });
+        assert_eq!(pixel_at(&tile, 350, 349, 0), [255, 0, 0, 255]);
+    }
+
+    // 8. Sheet of 24 equal labels (1,200 Type 3 glyphs in one repeated form = 27,600 repeated draws) stays complete.
+    {
+        let mut b = MiniPdfBuilder::new();
+        let proc_a = b.add_obj(stream_obj("", b"1 0 0 0 1 1 d1 0 0 1 1 re f"));
+        let f_id = b.add_obj(format!(
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] \
+             /FontMatrix [1 0 0 1 0 0] /CharProcs << /a {proc_a} 0 R >> \
+             /Encoding << /Type /Encoding /Differences [97 /a] >> \
+             /FirstChar 97 /LastChar 97 /Widths [1] /Resources << >> >>"
+        ));
+        let row_40 = "a".repeat(40);
+        let mut label_ops = String::from("0 0 1 rg BT /F 1 Tf ");
+        for r in 0..30 {
+            label_ops.push_str(&format!("1 0 0 1 0 {r} Tm ({row_40}) Tj "));
+        }
+        label_ops.push_str("ET");
+        let label_form = b.add_obj(stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 40 30] \
+                 /Resources << /Font << /F {f_id} 0 R >> >>"
+            ),
+            label_ops.as_bytes(),
+        ));
+        let mut page_ops = String::new();
+        for i in 0..24u32 {
+            let x = (i % 6) * 40;
+            let y = (i / 6) * 30;
+            page_ops.push_str(&format!("q 1 0 0 1 {x} {y} cm /L Do Q\n"));
+        }
+        let c_id = b.add_obj(stream_obj("", page_ops.as_bytes()));
+        let res = format!("/XObject << /L {label_form} 0 R >>");
+        let mut slice = SinglePageSlice::open(finish_page(b, c_id, &res, 240, 120)).unwrap();
+        let tile = slice
+            .render_tile(
+                240,
+                120,
+                TileBackground::OpaqueWhite,
+                [1.0, 0.0, 0.0, -1.0, 0.0, 120.0],
+            )
+            .and_then(Rendered::complete)
+            .expect("24 repeated labels with 1,200 Type 3 glyphs each must stay complete");
+        assert_eq!(pixel_at(&tile, 240, 200, 29), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(&tile, 240, 239, 0), [0, 0, 255, 255]);
+    }
+
+    // 9. 50-level non-doubling chains through masks, patterns, and Type 3 glyphs finish complete on a 2 MiB stack.
+    let render_chain_2mib = |pdf: Vec<u8>, label: &'static str| {
+        std::thread::Builder::new()
+            .name(label.to_string())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let mut slice = SinglePageSlice::open(pdf).unwrap();
+                let tile = slice
+                    .render_tile(
+                        100,
+                        100,
+                        TileBackground::OpaqueWhite,
+                        [1.0, 0.0, 0.0, -1.0, 0.0, 100.0],
+                    )
+                    .and_then(Rendered::complete)
+                    .unwrap_or_else(|_| panic!("{label} must stay complete"));
+                assert_eq!(pixel_at(&tile, 100, 50, 50), [255, 0, 0, 255]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    };
+
+    {
+        let mut b = MiniPdfBuilder::new();
+        let mut prev_g = b.add_obj(stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+             /Group << /Type /Group /S /Transparency /CS /DeviceGray >> /Resources << >>",
+            b"1 g 0 0 100 100 re f",
+        ));
+        for _ in 1..50 {
+            let sm = b.add_obj(format!("<< /Type /Mask /S /Luminosity /G {prev_g} 0 R >>"));
+            let dict = format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                 /Group << /Type /Group /S /Transparency /CS /DeviceGray >> \
+                 /Resources << /ExtGState << /G << /Type /ExtGState /SMask {sm} 0 R >> >> >>"
+            );
+            prev_g = b.add_obj(stream_obj(&dict, b"q /G gs 1 g 0 0 100 100 re f Q"));
+        }
+        let sm = b.add_obj(format!("<< /Type /Mask /S /Luminosity /G {prev_g} 0 R >>"));
+        let c_id = b.add_obj(stream_obj("", b"q /G gs 1 0 0 rg 10 10 80 80 re f Q"));
+        let res = format!("/ExtGState << /G << /Type /ExtGState /SMask {sm} 0 R >> >>");
+        render_chain_2mib(finish_page(b, c_id, &res, 100, 100), "50-level mask chain");
+    }
+
+    {
+        let mut b = MiniPdfBuilder::new();
+        let mut prev_p = b.add_obj(stream_obj(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+             /BBox [0 0 100 100] /XStep 100 /YStep 100 /Resources << >>",
+            b"1 0 0 rg 0 0 100 100 re f",
+        ));
+        for _ in 1..50 {
+            let dict = format!(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                 /BBox [0 0 100 100] /XStep 100 /YStep 100 \
+                 /Resources << /Pattern << /P {prev_p} 0 R >> >>"
+            );
+            prev_p = b.add_obj(stream_obj(&dict, b"/Pattern cs /P scn 0 0 100 100 re f"));
+        }
+        let c_id = b.add_obj(stream_obj("", b"/Pattern cs /P scn 10 10 80 80 re f"));
+        let res = format!("/Pattern << /P {prev_p} 0 R >>");
+        render_chain_2mib(
+            finish_page(b, c_id, &res, 100, 100),
+            "50-level pattern chain",
+        );
+    }
+
+    {
+        let mut b = MiniPdfBuilder::new();
+        let leaf_proc = b.add_obj(stream_obj("", b"0 0 d0 1 0 0 rg 10 10 80 80 re f"));
+        let mut prev_f = b.add_obj(format!(
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] \
+             /FontMatrix [1 0 0 1 0 0] /CharProcs << /a {leaf_proc} 0 R >> \
+             /Encoding << /Type /Encoding /Differences [97 /a] >> \
+             /FirstChar 97 /LastChar 97 /Widths [0] /Resources << >> >>"
+        ));
+        for _ in 1..50 {
+            let proc = b.add_obj(stream_obj("", b"0 0 d0 BT /F 1 Tf (a) Tj ET"));
+            prev_f = b.add_obj(format!(
+                "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] \
+                 /FontMatrix [1 0 0 1 0 0] /CharProcs << /a {proc} 0 R >> \
+                 /Encoding << /Type /Encoding /Differences [97 /a] >> \
+                 /FirstChar 97 /LastChar 97 /Widths [0] \
+                 /Resources << /Font << /F {prev_f} 0 R >> >> >>"
+            ));
+        }
+        let c_id = b.add_obj(stream_obj("", b"BT /F 1 Tf (a) Tj ET"));
+        let res = format!("/Font << /F {prev_f} 0 R >>");
+        render_chain_2mib(
+            finish_page(b, c_id, &res, 100, 100),
+            "50-level Type 3 chain",
+        );
     }
 }

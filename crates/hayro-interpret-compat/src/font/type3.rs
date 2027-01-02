@@ -19,9 +19,8 @@ pub(crate) fn render_glyph<'a>(
     paint: &Paint<'a>,
     device: &mut impl Device<'a>,
 ) -> Option<()> {
-    if glyph.nesting_depth > crate::context::MAX_NESTED_INTERPRETATION_DEPTH {
-        return None;
-    }
+    let program = glyph.glyph.program()?;
+    let nesting = glyph.nesting.enter(program.dict(), &glyph.settings)?;
 
     let mut state = glyph.state.clone();
     let root_transform = transform
@@ -33,7 +32,6 @@ pub(crate) fn render_glyph<'a>(
     // The text state is reset for glyph procedures, the graphics state is kept.
     state.text_state = TextState::default();
 
-    let program = glyph.glyph.program()?;
     let decoded = program.decoded_data().ok()?;
     let iter = TypedIter::new(decoded.as_ref());
 
@@ -64,7 +62,7 @@ pub(crate) fn render_glyph<'a>(
         glyph.xref,
         glyph.settings.clone(),
         state,
-        glyph.nesting_depth,
+        nesting,
     );
 
     let resources = program

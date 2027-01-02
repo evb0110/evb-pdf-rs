@@ -17,15 +17,106 @@ use crate::{
 use hayro_syntax::content::ops::Transform;
 use hayro_syntax::object::Dict;
 use hayro_syntax::object::Name;
+use hayro_syntax::object::ObjectIdentifier;
 use hayro_syntax::page::Resources;
 use hayro_syntax::xref::XRef;
 use kurbo::Vec2;
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::smallvec;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum StreamKey {
+    Indirect(ObjectIdentifier),
+    Direct(usize),
+}
+
+fn stream_key(dict: &Dict<'_>) -> StreamKey {
+    dict.obj_id().map_or(
+        StreamKey::Direct(dict.data().as_ptr().addr()),
+        StreamKey::Indirect,
+    )
+}
+
 pub(crate) const MAX_NESTED_INTERPRETATION_DEPTH: u32 = 50;
+/// Per-render cap on draws made from inside a repeated stream run, stopping
+/// acyclic doubling DAGs and cross-context cycles while leaving one-off draws
+/// bounded only by the PDF itself. Soft-mask runs cost [`SOFT_MASK_DRAW_COST`]
+/// units; forms, tiling patterns, and Type 3 glyphs cost 1.
+pub(crate) const MAX_FORM_DRAWS: u32 = 65_536;
+pub(crate) const SOFT_MASK_DRAW_COST: u32 = 4;
+
+#[derive(Default)]
+struct DrawBudget {
+    draws: u32,
+    seen: FxHashSet<StreamKey>,
+}
+
+/// Shared recursion depth, repeated-run flag, and draw budget handed from a
+/// [`Context`] to nested pattern, soft-mask, and Type 3 glyph contexts within
+/// one render call.
+#[derive(Clone)]
+pub(crate) struct Nesting {
+    depth: u32,
+    budget: Rc<RefCell<DrawBudget>>,
+    repeated: bool,
+}
+
+impl Nesting {
+    fn root() -> Self {
+        Self {
+            depth: 0,
+            budget: Rc::new(RefCell::new(DrawBudget::default())),
+            repeated: false,
+        }
+    }
+
+    fn step(
+        &self,
+        key: StreamKey,
+        cost: u32,
+        settings: &InterpreterSettings,
+    ) -> Option<(u32, bool)> {
+        if self.depth >= MAX_NESTED_INTERPRETATION_DEPTH {
+            return None;
+        }
+        let (allowed, warn, repeated) = {
+            let mut budget = self.budget.borrow_mut();
+            if self.repeated {
+                let next = budget.draws.saturating_add(cost);
+                if next > MAX_FORM_DRAWS {
+                    let first = budget.draws <= MAX_FORM_DRAWS;
+                    if first {
+                        budget.draws = MAX_FORM_DRAWS + 1;
+                    }
+                    (false, first, true)
+                } else {
+                    budget.draws = next;
+                    (true, false, true)
+                }
+            } else {
+                let repeated = !budget.seen.insert(key);
+                (true, false, repeated)
+            }
+        };
+        if warn {
+            (settings.warning_sink)(InterpreterWarning::FormDrawLimitExceeded);
+        }
+        allowed.then_some((self.depth + 1, repeated))
+    }
+
+    pub(crate) fn enter(&self, dict: &Dict<'_>, settings: &InterpreterSettings) -> Option<Self> {
+        let (depth, repeated) = self.step(stream_key(dict), 1, settings)?;
+        Some(Self {
+            depth,
+            budget: self.budget.clone(),
+            repeated,
+        })
+    }
+}
 
 /// Cached per-code font metrics and outline handle for one PDF font, shared
 /// across tiles of a slice via [`InterpreterCache`].
@@ -174,7 +265,8 @@ pub struct Context<'a> {
     pub(crate) interpreter_cache: InterpreterCache<'a>,
     pub(crate) xref: &'a XRef,
     pub(crate) ocg_state: OcgState,
-    nesting_depth: u32,
+    nesting: Nesting,
+    active_forms: Vec<(StreamKey, bool)>,
     outer_resources: Vec<Resources<'a>>,
     pub(crate) shape_paints: Option<(Paint<'a>, Paint<'a>)>,
     pub(crate) glyph_scratch: Vec<PositionedGlyph<'a>>,
@@ -191,7 +283,15 @@ impl<'a> Context<'a> {
     ) -> Self {
         let state = State::new(initial_transform);
 
-        Self::new_with(initial_transform, bbox, cache, xref, settings, state, 0)
+        Self::new_with(
+            initial_transform,
+            bbox,
+            cache,
+            xref,
+            settings,
+            state,
+            Nesting::root(),
+        )
     }
 
     pub(crate) fn new_with(
@@ -201,7 +301,7 @@ impl<'a> Context<'a> {
         xref: &'a XRef,
         settings: InterpreterSettings,
         state: State<'a>,
-        nesting_depth: u32,
+        nesting: Nesting,
     ) -> Self {
         let ocg_state = {
             let root_ref = xref.root_id();
@@ -222,7 +322,8 @@ impl<'a> Context<'a> {
             path: BezPath::new(),
             interpreter_cache: cache.clone(),
             ocg_state,
-            nesting_depth,
+            nesting,
+            active_forms: Vec::new(),
             outer_resources: Vec::new(),
             shape_paints: None,
             glyph_scratch: Vec::new(),
@@ -496,22 +597,29 @@ impl<'a> Context<'a> {
         self.stack.len()
     }
 
-    pub(crate) fn nesting_depth(&self) -> u32 {
-        self.nesting_depth
+    pub(crate) fn nesting(&self) -> Nesting {
+        self.nesting.clone()
     }
 
-    pub(crate) fn begin_nested_interpretation(&mut self) -> bool {
-        if self.nesting_depth >= MAX_NESTED_INTERPRETATION_DEPTH {
+    pub(crate) fn begin_form(&mut self, dict: &Dict<'_>, cost: u32) -> bool {
+        let key = stream_key(dict);
+        if self.active_forms.iter().any(|(active, _)| *active == key) {
             return false;
         }
-
-        self.nesting_depth += 1;
-
+        let Some((depth, repeated)) = self.nesting.step(key, cost, &self.settings) else {
+            return false;
+        };
+        self.active_forms.push((key, self.nesting.repeated));
+        self.nesting.depth = depth;
+        self.nesting.repeated = repeated;
         true
     }
 
-    pub(crate) fn end_nested_interpretation(&mut self) {
-        self.nesting_depth = self.nesting_depth.saturating_sub(1);
+    pub(crate) fn end_form(&mut self) {
+        if let Some((_, prev_repeated)) = self.active_forms.pop() {
+            self.nesting.repeated = prev_repeated;
+            self.nesting.depth = self.nesting.depth.saturating_sub(1);
+        }
     }
 
     pub(crate) fn fallback_font(&self) -> Option<TextStateFont<'a>> {

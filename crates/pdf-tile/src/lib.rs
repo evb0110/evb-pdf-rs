@@ -93,7 +93,7 @@ pub const MAX_TOTAL_IMAGE_DECODED_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum resource dictionaries/streams traversed on one page.
 pub const MAX_RESOURCE_OBJECTS: usize = 4_096;
 /// Maximum nesting depth of page resource traversal.
-pub const MAX_RESOURCE_DEPTH: u32 = 16;
+pub const MAX_RESOURCE_DEPTH: u32 = 64;
 /// Maximum number of content streams in one page's `/Contents` array.
 pub const MAX_CONTENT_STREAMS: usize = 512;
 /// Maximum filter pipeline length on a single stream.
