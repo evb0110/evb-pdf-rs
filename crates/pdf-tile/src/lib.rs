@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 mod bands;
+pub mod buffers;
 mod codec_cut;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod codec_diff_tests;
@@ -33,8 +34,8 @@ use hayro_interpret::{InterpreterSettings, RenderContent, Stop};
 use vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
 use vello_cpu::peniko::ImageAlphaType;
 use vello_cpu::{
-    Pixmap, PixmapMut, RasterizerSettings, RenderContext, RenderSettings as VelloRenderSettings,
-    Resources, TargetInit,
+    PixelMetadata, Pixmap, PixmapMut, RasterizerSettings, RenderContext,
+    RenderSettings as VelloRenderSettings, Resources, TargetInit,
 };
 
 use crate::render::{
@@ -880,7 +881,12 @@ fn paint<'a>(
         (None, TileBackground::Transparent) => TargetInit::Clear(TRANSPARENT),
         (None, TileBackground::OpaqueWhite) => TargetInit::Clear(WHITE),
     };
-    let pixmap = painted.get_or_insert_with(|| Pixmap::new(ctx.width(), ctx.height()));
+    let pixmap = painted.get_or_insert_with(|| {
+        let (width, height) = (ctx.width(), ctx.height());
+        let pixels = buffers::take(usize::from(width) * usize::from(height) * 4);
+        let metadata = PixelMetadata::new(ImageAlphaType::AlphaPremultiplied, true);
+        Pixmap::from_parts(pixels, width, height, metadata)
+    });
     paint_bands(ctx, pixmap, target_init, resources, bands, stop);
     pixmap
 }

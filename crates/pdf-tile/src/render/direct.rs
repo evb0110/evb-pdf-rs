@@ -2645,7 +2645,11 @@ fn blit_direct_nn(
     };
 
     let row_bytes = w * 4;
-    let mut out = vec![0u8; row_bytes * h];
+    let mut out = match background {
+        // Rows outside the picture are left as they are.
+        TileBackground::Transparent => vec![0u8; row_bytes * h],
+        TileBackground::OpaqueWhite => crate::buffers::take(row_bytes * h),
+    };
     let mut prev_interior_sy: Option<u32> = None;
 
     for (y, &sy) in sy_table.iter().enumerate() {
@@ -2907,7 +2911,11 @@ fn blit_direct_nn_rot90(
     };
 
     let row_bytes = w * 4;
-    let mut out = vec![0u8; row_bytes * h];
+    let mut out = match background {
+        // Rows outside the picture are left as they are.
+        TileBackground::Transparent => vec![0u8; row_bytes * h],
+        TileBackground::OpaqueWhite => crate::buffers::take(row_bytes * h),
+    };
     let sw = src_w as usize;
 
     // 16x16 blocked transpose keeps transposed source reads warm in L1.
