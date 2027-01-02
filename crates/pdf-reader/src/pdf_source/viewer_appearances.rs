@@ -709,12 +709,12 @@ fn inherited_button_value<S: ByteSource + ?Sized>(
         let Ok(Object::Array(kids)) = target.ensure_resolved_object(kids.clone()) else {
             return Ok(None);
         };
-        let Some(left) = remaining.checked_sub(kids.len()) else {
-            return Ok(None);
-        };
-        *remaining = left;
         let mut selected = false;
         for kid in kids {
+            let Some(left) = remaining.checked_sub(1) else {
+                return Ok(None);
+            };
+            *remaining = left;
             let kid = match target.ensure_resolved_object(kid) {
                 Ok(Object::Dictionary(kid)) => kid,
                 Ok(_) => continue,
