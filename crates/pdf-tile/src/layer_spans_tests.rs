@@ -891,3 +891,63 @@ fn k3c_rotated_masked_picture_across_two_tile_edges_and_degenerate_transforms() 
         );
     }
 }
+
+#[test]
+fn pattern_painted_stencil_uses_work_bounds_and_matches_mask_path() {
+    // 4x4 1-bit stencil checkerboard (0xA0 / 0x50 = 1010 / 0101 per byte-aligned row).
+    let stencil = stream(
+        "/Type /XObject /Subtype /Image /ImageMask true /Width 4 /Height 4 /BitsPerComponent 1",
+        &[0xA0, 0x50, 0xA0, 0x50],
+    );
+    // Colored tiling pattern (2-tone stripes) used as fill paint for the stencils.
+    let pattern = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+         /BBox [0 0 8 8] /XStep 8 /YStep 8 /Resources << >>",
+        b"0.85 0.25 0.15 rg 0 0 4 8 re f 0.15 0.45 0.85 rg 4 0 4 8 re f",
+    );
+    let mut content = String::from(
+        "0.95 0.94 0.90 rg 0 0 612 792 re f \n\
+         /Pattern cs /P0 scn\n\
+         q 10.3 10.3 590.4 770.4 re W n\n",
+    );
+    for i in 0..80 {
+        let col = i % 10;
+        let row = i / 10;
+        let x = 24 + col * 52;
+        let y = 32 + row * 84;
+        content.push_str(&format!("q 16 0 0 16 {x} {y} cm /Mask Do Q\n"));
+    }
+    content.push_str("Q\n");
+    let pdf = page_pdf(
+        vec![stencil, pattern],
+        "/XObject << /Mask 1 0 R >> /Pattern << /P0 2 0 R >>",
+        &content,
+    );
+
+    let full_tile_area = 80 * (PAGE_W as u64) * (PAGE_H as u64);
+    for bg in [TileBackground::OpaqueWhite, TileBackground::Transparent] {
+        let (new_px, new_c, _) = render_with_unbounded_alpha(&pdf, 1, bg, false);
+        let (old_px, old_c, _) = render_with_unbounded_alpha(&pdf, 1, bg, true);
+        assert_eq!(new_px, old_px, "pattern stencil parity bg={bg:?}");
+        // Work-bounded path uses two tight layers (outer + DestIn) and skips
+        // the full-tile child render + Mask::new_luminance pass of the fallback.
+        assert!(
+            new_c.push_bufs > old_c.push_bufs,
+            "expected work-bounded 2-layer DestIn path ({} <= {}) bg={bg:?}",
+            new_c.push_bufs,
+            old_c.push_bufs
+        );
+        assert!(
+            new_c.pixels_composed < full_tile_area / 100,
+            "composed {} >= {}/100 bg={bg:?}",
+            new_c.pixels_composed,
+            full_tile_area
+        );
+        assert!(
+            new_c.pixels_cleared < full_tile_area / 100,
+            "cleared {} >= {}/100 bg={bg:?}",
+            new_c.pixels_cleared,
+            full_tile_area
+        );
+    }
+}
