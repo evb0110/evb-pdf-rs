@@ -3253,3 +3253,148 @@ fn a_cancel_ends_the_decode_of_a_picture_read_row_by_row() {
     }
     assert!(ended > 10, "the decode asks often whether to end: {ended}");
 }
+#[test]
+fn cancelled_large_jpeg_strip_keeps_checkpoints_for_next_strip() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let jpeg = miniz_oxide::inflate::decompress_to_vec_zlib(include_bytes!(
+        "../tests/fixtures/large-red-blue.jpg.zlib"
+    ))
+    .unwrap();
+    let pdf = page_pdf(
+        vec![stream(
+            "/Type /XObject /Subtype /Image /Width 10000 /Height 16000 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+            &jpeg,
+        )],
+        (1000.0, 1600.0),
+        "/XObject << /Im 1 0 R >>",
+        "q 1000 0 0 1600 0 0 cm /Im Do Q",
+    );
+    let left = Arc::new(AtomicUsize::new(usize::MAX));
+    let budget = || {
+        let left = left.clone();
+        super::ImageBudget::new(128 << 20, move || {
+            left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            })
+            .unwrap()
+                <= 1
+        })
+    };
+    let asked = || usize::MAX - left.swap(usize::MAX, Ordering::Relaxed);
+    // Zoomed-in 32x32 tile near row 12,000 of the 16,000-row scan.
+    let matrix = [10.0, 0.0, 0.0, -10.0, -5000.0, 4000.0];
+
+    let mut cold = SinglePageSlice::open_with_image_budget(pdf.clone(), budget()).unwrap();
+    asked();
+    let expected = cold
+        .render_tile(32, 32, TileBackground::OpaqueWhite, matrix)
+        .and_then(crate::Rendered::complete)
+        .unwrap();
+    let cold_calls = asked();
+    assert!(
+        cold_calls > 200,
+        "unexpectedly few stop checks: {cold_calls}"
+    );
+
+    // Cancel roughly halfway through skipping to row 12,000.
+    let mut page = SinglePageSlice::open_with_image_budget(pdf, budget()).unwrap();
+    let base_bytes = page.retained_bytes();
+    left.store(cold_calls / 2, Ordering::Relaxed);
+    let err = page
+        .render_tile(32, 32, TileBackground::OpaqueWhite, matrix)
+        .unwrap_err();
+    assert_eq!(err.code, NativeErrorCode::Timeout);
+    assert!(
+        page.retained_bytes() > base_bytes,
+        "checkpoints captured before cancel must stay in ImageCache"
+    );
+
+    // Next strip resumes from the last saved checkpoint with far fewer checks and exact pixels.
+    left.store(usize::MAX, Ordering::Relaxed);
+    assert!(page.reuse_with_image_budget(&budget()));
+    asked();
+    let resumed = page
+        .render_tile(32, 32, TileBackground::OpaqueWhite, matrix)
+        .and_then(crate::Rendered::complete)
+        .unwrap();
+    let resumed_calls = asked();
+    assert_eq!(resumed, expected);
+    assert!(
+        resumed_calls < cold_calls * 3 / 4,
+        "expected resume from checkpoint: resumed_calls={resumed_calls}, cold_calls={cold_calls}"
+    );
+}
+
+#[test]
+fn damaged_or_truncated_large_jpeg_matches_uncached_strips_and_caches_nothing_on_error() {
+    let jpeg = miniz_oxide::inflate::decompress_to_vec_zlib(include_bytes!(
+        "../tests/fixtures/large-red-blue.jpg.zlib"
+    ))
+    .unwrap();
+    let make_pdf = |data: &[u8]| {
+        page_pdf(
+            vec![stream(
+                "/Type /XObject /Subtype /Image /Width 10000 /Height 16000 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+                data,
+            )],
+            (1000.0, 1600.0),
+            "/XObject << /Im 1 0 R >>",
+            "q 1000 0 0 1600 0 0 cm /Im Do Q",
+        )
+    };
+    let truncated = jpeg[..jpeg.len() * 55 / 100].to_vec();
+    let mut damaged = jpeg.clone();
+    let mid = damaged.len() * 55 / 100;
+    damaged[mid..mid + 16].copy_from_slice(&[
+        0xff, 0xaa, 0x00, 0x00, 0xff, 0xbb, 0x12, 0x34, 0xff, 0xcc, 0x56, 0x78, 0xff, 0xdd, 0x00,
+        0x00,
+    ]);
+    let mut premature_eoi = jpeg.clone();
+    premature_eoi[mid] = 0xff;
+    premature_eoi[mid + 1] = 0xd9;
+
+    // Strips at source rows ~200, ~4000, ~12000 (downwards then upwards).
+    let strips: &[[f64; 6]] = &[
+        [10.0, 0.0, 0.0, -10.0, -5000.0, 15800.0],
+        [10.0, 0.0, 0.0, -10.0, -5000.0, 12000.0],
+        [10.0, 0.0, 0.0, -10.0, -5000.0, 4000.0],
+        [10.0, 0.0, 0.0, -10.0, -5000.0, 12000.0],
+        [10.0, 0.0, 0.0, -10.0, -5000.0, 15800.0],
+    ];
+    let run_one = |page: &mut SinglePageSlice, m: [f64; 6]| -> Result<Vec<u8>, NativeErrorCode> {
+        page.render_tile(32, 32, TileBackground::OpaqueWhite, m)
+            .and_then(crate::Rendered::complete)
+            .map_err(|e| e.code)
+    };
+
+    for (name, data) in [
+        ("truncated", truncated),
+        ("damaged", damaged),
+        ("premature_eoi", premature_eoi),
+    ] {
+        let pdf = make_pdf(&data);
+
+        // Failing strip alone must leave zero checkpoints in ImageCache.
+        let mut fail_only = SinglePageSlice::open(pdf.clone()).unwrap();
+        let base_bytes = fail_only.retained_bytes();
+        let err = run_one(&mut fail_only, strips[2]).expect_err(name);
+        assert_eq!(err, NativeErrorCode::DamagedImage, "{name}");
+        assert_eq!(
+            fail_only.retained_bytes(),
+            base_bytes,
+            "{name}: decode error must not record checkpoints"
+        );
+
+        // Reused page (with checkpoints) must match fresh uncached renders strip by strip, down and up.
+        let mut reused = SinglePageSlice::open(pdf.clone()).unwrap();
+        for (idx, &m) in strips.iter().enumerate() {
+            let mut fresh = SinglePageSlice::open(pdf.clone()).unwrap();
+            let got = run_one(&mut reused, m);
+            let want = run_one(&mut fresh, m);
+            assert_eq!(got, want, "{name} strip {idx} mismatch");
+        }
+    }
+}
