@@ -2406,13 +2406,13 @@ fn rect_has_integer_edges(r: Rect) -> bool {
         .all(|&edge| edge == edge.floor())
 }
 
-fn fill_sx_span(inv: Affine, x_adv: f32, max_x: f32, sx: &mut [u32], start: usize, end: usize) {
+fn fill_sx_span(inv: Affine, x_adv: f64, max_x: f32, sx: &mut [u32], start: usize, end: usize) {
     if start >= end {
         return;
     }
-    let mut cur = (inv * Point::new(start as f64 + 0.5, 0.5)).x as f32;
+    let mut cur = (inv * Point::new(start as f64 + 0.5, 0.5)).x;
     for slot in &mut sx[start..end] {
-        *slot = cur.min(max_x).max(0.0) as u32;
+        *slot = (cur as f32).min(max_x).max(0.0) as u32;
         cur += x_adv;
     }
 }
@@ -2427,7 +2427,7 @@ fn fill_sx_span(inv: Affine, x_adv: f32, max_x: f32, sx: &mut [u32], start: usiz
 /// `img_right_tile`. Each segment is then clipped against `crop_rect` if present.
 fn build_sx_table(
     inv: Affine,
-    x_adv: f32,
+    x_adv: f64,
     max_x: f32,
     width: usize,
     img_rect: Rect,
@@ -2526,7 +2526,7 @@ fn blit_direct_nn(
     let (crop_x, crop_y) = captured.crop_offset;
     let inv = captured.transform.inverse();
     let coeffs = inv.as_coeffs();
-    let x_adv = coeffs[0] as f32;
+    let x_adv = coeffs[0];
     let y_adv = coeffs[3] as f32;
     let max_x = full_w as f32 - 1.0;
     let max_y = full_h as f32 - 1.0;
