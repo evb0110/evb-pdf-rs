@@ -408,6 +408,7 @@ impl ImageCache {
     }
 
     /// Whether a JPEG 2000 picture stays here whole, as large as it is decoded.
+    #[allow(dead_code)]
     pub(crate) fn keeps_jpx(&self, key: ImageKey, width: u32, height: u32) -> bool {
         let JpxKey::Levels(level, _) = key.jpx else {
             return false;
