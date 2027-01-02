@@ -873,7 +873,7 @@ where
         let vert = d.is_interleaved
             && d.components
                 .iter()
-                .any(|c| matches!(c.sample_ratio, SampleRatios::HV | SampleRatios::V));
+                .any(|c| matches!(c.sample_ratio, SampleRatios::HV | SampleRatios::V | SampleRatios::Generic(_, 2..)));
         let usable_from = emitted + if vert { 8 * d.coeff * d.v_max } else { 0 };
         if emitted >= height || usable_from >= height {
             return None;
