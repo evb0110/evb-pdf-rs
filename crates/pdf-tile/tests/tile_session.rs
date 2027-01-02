@@ -4265,4 +4265,43 @@ fn nested_form_xobjects_render_and_cycles_are_refused() {
         assert_eq!(pixel_at(&tile, 100, 20, 50), [0, 255, 0, 255]);
         assert_eq!(pixel_at(&tile, 100, 80, 50), [0, 255, 0, 255]);
     }
+
+    // 5. Acyclic doubling DAG (50 levels, each calling /F Do /F Do) stops at the per-render
+    // form draw cap, keeps what was already drawn, and marks the page partial.
+    {
+        let mut b = MiniPdfBuilder::new();
+        let mut prev = b.add_obj(stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >>",
+            b"1 0 0 rg 10 10 80 80 re f",
+        ));
+        for _ in 1..50 {
+            let dict = format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                 /Resources << /XObject << /F {prev} 0 R >> >>"
+            );
+            prev = b.add_obj(stream_obj(&dict, b"/F Do /F Do"));
+        }
+        let c_id = b.add_obj(stream_obj("", b"/F Do"));
+        let pages_id = prev + 3;
+        let p_id = b.add_obj(format!(
+            "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 100 100] \
+             /Resources << /XObject << /F {prev} 0 R >> >> /Contents {c_id} 0 R >>"
+        ));
+        let ps_id = b.add_obj(format!("<< /Type /Pages /Kids [{p_id} 0 R] /Count 1 >>"));
+        assert_eq!(ps_id, pages_id);
+        let cat_id = b.add_obj(format!("<< /Type /Catalog /Pages {ps_id} 0 R >>"));
+        let mut slice = SinglePageSlice::open(b.finish(cat_id)).unwrap();
+        let rendered = slice
+            .render_tile(
+                100,
+                100,
+                TileBackground::OpaqueWhite,
+                [1.0, 0.0, 0.0, -1.0, 0.0, 100.0],
+            )
+            .unwrap();
+        let Rendered::Partial(tile) = rendered else {
+            panic!("expected Rendered::Partial for 50-level doubling form DAG");
+        };
+        assert_eq!(pixel_at(&tile, 100, 50, 50), [255, 0, 0, 255]);
+    }
 }

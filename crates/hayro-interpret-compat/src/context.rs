@@ -33,6 +33,9 @@ enum FormKey {
 }
 
 pub(crate) const MAX_NESTED_INTERPRETATION_DEPTH: u32 = 50;
+/// Per-render cap on total Form XObject draws, stopping acyclic doubling DAGs
+/// while staying far above real-world pages.
+pub(crate) const MAX_FORM_DRAWS: u32 = 16_384;
 
 /// Cached per-code font metrics and outline handle for one PDF font, shared
 /// across tiles of a slice via [`InterpreterCache`].
@@ -182,6 +185,7 @@ pub struct Context<'a> {
     pub(crate) xref: &'a XRef,
     pub(crate) ocg_state: OcgState,
     nesting_depth: u32,
+    form_draws: u32,
     active_forms: Vec<FormKey>,
     outer_resources: Vec<Resources<'a>>,
     pub(crate) shape_paints: Option<(Paint<'a>, Paint<'a>)>,
@@ -231,6 +235,7 @@ impl<'a> Context<'a> {
             interpreter_cache: cache.clone(),
             ocg_state,
             nesting_depth,
+            form_draws: 0,
             active_forms: Vec::new(),
             outer_resources: Vec::new(),
             shape_paints: None,
@@ -520,6 +525,14 @@ impl<'a> Context<'a> {
         if self.active_forms.contains(&key) {
             return false;
         }
+        if self.form_draws >= MAX_FORM_DRAWS {
+            if self.form_draws == MAX_FORM_DRAWS {
+                self.form_draws += 1;
+                (self.settings.warning_sink)(InterpreterWarning::FormDrawLimitExceeded);
+            }
+            return false;
+        }
+        self.form_draws += 1;
         self.active_forms.push(key);
         self.nesting_depth += 1;
 

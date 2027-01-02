@@ -105,6 +105,8 @@ pub enum InterpreterWarning {
     TextNotDrawn,
     /// The normal appearance of an annotation could not be loaded.
     UnresolvedAnnotationAppearance,
+    /// A page attempted more form XObject draws than the per-render limit.
+    FormDrawLimitExceeded,
 }
 
 /// Interpret the page and render it into the device.
