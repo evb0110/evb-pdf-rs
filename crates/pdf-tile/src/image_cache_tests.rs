@@ -3079,3 +3079,102 @@ fn adobe_marker_overrides_the_pdf_colour_transform() {
         }
     }
 }
+
+#[test]
+fn single_cell_matches_whole_row_for_upscaled_images() {
+    // High-contrast 1-px vertical stripes in a 2480x16 RGB image mapped onto
+    // 595x842 pt at 404%@2x (S = 10.773333 px/pt, 3584-px row vs 512-px cell
+    // at x = 1024). Exercises direct.rs (fill_sx_span), PlainNNImagePainter
+    // (image + vector overlay), PlainBilinearImagePainter (/Interpolate true),
+    // and cropped !plan.whole rendering.
+    let (iw, ih) = (2480u32, 16u32);
+    let mut rgb = Vec::with_capacity((iw * ih * 3) as usize);
+    for _y in 0..ih {
+        for x in 0..iw {
+            let v = if x % 2 == 0 { 16u8 } else { 240u8 };
+            rgb.extend_from_slice(&[v, v.wrapping_add(17), 255 - v]);
+        }
+    }
+    let s = 4.04 * 2.0 * 96.0 / 72.0;
+    let tall = 842.0 * s;
+    let row_m = [s, 0.0, 0.0, -s, 0.0, tall - 1024.0];
+    let cell_m = [s, 0.0, 0.0, -s, -1024.0, tall - 1024.0];
+    let h = 16u16;
+
+    let cases: [(&str, &str, &str, usize, u8); 4] = [
+        (
+            "direct_nn",
+            "/Width 2480 /Height 16 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+            "q 595 0 0 842 0 0 cm /Im Do Q",
+            64 << 20,
+            0,
+        ),
+        (
+            "vello_plain_nn",
+            "/Width 2480 /Height 16 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+            "q 595 0 0 842 0 0 cm /Im Do Q 0 0 0 rg 0 0 1 1 re f",
+            64 << 20,
+            0,
+        ),
+        (
+            "vello_plain_bilinear",
+            "/Width 2480 /Height 16 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Interpolate true",
+            "q 595 0 0 842 0 0 cm /Im Do Q",
+            64 << 20,
+            1,
+        ),
+        (
+            "vello_cropped_not_whole",
+            "/Width 2480 /Height 16 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+            "q 595 0 0 842 0 0 cm /Im Do Q 0 0 0 rg 0 0 1 1 re f",
+            1024,
+            0,
+        ),
+    ];
+
+    for (name, dict, content, cache_bytes, max_allowed) in cases {
+        let pdf = page_pdf(
+            vec![picture(dict, &rgb)],
+            (595.0, 842.0),
+            "/XObject << /Im 1 0 R >>",
+            content,
+        );
+        let budget = crate::ImageBudget::new(cache_bytes, || false);
+        let row = SinglePageSlice::open_with_image_budget(pdf.clone(), budget.clone())
+            .unwrap()
+            .render_tile(3584, u32::from(h), TileBackground::OpaqueWhite, row_m)
+            .and_then(crate::Rendered::complete)
+            .unwrap();
+        let cell = SinglePageSlice::open_with_image_budget(pdf.clone(), budget)
+            .unwrap()
+            .render_tile(512, u32::from(h), TileBackground::OpaqueWhite, cell_m)
+            .and_then(crate::Rendered::complete)
+            .unwrap();
+        if name == "direct_nn" {
+            let stock = stock_render(&pdf, 512, h, TileBackground::OpaqueWhite, cell_m);
+            assert_eq!(cell, stock, "direct_nn diverged from vello_cpu");
+        }
+
+        let mut max_diff = 0u8;
+        let mut diff_cols = Vec::new();
+        for x in 0..512usize {
+            let mut col_max = 0u8;
+            for y in 0..usize::from(h) {
+                let ri = (y * 3584 + 1024 + x) * 4;
+                let ci = (y * 512 + x) * 4;
+                for c in 0..4 {
+                    col_max = col_max.max(row[ri + c].abs_diff(cell[ci + c]));
+                }
+            }
+            if col_max > max_allowed {
+                max_diff = max_diff.max(col_max);
+                diff_cols.push(x);
+            }
+        }
+        assert_eq!(
+            diff_cols,
+            Vec::<usize>::new(),
+            "{name}: single cell (1024,1024) differed from row slice by more than {max_allowed} (max_diff={max_diff})"
+        );
+    }
+}

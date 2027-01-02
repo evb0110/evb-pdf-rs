@@ -17,8 +17,8 @@ use vello_common::simd::element_wise_splat;
 pub(crate) struct PlainNNImagePainter<'a, S: Simd> {
     data: ImagePainterData<'a, S>,
     y_positions: f32x4<S>,
-    cur_x_pos: f32x4<S>,
-    advance: f32,
+    cur_x: f64,
+    advance: f64,
     simd: S,
 }
 
@@ -45,18 +45,13 @@ impl<'a, S: Simd> PlainNNImagePainter<'a, S> {
             data.height_inv,
         );
 
-        let cur_x_pos = f32x4::splat_pos(
-            simd,
-            data.cur_pos.x as f32,
-            data.x_advances.0,
-            data.y_advances.0,
-        );
+        let cur_x = data.cur_pos.x;
 
         Self {
             data,
-            advance: image.x_advance.x as f32,
+            advance: image.x_advance.x,
             y_positions,
-            cur_x_pos,
+            cur_x,
             simd,
         }
     }
@@ -67,8 +62,10 @@ impl<S: Simd> Iterator for PlainNNImagePainter<'_, S> {
 
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
+        // Step x in f64 like `NNImagePainter` so a tile's sampling does not
+        // drift with distance from the piece's left edge.
         let x_pos = extend_mode(
-            self.cur_x_pos,
+            f32x4::splat(self.simd, self.cur_x as f32),
             self.data.image.sampler.x_extend,
             self.data.width,
             self.data.width_inv,
@@ -76,7 +73,7 @@ impl<S: Simd> Iterator for PlainNNImagePainter<'_, S> {
 
         let samples = sample(self.simd, &self.data, x_pos, self.y_positions);
 
-        self.cur_x_pos += self.advance;
+        self.cur_x += self.advance;
 
         Some(samples)
     }
