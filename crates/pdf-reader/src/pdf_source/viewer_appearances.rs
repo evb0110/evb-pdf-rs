@@ -4,7 +4,7 @@ use super::{
     annotations, collect_widget_chain, flatten_readonly_viewer_appearances, inherited_value,
     layers, slice, ViewerIndexes, ViewerSourceSession,
 };
-use crate::page_geometry::{intersect_rect, read_normalized_rect};
+use crate::page_geometry::{intersect_rect, object_to_f64, read_normalized_rect};
 use crate::pdf_source::{ByteSource, ReadPolicy, TargetedLoader};
 use crate::types::{
     annotation_print_flags, domain_error, format_pdf_object_ref, parse_default_appearance_bytes,
@@ -593,11 +593,92 @@ fn widget_font<S: ByteSource + ?Sized>(
     Ok(fonts.get(name).ok().cloned())
 }
 
-/// A checkbox inherits its answer. A radio group's value alone cannot
-/// identify which sibling to paint, and a pushbutton has no checked state.
-fn inherited_checkbox_value<S: ByteSource + ?Sized>(
+const FIELD_FLAG_RADIOS_IN_UNISON: i64 = 1 << 25;
+
+fn resolved_dict<S: ByteSource + ?Sized>(
+    target: &mut TargetedLoader<'_, '_, S>,
+    dict: &Dictionary,
+    key: &[u8],
+) -> Result<Option<Dictionary>> {
+    let Ok(raw) = dict.get(key) else {
+        return Ok(None);
+    };
+    Ok(match target.ensure_resolved_object(raw.clone())? {
+        Object::Dictionary(found) => Some(found),
+        _ => None,
+    })
+}
+
+// Match the print rule: empty streams are valid; nonempty streams need a
+// finite positive BBox and, if present, a nonsingular finite Matrix. The
+// targeted reader stores empty stream skeletons, so consult the source extent.
+fn usable_radio_state<S: ByteSource + ?Sized>(
     target: &mut TargetedLoader<'_, '_, S>,
     widget: &Dictionary,
+    state: &[u8],
+) -> Result<bool> {
+    let Some(ap) = resolved_dict(target, widget, b"AP")? else {
+        return Ok(false);
+    };
+    let Some(states) = resolved_dict(target, &ap, b"N")? else {
+        return Ok(false);
+    };
+    let Ok(raw) = states.get(state) else {
+        return Ok(false);
+    };
+    let Object::Stream(stream) = target.ensure_resolved_object(raw.clone())? else {
+        return Ok(false);
+    };
+    let id = raw
+        .as_reference()
+        .ok()
+        .map(|id| target.resolve_object_id(id))
+        .transpose()?;
+    if stream.content.is_empty()
+        && id
+            .and_then(|id| target.stream_range(id))
+            .is_none_or(|(_, len)| len == 0)
+    {
+        return Ok(true);
+    }
+    target.load_dict_keys_shallow(&stream.dict, &[b"BBox", b"Matrix"])?;
+    let has_bbox = stream
+        .dict
+        .get(b"BBox")
+        .ok()
+        .and_then(|bbox| read_normalized_rect(&target.document, bbox).ok().flatten())
+        .is_some();
+    if !has_bbox {
+        return Ok(false);
+    }
+    if let Ok(matrix) = stream.dict.get(b"Matrix") {
+        let m = target
+            .document
+            .dereference(matrix)
+            .ok()
+            .and_then(|(_, obj)| obj.as_array().ok())
+            .filter(|vals| vals.len() == 6)
+            .and_then(|vals| {
+                vals.iter()
+                    .map(|v| object_to_f64(target.document.dereference(v).ok()?.1).ok())
+                    .collect::<Option<Vec<_>>>()
+            });
+        if m.is_none_or(|m| {
+            let det = m[0] * m[3] - m[1] * m[2];
+            !det.is_finite() || det == 0.0
+        }) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Inherit the button answer when it identifies a unique usable radio state,
+/// matching siblings under RadiosInUnison, or a checkbox state.
+fn inherited_button_value<S: ByteSource + ?Sized>(
+    target: &mut TargetedLoader<'_, '_, S>,
+    widget: &Dictionary,
+    states: &Dictionary,
     remaining: &mut usize,
 ) -> Result<Option<Vec<u8>>> {
     let Some(chain) = collect_widget_chain(target, widget, remaining)? else {
@@ -607,15 +688,55 @@ fn inherited_checkbox_value<S: ByteSource + ?Sized>(
     {
         return Ok(None);
     }
-    let excluded = annotations::FIELD_FLAG_RADIO | annotations::FIELD_FLAG_PUSHBUTTON;
-    if matches!(inherited_value(target, &chain, b"Ff")?, Some(Object::Integer(flags)) if flags & i64::from(excluded) != 0)
-    {
+    let flags = match inherited_value(target, &chain, b"Ff")? {
+        Some(Object::Integer(flags)) => flags,
+        _ => 0,
+    };
+    if flags & i64::from(annotations::FIELD_FLAG_PUSHBUTTON) != 0 {
         return Ok(None);
     }
-    Ok(match inherited_value(target, &chain, b"V")? {
-        Some(Object::Name(name)) => Some(name),
-        _ => None,
-    })
+    let Some(Object::Name(name)) = inherited_value(target, &chain, b"V")? else {
+        return Ok(None);
+    };
+    if flags & i64::from(annotations::FIELD_FLAG_RADIO) != 0 && name != b"Off" {
+        if !states.has(&name) {
+            return Ok(None);
+        }
+        let in_unison = flags & FIELD_FLAG_RADIOS_IN_UNISON != 0;
+        let Some(kids) = chain.get(1).and_then(|parent| parent.get(b"Kids").ok()) else {
+            return Ok(None);
+        };
+        let Ok(Object::Array(kids)) = target.ensure_resolved_object(kids.clone()) else {
+            return Ok(None);
+        };
+        let Some(left) = remaining.checked_sub(kids.len()) else {
+            return Ok(None);
+        };
+        *remaining = left;
+        let mut selected = false;
+        for kid in kids {
+            let kid = match target.ensure_resolved_object(kid) {
+                Ok(Object::Dictionary(kid)) => kid,
+                Ok(_) => continue,
+                Err(error) if super::super::is_parse_error(error.as_ref()) => continue,
+                Err(_) => return Ok(None),
+            };
+            match usable_radio_state(target, &kid, &name) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) if super::super::is_parse_error(error.as_ref()) => continue,
+                Err(_) => return Ok(None),
+            }
+            if !in_unison && (selected || &kid != widget) {
+                return Ok(None);
+            }
+            selected |= &kid == widget;
+        }
+        if !selected {
+            return Ok(None);
+        }
+    }
+    Ok(Some(name))
 }
 
 /// Select just the normal appearance. Do not load rollover, down, or
@@ -632,10 +753,7 @@ fn normal_appearance<S: ByteSource + ?Sized>(
     dict: &Dictionary,
     remaining: Option<&mut usize>,
 ) -> Result<Option<ObjectId>> {
-    let Ok(raw) = dict.get(b"AP") else {
-        return Ok(None);
-    };
-    let Object::Dictionary(ap) = target.ensure_resolved_object(raw.clone())? else {
+    let Some(ap) = resolved_dict(target, dict, b"AP")? else {
         return Ok(None);
     };
     let Ok(normal) = ap.get(b"N") else {
@@ -654,7 +772,7 @@ fn normal_appearance<S: ByteSource + ?Sized>(
             match (local, remaining) {
                 (Some(state), _) => stored(state),
                 (None, Some(budget)) if dict.has(b"Parent") => {
-                    inherited_checkbox_value(target, dict, budget)?
+                    inherited_button_value(target, dict, &states, budget)?
                         .as_deref()
                         .and_then(stored)
                         .or_else(|| stored(b"Off"))
@@ -761,8 +879,12 @@ fn inherited_checkbox_value_does_not_select_radio_siblings() {
     use super::viewer_index;
     use lopdf::Stream;
     let mut doc = Document::with_version("1.7");
-    let on = doc.add_object(Stream::new(dictionary! {}, b"on".to_vec()));
-    let off = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let bbox = vec![0.into(), 0.into(), 1.into(), 1.into()];
+    let on = doc.add_object(Stream::new(
+        dictionary! { "BBox" => bbox.clone() },
+        b"0 0 m 1 1 l S".to_vec(),
+    ));
+    let off = doc.add_object(Stream::new(dictionary! { "BBox" => bbox }, Vec::new()));
     let checkbox = doc.add_object(dictionary! { "FT" => "Btn", "V" => "Yes" });
     let radio = doc.add_object(dictionary! { "FT" => "Btn", "Ff" => 1 << 15, "V" => "Yes" });
     let root = doc.add_object(dictionary! { "Type" => "Catalog" });
@@ -792,6 +914,117 @@ fn inherited_checkbox_value_does_not_select_radio_siblings() {
                 .select(&mut target, &widget, &mut Dictionary::new())
                 .unwrap(),
             Some(expected)
+        );
+    }
+}
+
+#[cfg(test)]
+fn radio_group_paint(
+    equal_states: bool,
+    override_value: bool,
+    in_unison: bool,
+    defect: Option<&str>,
+) -> [bool; 2] {
+    use super::viewer_index;
+    use lopdf::Stream;
+    let mut doc = Document::with_version("1.7");
+    let bbox = vec![0.into(), 0.into(), 1.into(), 1.into()];
+    let draw = b"0 0 m 1 1 l S".to_vec();
+    let on = doc.add_object(Stream::new(
+        dictionary! { "BBox" => bbox.clone() },
+        draw.clone(),
+    ));
+    let off = doc.add_object(Stream::new(
+        dictionary! { "BBox" => bbox.clone() },
+        Vec::new(),
+    ));
+    let flags = (1 << 15) | if in_unison { 1 << 25 } else { 0 };
+    let outer = doc.add_object(dictionary! { "FT" => "Btn", "Ff" => flags, "V" => "Yes" });
+    let mut group_dict = dictionary! { "Parent" => outer };
+    if override_value {
+        group_dict.set("V", "No");
+    }
+    let group = doc.add_object(group_dict);
+    let first = doc.add_object(dictionary! {
+        "Subtype" => "Widget", "Parent" => group,
+        "AP" => dictionary! { "N" => dictionary! { "Yes" => on, "Off" => off } },
+    });
+    let mut other = dictionary! { "Off" => off };
+    other.set(if equal_states { "Yes" } else { "No" }, on);
+    match defect {
+        Some("dangling") => other.set("Yes", Object::Reference((999, 0))),
+        Some("bbox") => other.set("Yes", doc.add_object(Stream::new(dictionary! {}, draw))),
+        Some("matrix") => other.set(
+            "Yes",
+            doc.add_object(Stream::new(
+                dictionary! { "BBox" => bbox, "Matrix" => vec![0.into(); 6] },
+                draw,
+            )),
+        ),
+        _ => {}
+    }
+    let mut second = dictionary! { "Subtype" => "Widget", "Parent" => group };
+    if defect != Some("missing_ap") {
+        second.set("AP", dictionary! { "N" => other });
+    }
+    let second = doc.add_object(second);
+    let root = doc.add_object(dictionary! { "Type" => "Catalog" });
+    doc.get_dictionary_mut(group)
+        .unwrap()
+        .set("Kids", vec![first.into(), second.into()]);
+    doc.get_dictionary_mut(outer)
+        .unwrap()
+        .set("Kids", vec![group.into()]);
+    doc.trailer.set("Root", root);
+    let mut data = Vec::new();
+    doc.save_to(&mut data).unwrap();
+    let (reader, index) =
+        viewer_index(data.as_slice(), data.len() as u64, ReadPolicy::Display).unwrap();
+    let mut target = TargetedLoader::new(&reader, &index);
+    target.ensure_object(root).unwrap();
+    let mut paint = WidgetPaint::new();
+    [first, second].map(|id| {
+        target.ensure_object(id).unwrap();
+        let widget = target.document.get_dictionary(id).unwrap().clone();
+        let selected = paint
+            .select(&mut target, &widget, &mut Dictionary::new())
+            .unwrap();
+        assert!(
+            matches!(selected, Some(s) if s == on || s == off)
+                || (defect == Some("missing_ap") && selected.is_none())
+        );
+        selected == Some(on)
+    })
+}
+
+#[test]
+fn radio_without_as_selects_unique_inherited_state() {
+    assert_eq!(radio_group_paint(false, false, false, None), [true, false]);
+}
+
+#[test]
+fn radio_without_as_leaves_equal_matches_off() {
+    assert_eq!(radio_group_paint(true, false, false, None), [false, false]);
+}
+
+#[test]
+fn radio_without_as_selects_equal_matches_only_in_unison() {
+    assert_eq!(radio_group_paint(true, false, false, None), [false, false]);
+    assert_eq!(radio_group_paint(true, false, true, None), [true, true]);
+    assert_eq!(radio_group_paint(false, false, true, None), [true, false]);
+}
+
+#[test]
+fn radio_without_as_respects_intervening_value() {
+    assert_eq!(radio_group_paint(false, true, false, None), [false, true]);
+}
+
+#[test]
+fn radio_without_as_ignores_definitely_unusable_sibling_states() {
+    for defect in ["missing_ap", "dangling", "bbox", "matrix"] {
+        assert_eq!(
+            radio_group_paint(true, false, false, Some(defect)),
+            [true, false]
         );
     }
 }
