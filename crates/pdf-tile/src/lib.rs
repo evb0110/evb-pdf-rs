@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 mod bands;
+pub mod buffers;
 mod codec_cut;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod codec_diff_tests;
@@ -31,10 +32,9 @@ use evb_pdf_wasm_support::{NativeError, NativeErrorCode};
 use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
 use hayro_interpret::{InterpreterSettings, RenderContent, Stop};
 use vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
-use vello_cpu::peniko::ImageAlphaType;
 use vello_cpu::{
-    Pixmap, PixmapMut, RasterizerSettings, RenderContext, RenderSettings as VelloRenderSettings,
-    Resources, TargetInit,
+    unpremultiply_rgba8, PixmapMut, RasterizerSettings, RenderContext,
+    RenderSettings as VelloRenderSettings, Resources, TargetInit,
 };
 
 use crate::render::{
@@ -249,6 +249,8 @@ pub struct SinglePageSlice {
     cached_linear_transforms: Vec<[f64; 4]>,
     scratch: RenderScratch,
     reuse_context: bool,
+    /// Whether a tile was drawn, so that the page's pictures are decoded.
+    drawn: bool,
     _large_page_turn: Option<MutexGuard<'static, ()>>,
 }
 
@@ -327,6 +329,7 @@ impl SinglePageSlice {
         let resources = resources?;
 
         Ok(Self {
+            drawn: false,
             // Avoid pinning cropped pixmaps or large decoded sources across tiles.
             reuse_context: resources.bands.is_empty()
                 && resources.max_image_pixels <= 4 * u64::from(MAX_TILE_PIXELS),
@@ -377,12 +380,40 @@ impl SinglePageSlice {
         options: impl Into<TileOptions>,
         pdf_to_target: [f64; 6],
     ) -> Result<Rendered, NativeError> {
+        self.before_drawing();
+        let mut pixels = tile_buffer(width, height)?;
+        let partial = self.draw_tile(&mut pixels, width, height, options.into(), pdf_to_target)?;
+        self.after_drawing();
+        Ok(Rendered::new(pixels, partial))
+    }
+
+    fn before_drawing(&self) {
+        if !self.drawn {
+            buffers::release();
+        }
+    }
+
+    fn after_drawing(&mut self) {
+        self.drawn = true;
+        buffers::accept();
+    }
+
+    /// Draws [`Self::render_tile`] into `target` and tells whether it is partial.
+    fn draw_tile(
+        &mut self,
+        target: &mut [u8],
+        width: u32,
+        height: u32,
+        options: TileOptions,
+        pdf_to_target: [f64; 6],
+    ) -> Result<bool, NativeError> {
         let mut scratch = std::mem::take(&mut self.scratch);
-        let result = self.render_tile_with_scratch(
+        let result = self.draw_tile_with_scratch(
             &mut scratch,
+            target,
             width,
             height,
-            options.into(),
+            options,
             pdf_to_target,
         );
         if self.reuse_context {
@@ -415,89 +446,95 @@ impl SinglePageSlice {
         })
     }
 
-    fn render_tile_with_scratch(
+    fn draw_tile_with_scratch(
         &mut self,
         scratch: &mut RenderScratch,
+        target: &mut [u8],
         width: u32,
         height: u32,
         options: TileOptions,
         pdf_to_target: [f64; 6],
-    ) -> Result<Rendered, NativeError> {
+    ) -> Result<bool, NativeError> {
         self.pdf
             .with_dependent(|_, cache| cache.bands.budget.check())?;
         let drew_partial =
             |page: &Self| (page.pdf).with_dependent(|_, cache| cache.bands.take_drew_partial());
         drew_partial(self);
-        let pixels = self.render_pixels(scratch, width, height, options, pdf_to_target)?;
-        Ok(Rendered::new(pixels, drew_partial(self)))
+        self.render_pixels(scratch, target, width, height, options, pdf_to_target)?;
+        Ok(drew_partial(self))
     }
 
     fn render_pixels(
         &mut self,
         scratch: &mut RenderScratch,
+        target: &mut [u8],
         width: u32,
         height: u32,
         options: TileOptions,
         pdf_to_target: [f64; 6],
-    ) -> Result<Vec<u8>, NativeError> {
+    ) -> Result<(), NativeError> {
         let blends = |page: &Self| page.pdf.with_dependent(|_, cache| cache.blends.get());
         let blended = blends(self);
-        let mut pixels = self.render_at_once(scratch, width, height, options, pdf_to_target)?;
-        if pixels.is_none() && !blended && blends(self) {
+        let mut drawn =
+            self.render_at_once(scratch, target, width, height, options, pdf_to_target)?;
+        if !drawn && !blended && blends(self) {
             // The first blend came after an early part was painted. Now that it
             // is known, the scenes stay whole, and the tile may well fit.
-            pixels = self.render_at_once(scratch, width, height, options, pdf_to_target)?;
+            drawn = self.render_at_once(scratch, target, width, height, options, pdf_to_target)?;
         }
-        match pixels {
-            Some(pixels) => Ok(pixels),
-            None => self.render_halves(scratch, width, height, options, pdf_to_target),
+        if drawn {
+            return Ok(());
         }
+        self.render_halves(scratch, target, width, height, options, pdf_to_target)
     }
 
     /// Draws a tile on which a compiled drawing puts too much at once.
     fn render_halves(
         &mut self,
         scratch: &mut RenderScratch,
+        target: &mut [u8],
         width: u32,
         height: u32,
         options: TileOptions,
         pdf_to_target: [f64; 6],
-    ) -> Result<Vec<u8>, NativeError> {
+    ) -> Result<(), NativeError> {
         if width.max(height) <= MIN_SPLIT_TILE {
             return Err(too_large("Drawing exceeds the tile replay budget"));
         }
         let mut matrix = pdf_to_target;
         if width <= height {
             let top = height / 2;
-            let mut pixels = self.render_pixels(scratch, width, top, options, matrix)?;
+            let (first, second) = target.split_at_mut(width as usize * top as usize * 4);
+            self.render_pixels(scratch, first, width, top, options, matrix)?;
             matrix[5] -= f64::from(top);
-            pixels.extend(self.render_pixels(scratch, width, height - top, options, matrix)?);
-            return Ok(pixels);
+            return self.render_pixels(scratch, second, width, height - top, options, matrix);
         }
         let left = width / 2;
-        let first = self.render_pixels(scratch, left, height, options, matrix)?;
-        matrix[4] -= f64::from(left);
-        let second = self.render_pixels(scratch, width - left, height, options, matrix)?;
-        let mut pixels = Vec::with_capacity(first.len() + second.len());
-        for (first, second) in first
-            .chunks_exact(left as usize * 4)
-            .zip(second.chunks_exact((width - left) as usize * 4))
-        {
-            pixels.extend_from_slice(first);
-            pixels.extend_from_slice(second);
+        for (x, part) in [(0, left), (left, width - left)] {
+            let mut pixels = vec![0; part as usize * height as usize * 4];
+            matrix[4] = pdf_to_target[4] - f64::from(x);
+            self.render_pixels(scratch, &mut pixels, part, height, options, matrix)?;
+            let (start, bytes) = (x as usize * 4, part as usize * 4);
+            for (row, pixels) in target
+                .chunks_exact_mut(width as usize * 4)
+                .zip(pixels.chunks_exact(bytes))
+            {
+                row[start..start + bytes].copy_from_slice(pixels);
+            }
         }
-        Ok(pixels)
+        Ok(())
     }
 
-    /// None if a compiled drawing puts more on the tile than one replay may.
+    /// False if a compiled drawing puts more on the tile than one replay may.
     fn render_at_once(
         &mut self,
         scratch: &mut RenderScratch,
+        target: &mut [u8],
         width: u32,
         height: u32,
         options: TileOptions,
         pdf_to_target: [f64; 6],
-    ) -> Result<Option<Vec<u8>>, NativeError> {
+    ) -> Result<bool, NativeError> {
         let TileOptions {
             background,
             exact_placement,
@@ -552,6 +589,7 @@ impl SinglePageSlice {
                     &interp_settings,
                     &render_settings,
                     &mut scratch.ctx,
+                    target,
                     w,
                     h,
                     background,
@@ -561,26 +599,26 @@ impl SinglePageSlice {
                 cache.bands.finish_tile().map(|()| output)
             })
             .inspect_err(|_| scratch.ctx = None)?;
-        let pixels = match output {
-            TileRenderOutput::Direct(rgba) => rgba,
+        match output {
+            TileRenderOutput::Direct => {}
             TileRenderOutput::Vello {
                 complete,
                 bands,
-                mut painted,
+                painted,
             } => {
                 if !complete {
                     scratch.ctx = None;
-                    return Ok(None);
+                    return Ok(false);
                 }
                 let ctx = scratch
                     .ctx
                     .as_mut()
                     .expect("vello context initialized for vello output");
                 // Free the large buffers of a tile that took several scenes.
-                let keep = self.reuse_context && painted.is_none();
+                let keep = self.reuse_context && !painted;
                 let stop = (self.pdf).with_dependent(|_, cache| cache.bands.budget.stop.clone());
                 let resources = &mut scratch.resources;
-                let pixmap = paint(ctx, &mut painted, background, resources, bands, &stop);
+                paint(ctx, target, painted, background, resources, bands, &stop);
 
                 if stop.wanted() {
                     scratch.ctx = None;
@@ -600,15 +638,13 @@ impl SinglePageSlice {
                     return Err(error);
                 }
 
-                let alpha_type = match background {
-                    TileBackground::Transparent => ImageAlphaType::Alpha,
-                    TileBackground::OpaqueWhite => ImageAlphaType::AlphaPremultiplied,
-                };
-                std::mem::replace(pixmap, Pixmap::new(1, 1)).take_rgba8(alpha_type)
+                if background == TileBackground::Transparent {
+                    unpremultiply_rgba8(target);
+                }
             }
-        };
+        }
 
-        Ok(Some(pixels))
+        Ok(true)
     }
 
     /// Bytes this page keeps between tiles: its PDF, instructions or compiled
@@ -765,15 +801,15 @@ impl TileSession {
                     read_f64_le(request, 64),
                 ];
                 let scratch = self.scratch.get_or_insert_with(RenderScratch::default);
-                let tile = slice.render_tile_with_scratch(
+                let mut pixels = tile_buffer(width, height)?;
+                self.drew_partial = slice.draw_tile_with_scratch(
                     scratch,
+                    &mut pixels,
                     width,
                     height,
                     background.into(),
                     matrix,
                 )?;
-                let (pixels, partial) = tile.shown();
-                self.drew_partial = partial;
                 Ok(pixels)
             }
             OP_CLOSE => {
@@ -831,6 +867,12 @@ fn read_f64_le(bytes: &[u8], offset: usize) -> f64 {
     ])
 }
 
+/// Any pixels for a tile of this size.
+fn tile_buffer(width: u32, height: u32) -> Result<Vec<u8>, NativeError> {
+    validate::validate_dimensions(width, height)?;
+    Ok(buffers::take(width as usize * height as usize * 4))
+}
+
 pub(crate) fn acquire_context(
     slot: &mut Option<RenderContext>,
     width: u16,
@@ -865,33 +907,14 @@ pub(crate) fn acquire_context(
     slot.as_mut().expect("context initialized")
 }
 
-/// Paints the scene in `ctx` over what the tile already has, or over the
-/// background.
-fn paint<'a>(
+/// Paints the scene in `ctx` into `target`, over what the tile already has or
+/// over the background. In several bands it can be stopped between them. Each
+/// goes through all of the scene again, but that is quick.
+fn paint(
     ctx: &mut RenderContext,
-    painted: &'a mut Option<Pixmap>,
+    target: &mut [u8],
+    painted: bool,
     background: TileBackground,
-    resources: &mut Resources,
-    bands: u16,
-    stop: &Stop,
-) -> &'a mut Pixmap {
-    let target_init = match (&painted, background) {
-        (Some(_), _) => TargetInit::SrcOver,
-        (None, TileBackground::Transparent) => TargetInit::Clear(TRANSPARENT),
-        (None, TileBackground::OpaqueWhite) => TargetInit::Clear(WHITE),
-    };
-    let pixmap = painted.get_or_insert_with(|| Pixmap::new(ctx.width(), ctx.height()));
-    paint_bands(ctx, pixmap, target_init, resources, bands, stop);
-    pixmap
-}
-
-/// Paints the scene in `ctx` over a picture of the same size. In several bands
-/// it can be stopped between them. Each goes through all of the scene again,
-/// but that is quick.
-fn paint_bands(
-    ctx: &mut RenderContext,
-    pixmap: &mut Pixmap,
-    target_init: TargetInit,
     resources: &mut Resources,
     bands: u16,
     stop: &Stop,
@@ -899,24 +922,22 @@ fn paint_bands(
     // The rasterizer works on rows of 4x4 cells.
     const CELL: u16 = 4;
     let settings = RasterizerSettings {
-        target_init,
+        target_init: match (painted, background) {
+            (true, _) => TargetInit::SrcOver,
+            (false, TileBackground::Transparent) => TargetInit::Clear(TRANSPARENT),
+            (false, TileBackground::OpaqueWhite) => TargetInit::Clear(WHITE),
+        },
         ..RasterizerSettings::default()
     };
     let (width, height) = (ctx.width(), ctx.height());
-    let rows = height.div_ceil(bands).next_multiple_of(CELL);
+    let rows = if stop.is_possible() {
+        height.div_ceil(bands).next_multiple_of(CELL)
+    } else {
+        height
+    };
     ctx.flush();
-    if rows >= height || !stop.is_possible() {
-        if !stop.wanted() {
-            ctx.render_with(pixmap, resources, settings);
-        }
-        return;
-    }
-    if let TargetInit::Clear(color) = target_init {
-        pixmap.set_may_have_transparency(color.components[3] != 1.0);
-    }
     let row_bytes = usize::from(width) * 4;
-    let bands = pixmap.data_as_u8_slice_mut();
-    for (index, band) in bands.chunks_mut(usize::from(rows) * row_bytes).enumerate() {
+    for (index, band) in target.chunks_mut(usize::from(rows) * row_bytes).enumerate() {
         if stop.wanted() {
             return;
         }

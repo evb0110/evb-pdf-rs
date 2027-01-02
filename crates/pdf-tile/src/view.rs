@@ -13,7 +13,7 @@ use hayro_interpret::Stop;
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex, PoisonError,
 };
 use std::thread;
 
@@ -114,7 +114,8 @@ impl ViewPicture {
         };
         let x = offset(4, width, self.width)?;
         let y = offset(5, height, self.height)?;
-        let mut tile = Vec::with_capacity(width as usize * height as usize * 4);
+        let mut tile = crate::buffers::take(width as usize * height as usize * 4);
+        tile.clear();
         for row in self
             .pixels
             .chunks_exact(self.width as usize * 4)
@@ -237,22 +238,30 @@ impl SinglePageSlice {
             .min(MAX_TILE_PIXELS / width)
             .max(1);
         let count = height.div_ceil(rows) as usize;
-        let next = AtomicUsize::new(0);
+        self.before_drawing();
+        let row_bytes = width as usize * 4;
+        let mut pixels = crate::buffers::take(row_bytes * height as usize);
+        let strips = Mutex::new(pixels.chunks_mut(row_bytes * rows as usize).enumerate());
+        let done = AtomicUsize::new(0);
+        let cut = AtomicBool::new(false);
         let stop = AtomicBool::new(false);
         // Draws the next strip. False when there is none left or one failed.
-        let draw = |page: &mut SinglePageSlice, done: &mut Vec<(usize, Rendered)>| {
+        let draw = |page: &mut SinglePageSlice| {
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
-            let strip = next.fetch_add(1, Ordering::Relaxed);
-            if strip >= count {
+            let next = strips.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let Some((strip, target)) = next else {
                 return false;
-            }
-            let top = strip as u32 * rows;
+            };
             let mut matrix = matrix;
-            matrix[5] -= f64::from(top);
-            match page.render_tile(width, rows.min(height - top), options, matrix) {
-                Ok(part) => done.push((strip, part)),
+            matrix[5] -= f64::from(strip as u32 * rows);
+            let height = (target.len() / row_bytes) as u32;
+            match page.draw_tile(target, width, height, options, matrix) {
+                Ok(partial) => {
+                    cut.fetch_or(partial, Ordering::Relaxed);
+                    done.fetch_add(1, Ordering::Relaxed);
+                }
                 Err(_) => stop.store(true, Ordering::Relaxed),
             }
             true
@@ -268,7 +277,6 @@ impl SinglePageSlice {
                 bands.budget.stop.clone(),
             )
         });
-        let mut done = Vec::with_capacity(count);
         let cancelled = thread::scope(|scope| {
             let helpers: Vec<_> = (1..threads.min(count))
                 .filter_map(|_| {
@@ -277,7 +285,6 @@ impl SinglePageSlice {
                     let budget_stop = budget_stop.clone();
                     thread::Builder::new()
                         .spawn_scoped(scope, move || {
-                            let mut done = Vec::new();
                             let mut page = Self::strip_painter(
                                 pdf,
                                 drawing,
@@ -286,8 +293,7 @@ impl SinglePageSlice {
                                 lost_text,
                                 budget_stop,
                             );
-                            while draw(&mut page, &mut done) {}
-                            done
+                            while draw(&mut page) {}
                         })
                         .ok()
                 })
@@ -300,31 +306,26 @@ impl SinglePageSlice {
                     stop.store(true, Ordering::Relaxed);
                     break check;
                 }
-                if !draw(self, &mut done) {
+                if !draw(self) {
                     break Ok(());
                 }
             };
             for helper in helpers {
-                done.extend(helper.join().unwrap_or_default());
+                // A strip it did not finish is missing in the count.
+                let _ = helper.join();
             }
             cancelled
         });
         cancelled?;
         self.pdf
             .with_dependent(|_, cache| cache.bands.budget.check())?;
-        if done.len() != count {
+        if done.into_inner() != count {
             return Ok(None);
         }
-        done.sort_unstable_by_key(|(strip, _)| *strip);
-        let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
         // Only this page knows that it lost instructions.
-        let mut partial = self.pdf.with_dependent(|_, cache| cache.bands.page_partial);
-        for (_, strip) in done {
-            let (rows, cut) = strip.shown();
-            pixels.extend_from_slice(&rows);
-            partial |= cut;
-        }
-        Ok(Some(Rendered::new(pixels, partial)))
+        let partial = self.pdf.with_dependent(|_, cache| cache.bands.page_partial);
+        self.after_drawing();
+        Ok(Some(Rendered::new(pixels, partial | cut.into_inner())))
     }
 
     /// The same validated page for another thread, with caches of its own.
@@ -350,6 +351,7 @@ impl SinglePageSlice {
             cached_linear_transforms: Vec::with_capacity(MAX_CACHED_LINEAR_TRANSFORMS),
             scratch: RenderScratch::default(),
             reuse_context: true,
+            drawn: false,
             _large_page_turn: None,
         }
     }

@@ -8,7 +8,6 @@ use evb_pdf_wasm_support::NativeErrorCode;
 use hayro::hayro_interpret::{InterpreterSettings, RenderContent, Stop};
 use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::Affine;
-use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::vello_cpu::{RenderContext, RenderSettings as VelloRenderSettings, Resources};
 
 use super::{SinglePageSlice, TileBackground, TileSession};
@@ -43,13 +42,13 @@ fn stock_render(pdf: &[u8], w: u16, h: u16, bg: TileBackground, matrix: [f64; 6]
         &mut ctx,
         Affine::new(matrix),
     );
-    let mut pixmap = None;
-    let resources = &mut Resources::new();
-    super::paint(&mut ctx, &mut pixmap, bg, resources, 1, &Stop::default());
-    pixmap.unwrap().take_rgba8(match bg {
-        TileBackground::Transparent => ImageAlphaType::Alpha,
-        TileBackground::OpaqueWhite => ImageAlphaType::AlphaPremultiplied,
-    })
+    let mut pixels = vec![0; usize::from(w) * usize::from(h) * 4];
+    let (resources, stop) = (&mut Resources::new(), Stop::default());
+    super::paint(&mut ctx, &mut pixels, false, bg, resources, 1, &stop);
+    if bg == TileBackground::Transparent {
+        vello_cpu::unpremultiply_rgba8(&mut pixels);
+    }
+    pixels
 }
 
 /// Builds a PDF from numbered objects; the last object is the catalog.
@@ -2861,6 +2860,102 @@ fn a_request_can_stop_anywhere_and_leaves_nothing_behind() {
             left.store(usize::MAX, Ordering::Relaxed);
             assert!(page.reuse_with_image_budget(&budget()));
             assert_eq!(render(&mut page).unwrap(), whole, "drawing after {stop}");
+        }
+    }
+}
+
+fn hold_other_pixels(len: usize) {
+    super::buffers::accept();
+    super::buffers::give(vec![0x5A; len]);
+}
+
+/// The view is drawn in strips by several threads, into a buffer that held
+/// another page. Stopped anywhere, it never shows a strip that is not done.
+#[test]
+fn a_view_that_is_stopped_never_shows_what_was_in_the_buffer() {
+    let pdf = page_pdf(vec![], (200., 200.), "", "1 0 0 rg 20 20 160 160 re f");
+    let (width, height) = (1600, 1600);
+    let left = Arc::new(AtomicUsize::new(usize::MAX));
+    let render = |points: usize| {
+        left.store(usize::MAX, Ordering::Relaxed);
+        let asked = left.clone();
+        let budget = super::ImageBudget::new(128 << 20, move || {
+            asked
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(1)
+                })
+                .is_err()
+        });
+        let mut page = SinglePageSlice::open_with_image_budget(pdf.clone(), budget).unwrap();
+        // A page takes no used buffer for its first tile.
+        let small = [0.5, 0., 0., -0.5, 0., 100.];
+        let _ = page.render_tile(100, 100, TileBackground::OpaqueWhite, small);
+        hold_other_pixels((width * height * 4) as usize);
+        left.store(points, Ordering::Relaxed);
+        let view = super::ViewRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let matrix = [8., 0., 0., -8., 0., 1600.];
+        page.render_view_tile(width, height, TileBackground::OpaqueWhite, matrix, view)
+    };
+    let whole = render(usize::MAX).unwrap();
+    let to_draw = usize::MAX - left.load(Ordering::Relaxed);
+    let mut stopped = 0;
+    for points in (0..to_draw).step_by((to_draw / 40).max(1)) {
+        match render(points) {
+            Ok(pixels) => assert!(pixels == whole, "drawn after {points}"),
+            Err(error) => {
+                assert_eq!(error.code, NativeErrorCode::Timeout);
+                stopped += 1;
+            }
+        }
+    }
+    assert!(stopped > 20, "{stopped} of {to_draw}");
+}
+
+#[test]
+fn a_used_buffer_leaves_nothing_in_the_next_tile() {
+    let scan = |draw: &str| {
+        page_pdf(
+            vec![stream(
+                "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+                include_bytes!("../tests/fixtures/codecs/generic.jb2"),
+            )],
+            (200., 200.),
+            "/XObject << /X 1 0 R >>",
+            draw,
+        )
+    };
+    let pages = [
+        page_pdf(vec![], (200., 200.), "", ""),
+        scan("q 160 0 0 160 20 20 cm /X Do Q"),
+        scan("q 0 160 -160 0 180 20 cm /X Do Q"),
+        scan("q 200 0 0 200 0 0 cm /X Do Q"),
+        page_pdf(vec![], (200., 200.), "", "1 0 0 rg 20 20 90 90 re f"),
+        drawing(60, false),
+    ];
+    for (index, pdf) in pages.iter().enumerate() {
+        for bg in [TileBackground::OpaqueWhite, TileBackground::Transparent] {
+            let mut page = SinglePageSlice::open(pdf.clone()).unwrap();
+            for zoom in [1., 1.28, 2.3] {
+                hold_other_pixels(1 << 20);
+                assert_tiles_match_stock(&mut page, pdf, (200., 200.), zoom, (1, 2), bg);
+            }
+            if index == 0 {
+                hold_other_pixels(1 << 20);
+                let (blank, _) = (page.render_tile(99, 99, bg, [1., 0., 0., -1., 0., 99.]))
+                    .unwrap()
+                    .shown();
+                let fill = if bg == TileBackground::Transparent {
+                    0
+                } else {
+                    255
+                };
+                assert!(blank.iter().all(|&byte| byte == fill));
+            }
         }
     }
 }

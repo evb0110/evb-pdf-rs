@@ -198,6 +198,8 @@ pub use render::{
 pub use glifo::Glyph;
 #[cfg(feature = "text")]
 pub use text::{CpuGlyphRunBackend, GlyphRunBuilder};
+// EVB: for pixels that are not in an owned `Pixmap`.
+pub use vello_common::pixmap::unpremultiply_rgba8;
 pub use vello_common::reexports::cpu::*;
 
 /// The selected rendering mode.

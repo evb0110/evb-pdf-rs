@@ -21,6 +21,7 @@ Vendored from upstream `vello_cpu 0.4.0` (commit
    and its optional dependencies (`rayon`, `crossbeam-channel`,
    `ordered-channel`, `thread_local`); `Dispatcher::push_layer_with_work_bounds`
    is a required method with no silent unbounded fallback.
+5. Re-export of `vello_common::pixmap::unpremultiply_rgba8`.
 
 ---
 
