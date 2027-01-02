@@ -19,9 +19,7 @@ pub(crate) fn render_glyph<'a>(
     paint: &Paint<'a>,
     device: &mut impl Device<'a>,
 ) -> Option<()> {
-    if glyph.nesting_depth > crate::context::MAX_NESTED_INTERPRETATION_DEPTH {
-        return None;
-    }
+    let nesting = glyph.nesting.enter_sub_context(&glyph.settings)?;
 
     let mut state = glyph.state.clone();
     let root_transform = transform
@@ -64,7 +62,7 @@ pub(crate) fn render_glyph<'a>(
         glyph.xref,
         glyph.settings.clone(),
         state,
-        glyph.nesting_depth,
+        nesting,
     );
 
     let resources = program

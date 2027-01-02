@@ -24,6 +24,8 @@ use kurbo::Vec2;
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,9 +35,77 @@ enum FormKey {
 }
 
 pub(crate) const MAX_NESTED_INTERPRETATION_DEPTH: u32 = 50;
-/// Per-render cap on total Form XObject draws, stopping acyclic doubling DAGs
-/// while staying far above real-world pages.
+/// Per-render cap on total Form XObject and nested pattern, soft mask, or
+/// Type 3 glyph draws, stopping acyclic doubling DAGs while staying far above
+/// real-world pages.
 pub(crate) const MAX_FORM_DRAWS: u32 = 16_384;
+
+/// Shared recursion depth and draw budget handed from a [`Context`] to nested
+/// pattern, soft-mask, and Type 3 glyph contexts within one render call.
+#[derive(Clone)]
+pub(crate) struct Nesting {
+    depth: u32,
+    draws: Rc<Cell<u32>>,
+    sub_context: bool,
+}
+
+impl Nesting {
+    fn root() -> Self {
+        Self {
+            depth: 0,
+            draws: Rc::new(Cell::new(0)),
+            sub_context: false,
+        }
+    }
+
+    fn child(&self) -> Self {
+        Self {
+            depth: self.depth.saturating_add(1),
+            draws: self.draws.clone(),
+            sub_context: self.sub_context,
+        }
+    }
+
+    /// Enter a child context for a soft mask (its `/G` form charges the shared
+    /// draw counter in [`Context::begin_form`]).
+    pub(crate) fn for_soft_mask(&self) -> Self {
+        Self {
+            depth: self.depth,
+            draws: self.draws.clone(),
+            sub_context: true,
+        }
+    }
+
+    /// Enter a child context for a tiling pattern or Type 3 glyph. Top-level
+    /// glyphs and patterns do not count against the shared budget; nested ones
+    /// (opened from inside another pattern, soft mask, or Type 3 glyph) do.
+    pub(crate) fn enter_sub_context(&self, settings: &InterpreterSettings) -> Option<Self> {
+        if self.depth > MAX_NESTED_INTERPRETATION_DEPTH {
+            return None;
+        }
+        if self.sub_context && !charge_nested_draw(&self.draws, settings) {
+            return None;
+        }
+        Some(Self {
+            depth: self.depth,
+            draws: self.draws.clone(),
+            sub_context: true,
+        })
+    }
+}
+
+fn charge_nested_draw(draws: &Cell<u32>, settings: &InterpreterSettings) -> bool {
+    let count = draws.get();
+    if count >= MAX_FORM_DRAWS {
+        if count == MAX_FORM_DRAWS {
+            draws.set(count + 1);
+            (settings.warning_sink)(InterpreterWarning::FormDrawLimitExceeded);
+        }
+        return false;
+    }
+    draws.set(count + 1);
+    true
+}
 
 /// Cached per-code font metrics and outline handle for one PDF font, shared
 /// across tiles of a slice via [`InterpreterCache`].
@@ -184,8 +254,7 @@ pub struct Context<'a> {
     pub(crate) interpreter_cache: InterpreterCache<'a>,
     pub(crate) xref: &'a XRef,
     pub(crate) ocg_state: OcgState,
-    nesting_depth: u32,
-    form_draws: u32,
+    nesting: Nesting,
     active_forms: Vec<FormKey>,
     outer_resources: Vec<Resources<'a>>,
     pub(crate) shape_paints: Option<(Paint<'a>, Paint<'a>)>,
@@ -203,7 +272,15 @@ impl<'a> Context<'a> {
     ) -> Self {
         let state = State::new(initial_transform);
 
-        Self::new_with(initial_transform, bbox, cache, xref, settings, state, 0)
+        Self::new_with(
+            initial_transform,
+            bbox,
+            cache,
+            xref,
+            settings,
+            state,
+            Nesting::root(),
+        )
     }
 
     pub(crate) fn new_with(
@@ -213,7 +290,7 @@ impl<'a> Context<'a> {
         xref: &'a XRef,
         settings: InterpreterSettings,
         state: State<'a>,
-        nesting_depth: u32,
+        nesting: Nesting,
     ) -> Self {
         let ocg_state = {
             let root_ref = xref.root_id();
@@ -234,8 +311,7 @@ impl<'a> Context<'a> {
             path: BezPath::new(),
             interpreter_cache: cache.clone(),
             ocg_state,
-            nesting_depth,
-            form_draws: 0,
+            nesting,
             active_forms: Vec::new(),
             outer_resources: Vec::new(),
             shape_paints: None,
@@ -510,12 +586,12 @@ impl<'a> Context<'a> {
         self.stack.len()
     }
 
-    pub(crate) fn nesting_depth(&self) -> u32 {
-        self.nesting_depth
+    pub(crate) fn child_nesting(&self) -> Nesting {
+        self.nesting.child()
     }
 
     pub(crate) fn begin_form(&mut self, dict: &Dict<'_>) -> bool {
-        if self.nesting_depth >= MAX_NESTED_INTERPRETATION_DEPTH {
+        if self.nesting.depth >= MAX_NESTED_INTERPRETATION_DEPTH {
             return false;
         }
         let key = dict.obj_id().map_or(
@@ -525,23 +601,18 @@ impl<'a> Context<'a> {
         if self.active_forms.contains(&key) {
             return false;
         }
-        if self.form_draws >= MAX_FORM_DRAWS {
-            if self.form_draws == MAX_FORM_DRAWS {
-                self.form_draws += 1;
-                (self.settings.warning_sink)(InterpreterWarning::FormDrawLimitExceeded);
-            }
+        if !charge_nested_draw(&self.nesting.draws, &self.settings) {
             return false;
         }
-        self.form_draws += 1;
         self.active_forms.push(key);
-        self.nesting_depth += 1;
+        self.nesting.depth += 1;
 
         true
     }
 
     pub(crate) fn end_form(&mut self) {
         self.active_forms.pop();
-        self.nesting_depth = self.nesting_depth.saturating_sub(1);
+        self.nesting.depth = self.nesting.depth.saturating_sub(1);
     }
 
     pub(crate) fn fallback_font(&self) -> Option<TextStateFont<'a>> {
