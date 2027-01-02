@@ -19,7 +19,8 @@ pub(crate) fn render_glyph<'a>(
     paint: &Paint<'a>,
     device: &mut impl Device<'a>,
 ) -> Option<()> {
-    let nesting = glyph.nesting.enter_sub_context(&glyph.settings)?;
+    let program = glyph.glyph.program()?;
+    let nesting = glyph.nesting.enter(program.dict(), &glyph.settings)?;
 
     let mut state = glyph.state.clone();
     let root_transform = transform
@@ -31,7 +32,6 @@ pub(crate) fn render_glyph<'a>(
     // The text state is reset for glyph procedures, the graphics state is kept.
     state.text_state = TextState::default();
 
-    let program = glyph.glyph.program()?;
     let decoded = program.decoded_data().ok()?;
     let iter = TypedIter::new(decoded.as_ref());
 

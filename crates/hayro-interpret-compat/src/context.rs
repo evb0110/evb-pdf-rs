@@ -22,89 +22,92 @@ use hayro_syntax::page::Resources;
 use hayro_syntax::xref::XRef;
 use kurbo::Vec2;
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::smallvec;
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FormKey {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum StreamKey {
     Indirect(ObjectIdentifier),
     Direct(usize),
 }
 
+fn stream_key(dict: &Dict<'_>) -> StreamKey {
+    dict.obj_id().map_or(
+        StreamKey::Direct(dict.data().as_ptr().addr()),
+        StreamKey::Indirect,
+    )
+}
+
 pub(crate) const MAX_NESTED_INTERPRETATION_DEPTH: u32 = 50;
-/// Per-render cap on total Form XObject and nested pattern, soft mask, or
-/// Type 3 glyph draws, stopping acyclic doubling DAGs while staying far above
-/// real-world pages.
+/// Per-render cap on draws made from inside a repeated stream run, stopping
+/// acyclic doubling DAGs and cross-context cycles while leaving one-off draws
+/// bounded only by the PDF itself.
 pub(crate) const MAX_FORM_DRAWS: u32 = 16_384;
 
-/// Shared recursion depth and draw budget handed from a [`Context`] to nested
-/// pattern, soft-mask, and Type 3 glyph contexts within one render call.
+#[derive(Default)]
+struct DrawBudget {
+    draws: u32,
+    seen: FxHashSet<StreamKey>,
+}
+
+/// Shared recursion depth, repeated-run flag, and draw budget handed from a
+/// [`Context`] to nested pattern, soft-mask, and Type 3 glyph contexts within
+/// one render call.
 #[derive(Clone)]
 pub(crate) struct Nesting {
     depth: u32,
-    draws: Rc<Cell<u32>>,
-    sub_context: bool,
+    budget: Rc<RefCell<DrawBudget>>,
+    repeated: bool,
 }
 
 impl Nesting {
     fn root() -> Self {
         Self {
             depth: 0,
-            draws: Rc::new(Cell::new(0)),
-            sub_context: false,
+            budget: Rc::new(RefCell::new(DrawBudget::default())),
+            repeated: false,
         }
     }
 
-    fn child(&self) -> Self {
-        Self {
-            depth: self.depth.saturating_add(1),
-            draws: self.draws.clone(),
-            sub_context: self.sub_context,
-        }
-    }
-
-    /// Enter a child context for a soft mask (its `/G` form charges the shared
-    /// draw counter in [`Context::begin_form`]).
-    pub(crate) fn for_soft_mask(&self) -> Self {
-        Self {
-            depth: self.depth,
-            draws: self.draws.clone(),
-            sub_context: true,
-        }
-    }
-
-    /// Enter a child context for a tiling pattern or Type 3 glyph. Top-level
-    /// glyphs and patterns do not count against the shared budget; nested ones
-    /// (opened from inside another pattern, soft mask, or Type 3 glyph) do.
-    pub(crate) fn enter_sub_context(&self, settings: &InterpreterSettings) -> Option<Self> {
-        if self.depth > MAX_NESTED_INTERPRETATION_DEPTH {
+    fn step(&self, key: StreamKey, settings: &InterpreterSettings) -> Option<(u32, bool)> {
+        if self.depth >= MAX_NESTED_INTERPRETATION_DEPTH {
             return None;
         }
-        if self.sub_context && !charge_nested_draw(&self.draws, settings) {
-            return None;
-        }
-        Some(Self {
-            depth: self.depth,
-            draws: self.draws.clone(),
-            sub_context: true,
-        })
-    }
-}
-
-fn charge_nested_draw(draws: &Cell<u32>, settings: &InterpreterSettings) -> bool {
-    let count = draws.get();
-    if count >= MAX_FORM_DRAWS {
-        if count == MAX_FORM_DRAWS {
-            draws.set(count + 1);
+        let (allowed, warn, repeated) = {
+            let mut budget = self.budget.borrow_mut();
+            if self.repeated {
+                if budget.draws >= MAX_FORM_DRAWS {
+                    let first = budget.draws == MAX_FORM_DRAWS;
+                    if first {
+                        budget.draws += 1;
+                    }
+                    (false, first, true)
+                } else {
+                    budget.draws += 1;
+                    (true, false, true)
+                }
+            } else {
+                let repeated = !budget.seen.insert(key);
+                (true, false, repeated)
+            }
+        };
+        if warn {
             (settings.warning_sink)(InterpreterWarning::FormDrawLimitExceeded);
         }
-        return false;
+        allowed.then_some((self.depth + 1, repeated))
     }
-    draws.set(count + 1);
-    true
+
+    pub(crate) fn enter(&self, dict: &Dict<'_>, settings: &InterpreterSettings) -> Option<Self> {
+        let (depth, repeated) = self.step(stream_key(dict), settings)?;
+        Some(Self {
+            depth,
+            budget: self.budget.clone(),
+            repeated,
+        })
+    }
 }
 
 /// Cached per-code font metrics and outline handle for one PDF font, shared
@@ -255,7 +258,7 @@ pub struct Context<'a> {
     pub(crate) xref: &'a XRef,
     pub(crate) ocg_state: OcgState,
     nesting: Nesting,
-    active_forms: Vec<FormKey>,
+    active_forms: Vec<(StreamKey, bool)>,
     outer_resources: Vec<Resources<'a>>,
     pub(crate) shape_paints: Option<(Paint<'a>, Paint<'a>)>,
     pub(crate) glyph_scratch: Vec<PositionedGlyph<'a>>,
@@ -586,33 +589,29 @@ impl<'a> Context<'a> {
         self.stack.len()
     }
 
-    pub(crate) fn child_nesting(&self) -> Nesting {
-        self.nesting.child()
+    pub(crate) fn nesting(&self) -> Nesting {
+        self.nesting.clone()
     }
 
     pub(crate) fn begin_form(&mut self, dict: &Dict<'_>) -> bool {
-        if self.nesting.depth >= MAX_NESTED_INTERPRETATION_DEPTH {
+        let key = stream_key(dict);
+        if self.active_forms.iter().any(|(active, _)| *active == key) {
             return false;
         }
-        let key = dict.obj_id().map_or(
-            FormKey::Direct(dict.data().as_ptr().addr()),
-            FormKey::Indirect,
-        );
-        if self.active_forms.contains(&key) {
+        let Some((depth, repeated)) = self.nesting.step(key, &self.settings) else {
             return false;
-        }
-        if !charge_nested_draw(&self.nesting.draws, &self.settings) {
-            return false;
-        }
-        self.active_forms.push(key);
-        self.nesting.depth += 1;
-
+        };
+        self.active_forms.push((key, self.nesting.repeated));
+        self.nesting.depth = depth;
+        self.nesting.repeated = repeated;
         true
     }
 
     pub(crate) fn end_form(&mut self) {
-        self.active_forms.pop();
-        self.nesting.depth = self.nesting.depth.saturating_sub(1);
+        if let Some((_, prev_repeated)) = self.active_forms.pop() {
+            self.nesting.repeated = prev_repeated;
+            self.nesting.depth = self.nesting.depth.saturating_sub(1);
+        }
     }
 
     pub(crate) fn fallback_font(&self) -> Option<TextStateFont<'a>> {

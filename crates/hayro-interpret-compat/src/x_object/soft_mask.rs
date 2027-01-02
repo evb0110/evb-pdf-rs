@@ -114,7 +114,7 @@ impl<'a> SoftMask<'a> {
             ),
             _ => return None,
         };
-        let nesting = context.child_nesting();
+        let nesting = context.nesting();
         let parent_resources_key = parent_resources.cache_key();
 
         Some(Self(Rc::new(Repr {
@@ -144,7 +144,7 @@ impl<'a> SoftMask<'a> {
             self.0.xref,
             self.0.settings.clone(),
             state,
-            self.0.nesting.for_soft_mask(),
+            self.0.nesting.clone(),
         );
         self.0
             .group

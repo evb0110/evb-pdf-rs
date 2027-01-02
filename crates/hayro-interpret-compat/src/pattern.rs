@@ -188,7 +188,7 @@ impl<'a> TilingPattern<'a> {
                 .unwrap_or_else(ColorSpace::device_gray);
             Color::new(cs, paint.color.clone(), 1.0)
         });
-        let nesting = ctx.child_nesting();
+        let nesting = ctx.nesting();
         let resources = Resources::new(dict.get(RESOURCES).unwrap_or_default());
 
         Some(Self {
@@ -210,7 +210,7 @@ impl<'a> TilingPattern<'a> {
 
     /// Interpret the contents of the pattern into the given device.
     pub fn interpret(&self, device: &mut impl Device<'a>, initial_transform: Affine) -> Option<()> {
-        let nesting = self.nesting.enter_sub_context(&self.settings)?;
+        let nesting = self.nesting.enter(self.stream.dict(), &self.settings)?;
 
         let state = State::new(initial_transform);
 

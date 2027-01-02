@@ -4546,4 +4546,141 @@ fn nested_sub_context_doubling_dags_stop_partial_and_many_top_level_type3_stay_c
             .expect("20,000 top-level Type 3 glyphs must stay complete");
         assert_eq!(pixel_at(&tile, 100, 99, 0), [255, 0, 0, 255]);
     }
+
+    // 6 & 7. 20,000 draws of one small form (inside one outer form and straight from page) stay complete.
+    for wrap_outer in [true, false] {
+        let mut b = MiniPdfBuilder::new();
+        let dot = b.add_obj(stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 2 2] /Resources << >>",
+            b"1 0 0 rg 0 0 2 2 re f",
+        ));
+        let mut ops = String::with_capacity(20_000 * 28);
+        for i in 0..20_000u32 {
+            let x = (i % 200) * 2;
+            let y = (i / 200) * 2;
+            ops.push_str(&format!("q 1 0 0 1 {x} {y} cm /D Do Q\n"));
+        }
+        let (c_id, res) = if wrap_outer {
+            let outer = b.add_obj(stream_obj(
+                &format!(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 400 200] \
+                     /Resources << /XObject << /D {dot} 0 R >> >>"
+                ),
+                ops.as_bytes(),
+            ));
+            let c_id = b.add_obj(stream_obj("", b"/O Do"));
+            (c_id, format!("/XObject << /O {outer} 0 R >>"))
+        } else {
+            let c_id = b.add_obj(stream_obj("", ops.as_bytes()));
+            (c_id, format!("/XObject << /D {dot} 0 R >>"))
+        };
+        let mut slice = SinglePageSlice::open(finish_page(b, c_id, &res, 400, 200)).unwrap();
+        let tile = slice
+            .render_tile(
+                400,
+                200,
+                TileBackground::OpaqueWhite,
+                [1.0, 0.0, 0.0, -1.0, 0.0, 200.0],
+            )
+            .and_then(Rendered::complete)
+            .unwrap_or_else(|_| {
+                panic!("20,000 scatter form draws (outer={wrap_outer}) must stay complete")
+            });
+        assert_eq!(pixel_at(&tile, 400, 399, 1), [255, 0, 0, 255]);
+    }
+
+    // 8. 50-level non-doubling chains through masks, patterns, and Type 3 glyphs finish complete on a 2 MiB stack.
+    let render_chain_2mib = |pdf: Vec<u8>, label: &'static str| {
+        std::thread::Builder::new()
+            .name(label.to_string())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let mut slice = SinglePageSlice::open(pdf).unwrap();
+                let tile = slice
+                    .render_tile(
+                        100,
+                        100,
+                        TileBackground::OpaqueWhite,
+                        [1.0, 0.0, 0.0, -1.0, 0.0, 100.0],
+                    )
+                    .and_then(Rendered::complete)
+                    .unwrap_or_else(|_| panic!("{label} must stay complete"));
+                assert_eq!(pixel_at(&tile, 100, 50, 50), [255, 0, 0, 255]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    };
+
+    {
+        let mut b = MiniPdfBuilder::new();
+        let mut prev_g = b.add_obj(stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+             /Group << /Type /Group /S /Transparency /CS /DeviceGray >> /Resources << >>",
+            b"1 g 0 0 100 100 re f",
+        ));
+        for _ in 1..50 {
+            let sm = b.add_obj(format!("<< /Type /Mask /S /Luminosity /G {prev_g} 0 R >>"));
+            let dict = format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                 /Group << /Type /Group /S /Transparency /CS /DeviceGray >> \
+                 /Resources << /ExtGState << /G << /Type /ExtGState /SMask {sm} 0 R >> >> >>"
+            );
+            prev_g = b.add_obj(stream_obj(&dict, b"q /G gs 1 g 0 0 100 100 re f Q"));
+        }
+        let sm = b.add_obj(format!("<< /Type /Mask /S /Luminosity /G {prev_g} 0 R >>"));
+        let c_id = b.add_obj(stream_obj("", b"q /G gs 1 0 0 rg 10 10 80 80 re f Q"));
+        let res = format!("/ExtGState << /G << /Type /ExtGState /SMask {sm} 0 R >> >>");
+        render_chain_2mib(finish_page(b, c_id, &res, 100, 100), "50-level mask chain");
+    }
+
+    {
+        let mut b = MiniPdfBuilder::new();
+        let mut prev_p = b.add_obj(stream_obj(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+             /BBox [0 0 100 100] /XStep 100 /YStep 100 /Resources << >>",
+            b"1 0 0 rg 0 0 100 100 re f",
+        ));
+        for _ in 1..50 {
+            let dict = format!(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                 /BBox [0 0 100 100] /XStep 100 /YStep 100 \
+                 /Resources << /Pattern << /P {prev_p} 0 R >> >>"
+            );
+            prev_p = b.add_obj(stream_obj(&dict, b"/Pattern cs /P scn 0 0 100 100 re f"));
+        }
+        let c_id = b.add_obj(stream_obj("", b"/Pattern cs /P scn 10 10 80 80 re f"));
+        let res = format!("/Pattern << /P {prev_p} 0 R >>");
+        render_chain_2mib(
+            finish_page(b, c_id, &res, 100, 100),
+            "50-level pattern chain",
+        );
+    }
+
+    {
+        let mut b = MiniPdfBuilder::new();
+        let leaf_proc = b.add_obj(stream_obj("", b"0 0 d0 1 0 0 rg 10 10 80 80 re f"));
+        let mut prev_f = b.add_obj(format!(
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] \
+             /FontMatrix [1 0 0 1 0 0] /CharProcs << /a {leaf_proc} 0 R >> \
+             /Encoding << /Type /Encoding /Differences [97 /a] >> \
+             /FirstChar 97 /LastChar 97 /Widths [0] /Resources << >> >>"
+        ));
+        for _ in 1..50 {
+            let proc = b.add_obj(stream_obj("", b"0 0 d0 BT /F 1 Tf (a) Tj ET"));
+            prev_f = b.add_obj(format!(
+                "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] \
+                 /FontMatrix [1 0 0 1 0 0] /CharProcs << /a {proc} 0 R >> \
+                 /Encoding << /Type /Encoding /Differences [97 /a] >> \
+                 /FirstChar 97 /LastChar 97 /Widths [0] \
+                 /Resources << /Font << /F {prev_f} 0 R >> >> >>"
+            ));
+        }
+        let c_id = b.add_obj(stream_obj("", b"BT /F 1 Tf (a) Tj ET"));
+        let res = format!("/Font << /F {prev_f} 0 R >>");
+        render_chain_2mib(
+            finish_page(b, c_id, &res, 100, 100),
+            "50-level Type 3 chain",
+        );
+    }
 }
