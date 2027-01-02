@@ -1,6 +1,6 @@
 use super::form::FormXObject;
 use crate::color::{Color, ColorComponents, ColorSpace};
-use crate::context::{Context, InterpreterCache, Nesting};
+use crate::context::{Context, InterpreterCache, Nesting, SOFT_MASK_DRAW_COST};
 use crate::device::Device;
 use crate::function::{Function, TransferFunction};
 use crate::interpret::state::State;
@@ -146,9 +146,12 @@ impl<'a> SoftMask<'a> {
             state,
             self.0.nesting.clone(),
         );
-        self.0
-            .group
-            .draw(&self.0.parent_resources, &mut ctx, device);
+        self.0.group.draw_with_cost(
+            &self.0.parent_resources,
+            &mut ctx,
+            device,
+            SOFT_MASK_DRAW_COST,
+        );
     }
 
     /// Return the underlying mask type.

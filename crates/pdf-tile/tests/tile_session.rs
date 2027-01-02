@@ -4513,7 +4513,7 @@ fn nested_sub_context_doubling_dags_stop_partial_and_many_top_level_type3_stay_c
         render_partial(finish_page(b, c_id, &res, 100, 100), "20-level mixed DAG");
     }
 
-    // 5. > 16,384 top-level Type 3 glyphs (20,000) stay complete and draw through the last glyph.
+    // 5. > 65,536 top-level Type 3 glyphs (70,000) stay complete and draw through the last glyph.
     {
         let mut b = MiniPdfBuilder::new();
         let proc_a = b.add_obj(stream_obj("", b"1 0 d0 0 0 1 rg 0 0 1 1 re f"));
@@ -4524,46 +4524,46 @@ fn nested_sub_context_doubling_dags_stop_partial_and_many_top_level_type3_stay_c
              /Encoding << /Type /Encoding /Differences [97 /a 98 /b] >> \
              /FirstChar 97 /LastChar 98 /Widths [1 1] /Resources << >> >>"
         ));
-        let row_a = "a".repeat(100);
-        let row_last = format!("{}b", "a".repeat(99));
+        let row_a = "a".repeat(250);
+        let row_last = format!("{}b", "a".repeat(249));
         let mut ops = String::from("BT /F 1 Tf ");
-        for r in 0..200 {
-            let row = if r == 199 { &row_last } else { &row_a };
+        for r in 0..280 {
+            let row = if r == 279 { &row_last } else { &row_a };
             ops.push_str(&format!("1 0 0 1 0 {r} Tm ({row}) Tj "));
         }
         ops.push_str("ET");
         let c_id = b.add_obj(stream_obj("", ops.as_bytes()));
         let res = format!("/Font << /F {f_id} 0 R >>");
-        let mut slice = SinglePageSlice::open(finish_page(b, c_id, &res, 100, 200)).unwrap();
+        let mut slice = SinglePageSlice::open(finish_page(b, c_id, &res, 250, 280)).unwrap();
         let tile = slice
             .render_tile(
-                100,
-                200,
+                250,
+                280,
                 TileBackground::OpaqueWhite,
-                [1.0, 0.0, 0.0, -1.0, 0.0, 200.0],
+                [1.0, 0.0, 0.0, -1.0, 0.0, 280.0],
             )
             .and_then(Rendered::complete)
-            .expect("20,000 top-level Type 3 glyphs must stay complete");
-        assert_eq!(pixel_at(&tile, 100, 99, 0), [255, 0, 0, 255]);
+            .expect("70,000 top-level Type 3 glyphs must stay complete");
+        assert_eq!(pixel_at(&tile, 250, 249, 0), [255, 0, 0, 255]);
     }
 
-    // 6 & 7. 20,000 draws of one small form (inside one outer form and straight from page) stay complete.
+    // 6 & 7. 70,000 draws of one small form (inside one outer form and straight from page) stay complete.
     for wrap_outer in [true, false] {
         let mut b = MiniPdfBuilder::new();
         let dot = b.add_obj(stream_obj(
-            "/Type /XObject /Subtype /Form /BBox [0 0 2 2] /Resources << >>",
-            b"1 0 0 rg 0 0 2 2 re f",
+            "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << >>",
+            b"1 0 0 rg 0 0 1 1 re f",
         ));
-        let mut ops = String::with_capacity(20_000 * 28);
-        for i in 0..20_000u32 {
-            let x = (i % 200) * 2;
-            let y = (i / 200) * 2;
+        let mut ops = String::with_capacity(70_000 * 28);
+        for i in 0..70_000u32 {
+            let x = i % 350;
+            let y = i / 350;
             ops.push_str(&format!("q 1 0 0 1 {x} {y} cm /D Do Q\n"));
         }
         let (c_id, res) = if wrap_outer {
             let outer = b.add_obj(stream_obj(
                 &format!(
-                    "/Type /XObject /Subtype /Form /BBox [0 0 400 200] \
+                    "/Type /XObject /Subtype /Form /BBox [0 0 350 200] \
                      /Resources << /XObject << /D {dot} 0 R >> >>"
                 ),
                 ops.as_bytes(),
@@ -4574,22 +4574,67 @@ fn nested_sub_context_doubling_dags_stop_partial_and_many_top_level_type3_stay_c
             let c_id = b.add_obj(stream_obj("", ops.as_bytes()));
             (c_id, format!("/XObject << /D {dot} 0 R >>"))
         };
-        let mut slice = SinglePageSlice::open(finish_page(b, c_id, &res, 400, 200)).unwrap();
+        let mut slice = SinglePageSlice::open(finish_page(b, c_id, &res, 350, 200)).unwrap();
         let tile = slice
             .render_tile(
-                400,
+                350,
                 200,
                 TileBackground::OpaqueWhite,
                 [1.0, 0.0, 0.0, -1.0, 0.0, 200.0],
             )
             .and_then(Rendered::complete)
             .unwrap_or_else(|_| {
-                panic!("20,000 scatter form draws (outer={wrap_outer}) must stay complete")
+                panic!("70,000 scatter form draws (outer={wrap_outer}) must stay complete")
             });
-        assert_eq!(pixel_at(&tile, 400, 399, 1), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&tile, 350, 349, 0), [255, 0, 0, 255]);
     }
 
-    // 8. 50-level non-doubling chains through masks, patterns, and Type 3 glyphs finish complete on a 2 MiB stack.
+    // 8. Sheet of 24 equal labels (1,200 Type 3 glyphs in one repeated form = 27,600 repeated draws) stays complete.
+    {
+        let mut b = MiniPdfBuilder::new();
+        let proc_a = b.add_obj(stream_obj("", b"1 0 0 0 1 1 d1 0 0 1 1 re f"));
+        let f_id = b.add_obj(format!(
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] \
+             /FontMatrix [1 0 0 1 0 0] /CharProcs << /a {proc_a} 0 R >> \
+             /Encoding << /Type /Encoding /Differences [97 /a] >> \
+             /FirstChar 97 /LastChar 97 /Widths [1] /Resources << >> >>"
+        ));
+        let row_40 = "a".repeat(40);
+        let mut label_ops = String::from("0 0 1 rg BT /F 1 Tf ");
+        for r in 0..30 {
+            label_ops.push_str(&format!("1 0 0 1 0 {r} Tm ({row_40}) Tj "));
+        }
+        label_ops.push_str("ET");
+        let label_form = b.add_obj(stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 40 30] \
+                 /Resources << /Font << /F {f_id} 0 R >> >>"
+            ),
+            label_ops.as_bytes(),
+        ));
+        let mut page_ops = String::new();
+        for i in 0..24u32 {
+            let x = (i % 6) * 40;
+            let y = (i / 6) * 30;
+            page_ops.push_str(&format!("q 1 0 0 1 {x} {y} cm /L Do Q\n"));
+        }
+        let c_id = b.add_obj(stream_obj("", page_ops.as_bytes()));
+        let res = format!("/XObject << /L {label_form} 0 R >>");
+        let mut slice = SinglePageSlice::open(finish_page(b, c_id, &res, 240, 120)).unwrap();
+        let tile = slice
+            .render_tile(
+                240,
+                120,
+                TileBackground::OpaqueWhite,
+                [1.0, 0.0, 0.0, -1.0, 0.0, 120.0],
+            )
+            .and_then(Rendered::complete)
+            .expect("24 repeated labels with 1,200 Type 3 glyphs each must stay complete");
+        assert_eq!(pixel_at(&tile, 240, 200, 29), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(&tile, 240, 239, 0), [0, 0, 255, 255]);
+    }
+
+    // 9. 50-level non-doubling chains through masks, patterns, and Type 3 glyphs finish complete on a 2 MiB stack.
     let render_chain_2mib = |pdf: Vec<u8>, label: &'static str| {
         std::thread::Builder::new()
             .name(label.to_string())

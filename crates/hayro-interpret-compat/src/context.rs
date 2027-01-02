@@ -44,8 +44,10 @@ fn stream_key(dict: &Dict<'_>) -> StreamKey {
 pub(crate) const MAX_NESTED_INTERPRETATION_DEPTH: u32 = 50;
 /// Per-render cap on draws made from inside a repeated stream run, stopping
 /// acyclic doubling DAGs and cross-context cycles while leaving one-off draws
-/// bounded only by the PDF itself.
-pub(crate) const MAX_FORM_DRAWS: u32 = 16_384;
+/// bounded only by the PDF itself. Soft-mask runs cost [`SOFT_MASK_DRAW_COST`]
+/// units; forms, tiling patterns, and Type 3 glyphs cost 1.
+pub(crate) const MAX_FORM_DRAWS: u32 = 65_536;
+pub(crate) const SOFT_MASK_DRAW_COST: u32 = 4;
 
 #[derive(Default)]
 struct DrawBudget {
@@ -72,21 +74,27 @@ impl Nesting {
         }
     }
 
-    fn step(&self, key: StreamKey, settings: &InterpreterSettings) -> Option<(u32, bool)> {
+    fn step(
+        &self,
+        key: StreamKey,
+        cost: u32,
+        settings: &InterpreterSettings,
+    ) -> Option<(u32, bool)> {
         if self.depth >= MAX_NESTED_INTERPRETATION_DEPTH {
             return None;
         }
         let (allowed, warn, repeated) = {
             let mut budget = self.budget.borrow_mut();
             if self.repeated {
-                if budget.draws >= MAX_FORM_DRAWS {
-                    let first = budget.draws == MAX_FORM_DRAWS;
+                let next = budget.draws.saturating_add(cost);
+                if next > MAX_FORM_DRAWS {
+                    let first = budget.draws <= MAX_FORM_DRAWS;
                     if first {
-                        budget.draws += 1;
+                        budget.draws = MAX_FORM_DRAWS + 1;
                     }
                     (false, first, true)
                 } else {
-                    budget.draws += 1;
+                    budget.draws = next;
                     (true, false, true)
                 }
             } else {
@@ -101,7 +109,7 @@ impl Nesting {
     }
 
     pub(crate) fn enter(&self, dict: &Dict<'_>, settings: &InterpreterSettings) -> Option<Self> {
-        let (depth, repeated) = self.step(stream_key(dict), settings)?;
+        let (depth, repeated) = self.step(stream_key(dict), 1, settings)?;
         Some(Self {
             depth,
             budget: self.budget.clone(),
@@ -593,12 +601,12 @@ impl<'a> Context<'a> {
         self.nesting.clone()
     }
 
-    pub(crate) fn begin_form(&mut self, dict: &Dict<'_>) -> bool {
+    pub(crate) fn begin_form(&mut self, dict: &Dict<'_>, cost: u32) -> bool {
         let key = stream_key(dict);
         if self.active_forms.iter().any(|(active, _)| *active == key) {
             return false;
         }
-        let Some((depth, repeated)) = self.nesting.step(key, &self.settings) else {
+        let Some((depth, repeated)) = self.nesting.step(key, cost, &self.settings) else {
             return false;
         };
         self.active_forms.push((key, self.nesting.repeated));

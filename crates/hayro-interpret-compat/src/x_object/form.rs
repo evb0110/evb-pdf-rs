@@ -59,11 +59,21 @@ impl<'a> FormXObject<'a> {
         context: &mut Context<'a>,
         device: &mut impl Device<'a>,
     ) {
+        self.draw_with_cost(resources, context, device, 1);
+    }
+
+    pub(crate) fn draw_with_cost(
+        &self,
+        resources: &Resources<'a>,
+        context: &mut Context<'a>,
+        device: &mut impl Device<'a>,
+        cost: u32,
+    ) {
         if !context.ocg_state.is_visible() {
             return;
         }
 
-        if !context.begin_form(&self.dict) {
+        if !context.begin_form(&self.dict, cost) {
             return;
         }
 
