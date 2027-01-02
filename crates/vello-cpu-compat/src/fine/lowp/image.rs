@@ -127,9 +127,9 @@ pub(crate) struct PlainBilinearImagePainter<'a, S: Simd> {
     /// Pre-computed inverse y interpolation weight
     fy_inv: u16x16<S>,
     /// Current x position
-    cur_x_pos: f32x4<S>,
+    cur_x: f64,
     /// X advance per iteration
-    advance: f32,
+    advance: f64,
 }
 
 impl<'a, S: Simd> PlainBilinearImagePainter<'a, S> {
@@ -171,12 +171,7 @@ impl<'a, S: Simd> PlainBilinearImagePainter<'a, S> {
         let fy = widen(fy);
         let fy_inv = u16x16::splat(simd, 255) - fy;
 
-        let cur_x_pos = f32x4::splat_pos(
-            simd,
-            data.cur_pos.x as f32,
-            data.x_advances.0,
-            data.y_advances.0,
-        );
+        let cur_x = data.cur_pos.x;
 
         Self {
             data,
@@ -184,8 +179,8 @@ impl<'a, S: Simd> PlainBilinearImagePainter<'a, S> {
             y_pos2,
             fy,
             fy_inv,
-            cur_x_pos,
-            advance: image.x_advance.x as f32,
+            cur_x,
+            advance: image.x_advance.x,
             simd,
         }
     }
@@ -196,7 +191,7 @@ impl<S: Simd> Iterator for PlainBilinearImagePainter<'_, S> {
 
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        let x_shifted = self.cur_x_pos + 0.5;
+        let x_shifted = f32x4::splat(self.simd, self.cur_x as f32) + 0.5;
         let x_base = x_shifted.floor();
 
         // Only x needs to be extended per-iteration
@@ -232,7 +227,7 @@ impl<S: Simd> Iterator for PlainBilinearImagePainter<'_, S> {
         let ip2 = (p01 * fx_inv + p11 * fx).div_255();
         let res = narrow((ip1 * self.fy_inv + ip2 * self.fy).div_255());
 
-        self.cur_x_pos += self.advance;
+        self.cur_x += self.advance;
 
         Some(res)
     }
