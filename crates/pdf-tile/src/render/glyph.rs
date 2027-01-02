@@ -9,6 +9,16 @@ use vello_cpu::color::AlphaColor;
 const MIN_HINTING_PPEM: f64 = 4.0;
 const MAX_HINTING_PPEM: f64 = 128.0;
 
+/// Snaps a hinted horizontal baseline identically across integer strip origins,
+/// quantizing to `2^-30` px before rounding half toward `+infinity`.
+#[inline]
+fn snap_baseline(transform: Affine) -> Affine {
+    const SCALE: f64 = (1u64 << 30) as f64;
+    let [a, b, c, d, e, f] = transform.as_coeffs();
+    let snapped = ((f * SCALE).round_ties_even() / SCALE + 0.5).floor();
+    Affine::new([a, b, c, d, e, snapped])
+}
+
 pub(crate) struct CachedOutline {
     pub(super) path: BezPath,
     pub(super) cbox: Rect,
@@ -70,7 +80,7 @@ fn fill_outline_at(
     transform: Affine,
     hint: bool,
 ) -> (Rc<CachedOutline>, Affine, bool) {
-    let [a, b, c, d, e, f] = transform.as_coeffs();
+    let [_, b, _, d, _, _] = transform.as_coeffs();
     let ppem = d.abs() * 1000.0;
 
     if hint && b == 0.0 && (MIN_HINTING_PPEM..=MAX_HINTING_PPEM).contains(&ppem) {
@@ -79,11 +89,9 @@ fn fill_outline_at(
 
         if let Some(entry) = global.outline_cache.borrow().get(&key) {
             return match entry {
-                OutlineCacheEntry::Hinted(outline) => (
-                    outline.clone(),
-                    Affine::new([a, b, c, d, e, f.round()]),
-                    true,
-                ),
+                OutlineCacheEntry::Hinted(outline) => {
+                    (outline.clone(), snap_baseline(transform), true)
+                }
                 OutlineCacheEntry::Unhinted(outline) => (outline.clone(), transform, false),
             };
         }
@@ -95,7 +103,7 @@ fn fill_outline_at(
                 .outline_cache
                 .borrow_mut()
                 .insert(key, OutlineCacheEntry::Hinted(cached.clone()));
-            return (cached, Affine::new([a, b, c, d, e, f.round()]), true);
+            return (cached, snap_baseline(transform), true);
         }
 
         let cached = unhinted_outline_at(global, glyph, id);
@@ -131,7 +139,7 @@ pub(super) fn outline_fill_run_misses_target(
             .outline_glyph_key()
             .unwrap_or_else(|| outline.identifier().glyph_key());
         let transform = props.transform * glyph.transform();
-        let [a, b, c, d, e, f] = transform.as_coeffs();
+        let [_, b, _, d, _, _] = transform.as_coeffs();
         let ppem = d.abs() * 1000.0;
         let use_hint = hint && b == 0.0 && (MIN_HINTING_PPEM..=MAX_HINTING_PPEM).contains(&ppem);
         let key = if use_hint {
@@ -141,7 +149,7 @@ pub(super) fn outline_fill_run_misses_target(
         };
         if let Some(entry) = cache_ref.get(&key) {
             let (cached, final_transform) = match entry {
-                OutlineCacheEntry::Hinted(o) => (o, Affine::new([a, b, c, d, e, f.round()])),
+                OutlineCacheEntry::Hinted(o) => (o, snap_baseline(transform)),
                 OutlineCacheEntry::Unhinted(o) => (o, transform),
             };
             if !cached.path.elements().is_empty()
@@ -346,7 +354,7 @@ impl Renderer<'_> {
                         .outline_glyph_key()
                         .unwrap_or_else(|| outline.identifier().glyph_key());
                     let raw_transform = props.transform * glyph.transform();
-                    let [a, b, c, d, e, f] = raw_transform.as_coeffs();
+                    let [_, b, _, d, _, _] = raw_transform.as_coeffs();
                     let ppem = d.abs() * 1000.0;
                     let use_hint =
                         hint && b == 0.0 && (MIN_HINTING_PPEM..=MAX_HINTING_PPEM).contains(&ppem);
@@ -358,9 +366,7 @@ impl Renderer<'_> {
 
                     if let Some(entry) = cache_ref.get(&key) {
                         let (cached, transform, hinted) = match entry {
-                            OutlineCacheEntry::Hinted(o) => {
-                                (o, Affine::new([a, b, c, d, e, f.round()]), true)
-                            }
+                            OutlineCacheEntry::Hinted(o) => (o, snap_baseline(raw_transform), true),
                             OutlineCacheEntry::Unhinted(o) => (o, raw_transform, false),
                         };
                         if cached.path.elements().is_empty()

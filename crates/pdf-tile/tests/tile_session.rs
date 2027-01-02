@@ -4046,3 +4046,92 @@ fn a_job_reads_a_jpeg_2000_beyond_its_memory_smaller_only_when_asked() {
     assert!(!lacks);
     assert!(tile(50.).1);
 }
+
+#[test]
+fn fitted_text_rows_match_whole_page_across_strip_origins() {
+    let mut b = MiniPdfBuilder::new();
+    let mut stream = String::from("BT /F 12 Tf\n");
+    // Regular neutral body text plus lines whose baselines sit at exact half-pixel
+    // strip boundaries (511.5, 136.5, 648.5) at 100% and 150%, with descenders crossing them.
+    let mut ys: Vec<f64> = (0..54).map(|i| 760.0 - f64::from(i) * 13.5).collect();
+    ys.extend([
+        792.0 - 136.5,
+        792.0 - 511.5,
+        792.0 - 648.5,
+        (792.0 * 1.5 - 136.5) / 1.5,
+        (792.0 * 1.5 - 511.5) / 1.5,
+        (792.0 * 1.5 - 648.5) / 1.5,
+    ]);
+    for y in ys {
+        stream.push_str(&format!(
+            "1 0 0 1 36 {y:.12} Tm (The quick brown fox jumps over the lazy dog gpqyj 0123456789) Tj\n"
+        ));
+    }
+    stream.push_str("ET\n");
+    let content = b.add_obj(stream_obj("", stream.as_bytes()));
+    let parent = b.objects.len() + 2;
+    let page = b.add_obj(format!(
+        "<< /Type /Page /Parent {parent} 0 R /MediaBox [0 0 612 792] \
+         /Resources << /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> \
+         /Contents {content} 0 R >>"
+    ));
+    let pages = b.add_obj(format!("<< /Type /Pages /Count 1 /Kids [{page} 0 R] >>"));
+    let root = b.add_obj(format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    let pdf = b.finish(root);
+
+    let mut slice = SinglePageSlice::open(pdf).unwrap();
+    let options = TileOptions {
+        background: TileBackground::OpaqueWhite,
+        exact_placement: false,
+        fitted_text: true,
+    };
+
+    for scale in [1.0_f64, 1.5_f64] {
+        let width = (612.0 * scale).round() as u32;
+        let height = (792.0 * scale).round() as u32;
+        let whole = slice
+            .render_tile(
+                width,
+                height,
+                options,
+                [scale, 0.0, 0.0, -scale, 0.0, 792.0 * scale],
+            )
+            .and_then(Rendered::complete)
+            .unwrap();
+
+        for (label, start_offset) in [("grid_512", 0u32), ("offset_137", 137u32)] {
+            let mut starts = vec![0u32];
+            let mut y = if start_offset == 0 { 512 } else { start_offset };
+            while y < height {
+                starts.push(y);
+                y += 512;
+            }
+            let mut stitched = vec![0u8; whole.len()];
+            for (index, &y0) in starts.iter().enumerate() {
+                let y1 = starts.get(index + 1).copied().unwrap_or(height);
+                let strip_h = y1 - y0;
+                let strip = slice
+                    .render_tile(
+                        width,
+                        strip_h,
+                        options,
+                        [scale, 0.0, 0.0, -scale, 0.0, 792.0 * scale - f64::from(y0)],
+                    )
+                    .and_then(Rendered::complete)
+                    .unwrap();
+                let row_bytes = width as usize * 4;
+                stitched[y0 as usize * row_bytes..y1 as usize * row_bytes].copy_from_slice(&strip);
+            }
+            let worst = whole
+                .iter()
+                .zip(&stitched)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                worst <= 2,
+                "scale={scale} {label}: pixel diff {worst} exceeds 2"
+            );
+        }
+    }
+}
