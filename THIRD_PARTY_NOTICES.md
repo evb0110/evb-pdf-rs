@@ -92,8 +92,8 @@ and [Unicode-3.0.txt](./licenses/Unicode-3.0.txt).
 
 ### JPEG Decoding (`zune-jpeg`)
 
-- **Crates**: `zune-jpeg` 0.5.16-rc4, `zune-core` 0.5.4
-- **Upstream**: https://github.com/etemesi254/zune-image/tree/8fa2e50c31750f50768bd2eb919f4b7fc0c9e745
+- **Crates**: `zune-jpeg` 0.5.19, `zune-core` 0.5.6
+- **Upstream**: https://github.com/etemesi254/zune-image
 - **Copyright**: Copyright (c) zune-image developers
 - **License**: MIT
 

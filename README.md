@@ -21,13 +21,6 @@ evb-pdf-reader = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.5"
 evb-pdf-tile = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.5" }
 ```
 
-Cargo only applies dependency patches from the workspace root. Rust consumers of the tile crate should add this patch there for the sequential multi-scan JPEG decoder used by the packaged WASM.
-
-```toml
-[patch.crates-io]
-zune-jpeg = { git = "https://github.com/evb0110/evb-pdf-rs", tag = "v0.1.5" }
-```
-
 ## Quick Start
 
 Both `evb-pdf-reader.wasm` and `evb-pdf-tile.wasm` ship inside the package under `wasm/` and resolve automatically via `import.meta.url`. You can also pass explicit `readerWasm` / `tileWasm` (`WebAssembly.Module | Uint8Array | ArrayBuffer | URL | string`) and `workerFactory` / `workerUrl` overrides.
@@ -156,7 +149,7 @@ A picture whose data ends early is shown with blank last rows. The result then h
 | Tiled RGBA & Canvas 2D rendering | Supported | A tile request allows **16,777,216** pixels and up to 32,768 per side. The host partitions it into overlapping WASM tiles of up to **8,500,000** pixels each. |
 | Large line drawings | Supported for a subset of PDF graphics | Up to **512 MiB** of streamed page instructions and **8 million** retained line segments. Other page instructions must fit the **16 MiB** ordinary limit. |
 | Interactive AcroForm editing, XFA forms, PDF JavaScript actions | Not supported | Read-only engine; annotations are inspected as data and rendered statically |
-| `crates.io` publication | Deferred | `evb-pdf-tile` currently tracks `zune-jpeg` `0.5.16-rc4` via git revision (`crates/jpeg-decoder-compat`) for sequential multi-scan JPEG chroma correctness; `crates.io` publishing waits on `zune-jpeg` `0.5.16+` stable |
+| `crates.io` publication | Deferred | `evb-pdf-tile` depends on workspace-local `hayro-interpret-compat` and `vello-cpu-compat` crates |
 
 ### Large drawings and repeated views
 
@@ -169,10 +162,9 @@ This path has independent limits for inflation, dash expansion, graphics-state n
 1. `crates/pdf-wasm-support` (`evb-pdf-wasm-support`): Shared WASM request allocation ABI, bounded JSON deserialization, `NativeErrorCode` envelopes, and catalog/bookmark wire types.
 2. `crates/pdf-reader` (`evb-pdf-reader`): Read-only sparse PDF reader, bounded decryptor, text/outline/metadata/annotation/structure extractor, and page slicer (`evb-pdf-reader.wasm`).
 3. `crates/pdf-tile` (`evb-pdf-tile`): Zero-import Hayro 0.10.0 + Vello CPU tiled RGBA renderer (`evb-pdf-tile.wasm`).
-4. `crates/jpeg-decoder-compat`: Workspace `[patch.crates-io]` shim pinning `zune-jpeg` `0.5.16-rc4` until `0.5.16+` stable ships.
-5. `crates/hayro-interpret-compat`: Local Hayro interpreter with stencil access, invisible-text skipping and page-local continuation for large drawings.
-6. `crates/hayro-cmap-compat`: Workspace `[patch.crates-io]` copy of `hayro-cmap` 0.1.2 that unpacks its cmaps at build time, so the WASM modules need no Brotli decoder for them.
-7. `src/`: TypeScript API, Valibot wire schemas, viewport geometry, sync/Worker/JSPI/Node hosts (compiled into `dist/`).
+4. `crates/hayro-interpret-compat`: Local Hayro interpreter with stencil access, invisible-text skipping and page-local continuation for large drawings.
+5. `crates/hayro-cmap-compat`: Workspace `[patch.crates-io]` copy of `hayro-cmap` 0.1.2 that unpacks its cmaps at build time, so the WASM modules need no Brotli decoder for them.
+6. `src/`: TypeScript API, Valibot wire schemas, viewport geometry, sync/Worker/JSPI/Node hosts (compiled into `dist/`).
 
 ## Building from Source
 
