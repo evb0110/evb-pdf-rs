@@ -28,7 +28,7 @@ impl Buffers {
 
     fn give(&mut self, buffer: Vec<u8>) {
         // A pixmap takes only whole pixels.
-        if buffer.capacity() > LIMIT || buffer.capacity() % 4 != 0 {
+        if buffer.capacity() > LIMIT || !buffer.capacity().is_multiple_of(4) {
             return;
         }
         self.0.push(buffer);
