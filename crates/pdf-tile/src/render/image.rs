@@ -1787,10 +1787,15 @@ pub(super) fn decoded_raster(
     (width, height): (u16, u16),
 ) -> Option<Rc<DecodedRaster>> {
     let all = 0..r.height();
-    // A picture small enough to be kept as drawn is drawn whole.
+    // A picture small enough to be kept as drawn is drawn whole. One that is
+    // kept decoded is decoded once, as each part of it costs nearly as much.
     let drawn = (target.0 as usize + 4) * (target.1 as usize + 4) * 3;
+    let whole = {
+        let cache = global.image_cache.borrow();
+        cache.fits(drawn) || key.is_some_and(|key| cache.keeps_jpx(key, r.width(), all.end))
+    };
     let mut rows = visible_image_region_for(width, height, transform, r.width(), all.end)
-        .filter(|_| !global.image_cache.borrow().fits(drawn))
+        .filter(|_| !whole)
         .map_or(all.clone(), |(_, top, _, bottom)| {
             // The crop has two more pixels on each side, and the filter reads on.
             let margin = (4.0 / x_y_advances(&transform).1.length()).ceil() as u32 + 4;
